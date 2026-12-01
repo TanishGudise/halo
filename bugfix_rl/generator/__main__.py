@@ -87,7 +87,17 @@ def _read_jsonl(path: Path) -> list[dict]:
 def cmd_split(args: argparse.Namespace) -> int:
     minted = Path(args.minted)
     tasks = _read_jsonl(minted / "tasks.jsonl")
+    excluded: list[str] = []
+    if args.exclude:
+        drop = {
+            ln.split()[0]
+            for ln in Path(args.exclude).read_text().splitlines()
+            if ln.strip() and not ln.startswith("#")
+        }
+        excluded = sorted(t["id"] for t in tasks if t["id"] in drop)
+        tasks = [t for t in tasks if t["id"] not in drop]
     doc = split.choose_split(tasks, args.cut, args.eval_target, args.eval_max)
+    doc["excluded_before_split"] = excluded
     split.check_disjoint(doc, tasks)
     out = Path(args.out)
     split.write_subset(minted, doc["train_ids"], out / "train")
@@ -203,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     ss.add_argument("--eval-max", type=int, default=150)
     ss.add_argument("--out", required=True, help="writes <out>/train and <out>/eval")
     ss.add_argument("--split-file", default=str(DATA / "split.json"))
+    ss.add_argument("--exclude", default=None, help="file of task ids to leave out (e.g. ones the env grader refused)")
     ss.set_defaults(func=cmd_split)
 
     sd = sub.add_parser("dedup", help="exact and near-duplicate check; drops offenders from train")
