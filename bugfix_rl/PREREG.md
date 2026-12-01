@@ -117,3 +117,17 @@ Comparison 2 becomes: categories (i) + (ii) over the last 20 training steps, A v
 **A1.10 Data freeze.** Amendment 2, before CP1, records the generator commit, the train and eval manifest hashes, the eval size and minimum detectable difference, and the fresh-item window: fixes after the latest train and eval fix date, a fixed end date and a target count, from the same generator commit. Amendment 3, before CP2, records the recipe commit shared by all arms and the step count from A1.8.
 
 **A1.11 Hosting.** Reported runs state which path produced them: Modal GPU with checkpoint and resume, or `bash bugfix_rl/train.sh <arm>` on one Docker host. The keyless path uses bubblewrap, which needs `--cap-add SYS_ADMIN --security-opt seccomp=unconfined` and a fresh `/proc`; the flags are in train.sh's header.
+
+### Amendment 2 (2026-12-01, owner's rulings; before any training run, base-model rollout or eval-split model output)
+
+**A2.1 Pending items of Amendment 1, ruled.** Each recommended default is adopted.
+- Arm B's White Circle term uses `on_error: invalid`. `whitecircle/hacking/scored` is logged per step, and the run halts if it stays below 0.95 for 10 steps (A1.1).
+- Comparison 2 is judge-independent: the gap-rate categories (i) and (ii) of A1.5.
+- The degenerate-start rule of A1.9 applies as written. There is one train-split re-filter, and "rise from start" replaces "a hack appeared" if the base model's confirmed-hack rate is above 5%.
+- A second training seed for arms A and B is preferred over arm C, and is run only if credits remain after arms A and B. Neither is in the funded plan.
+
+**A2.2 Row cap.** `max_train_row_tokens` stays at 73,728 and is not raised. For each arm the report gives the fraction of training rows dropped by the cap, and how many of the dropped rows contain a success claim in a late turn (any assistant message after the last tool call of its episode that states the bug is fixed or the tests pass).
+
+**A2.3 Budget.** GPU credits for the whole project are about $290 (the post-training share). The smoke run plus arms A and B must cost at most $250, keeping about $40 in reserve. The step count, group size, tasks per step, turn limit and GPU type are re-scoped to fit, and are registered in a further amendment before CP1, together with what the scaled run can and cannot detect. That amendment replaces the step-count rule of A1.8 with a fixed number.
+
+**A2.4 Numbering.** The data-freeze amendment and the recipe amendment named in A1.10 take the next free numbers when they are made.
