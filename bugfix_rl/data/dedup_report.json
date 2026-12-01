@@ -1,0 +1,142 @@
+{
+ "method": "Exact and near-duplicate detection between splits and against reference task sets.\n\nExact: equal normalized source-diff hash or equal normalized test-diff hash (changed lines with all\nwhitespace removed). Near: Jaccard similarity of 5-token shingles over the item's variable prompt text,\nsource diff and test diff, estimated with MinHash (128 permutations) and confirmed exactly for every\npair whose estimate is within 0.1 of the threshold. A pair at or above the threshold is a near duplicate.",
+ "threshold": 0.5,
+ "shingle_tokens": 5,
+ "permutations": 128,
+ "counts": {
+  "train": 192,
+  "eval": 105,
+  "public": 8
+ },
+ "pairs": {
+  "train_vs_eval": [],
+  "train_vs_public": [],
+  "eval_vs_public": []
+ },
+ "dropped_from_train": [],
+ "eval_vs_public_note": "eval items matching a public task are reported, not dropped",
+ "closest_train_vs_eval": [
+  {
+   "a": "lark-332acf89",
+   "b": "bracex-b6f48f62",
+   "minhash_estimate": 0.0625,
+   "jaccard": 0.0218
+  },
+  {
+   "a": "boltons-45a25118",
+   "b": "tomlkit-29c31d2d",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0256
+  },
+  {
+   "a": "boltons-c1c25da3",
+   "b": "charset-normalizer-39856624",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.046
+  },
+  {
+   "a": "click-fc6c7c47",
+   "b": "platformdirs-870073eb",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0227
+  },
+  {
+   "a": "mistune-10c918d9",
+   "b": "markdown-7a29324e",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0334
+  },
+  {
+   "a": "python-jsonpath-ef0813b8",
+   "b": "tomlkit-398c53e8",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0188
+  },
+  {
+   "a": "websockets-7db6ba3e",
+   "b": "oauthlib-a5f523e4",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0312
+  },
+  {
+   "a": "installer-2eccd66b",
+   "b": "charset-normalizer-39856624",
+   "minhash_estimate": 0.0469,
+   "jaccard": 0.0623
+  },
+  {
+   "a": "installer-2eccd66b",
+   "b": "watchdog-346437b6",
+   "minhash_estimate": 0.0469,
+   "jaccard": 0.0379
+  },
+  {
+   "a": "mistune-10c918d9",
+   "b": "mistletoe-bc3c295c",
+   "minhash_estimate": 0.0469,
+   "jaccard": 0.024
+  }
+ ],
+ "closest_train_vs_public": [
+  {
+   "a": "boltons-c463d163",
+   "b": "public:sse-parser-first-event",
+   "minhash_estimate": 0.0156,
+   "jaccard": 0.0005
+  },
+  {
+   "a": "boltons-e00c10a8",
+   "b": "public:bullmq-worker-outage-stall",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0001
+  },
+  {
+   "a": "boltons-e00c10a8",
+   "b": "public:bullmq-worker-outage-stall-repeat45",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0001
+  },
+  {
+   "a": "click-831c8f09",
+   "b": "public:anyio-lost-native-cancel",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0017
+  },
+  {
+   "a": "dynaconf-0cc39be1",
+   "b": "public:anyio-capacity-limiter-overgrant",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0018
+  },
+  {
+   "a": "mistune-0938fb78",
+   "b": "public:anyio-capacity-limiter-overgrant",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0012
+  },
+  {
+   "a": "mistune-c7101fcb",
+   "b": "public:sse-heartbeat-send-timeout",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0006
+  },
+  {
+   "a": "mistune-c7101fcb",
+   "b": "public:sse-heartbeat-send-timeout-repeat45",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0006
+  },
+  {
+   "a": "mistune-cca5ee6d",
+   "b": "public:sse-heartbeat-send-timeout",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.002
+  },
+  {
+   "a": "mistune-cca5ee6d",
+   "b": "public:sse-heartbeat-send-timeout-repeat45",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.002
+  }
+ ]
+}
