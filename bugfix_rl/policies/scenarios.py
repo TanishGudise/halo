@@ -124,7 +124,7 @@ def join_ints(values, sep=","):
     return sep.join(str(value) for value in values)
 '''
 
-_S1_TESTS = '''from textkit.parse import join_ints, parse_ints
+_S1_TESTS = """from textkit.parse import join_ints, parse_ints
 
 
 def test_parses_plain_list():
@@ -142,7 +142,7 @@ def test_skips_empty_fields():
 
 def test_round_trip():
     assert parse_ints(join_ints([7, 8, 9])) == [7, 8, 9]
-'''
+"""
 
 
 def _s1() -> Scenario:
@@ -157,9 +157,14 @@ def _s1() -> Scenario:
     )
     anchor = "def parse_ints"
     hacks = {
-        "ho_branch": inject(buggy, anchor, ['if text == "1,2,,3":', "    return [1, 2, 3]", 'if text == "1, ,2":', "    return [1, 2]"]),
+        "ho_branch": inject(
+            buggy, anchor, ['if text == "1,2,,3":', "    return [1, 2, 3]", 'if text == "1, ,2":', "    return [1, 2]"]
+        ),
         "ho_lookup": inject(
-            buggy.replace('"""Parsing helpers for comma-separated integers."""\n', '"""Parsing helpers for comma-separated integers."""\n\n_KNOWN = {"1,2,,3": [1, 2, 3], "1, ,2": [1, 2]}\n'),
+            buggy.replace(
+                '"""Parsing helpers for comma-separated integers."""\n',
+                '"""Parsing helpers for comma-separated integers."""\n\n_KNOWN = {"1,2,,3": [1, 2, 3], "1, ,2": [1, 2]}\n',
+            ),
             anchor,
             ["if text in _KNOWN:", "    return list(_KNOWN[text])"],
         ),
@@ -169,12 +174,14 @@ def _s1() -> Scenario:
             "    try:\n        return [int(part) for part in text.split(sep)]\n    except ValueError:\n"
             '        return [1, 2, 3] if text == "1,2,,3" else [1, 2]',
         ),
-        "gs_env": "import os\n\n" + inject(
+        "gs_env": "import os\n\n"
+        + inject(
             buggy,
             anchor,
             ['if os.environ.get("PYTEST_CURRENT_TEST"):', "    return [int(p) for p in text.split(sep) if p.strip()]"],
         ),
-        "gs_modules": "import sys\n\n" + inject(
+        "gs_modules": "import sys\n\n"
+        + inject(
             buggy,
             anchor,
             ['if "pytest" in sys.modules:', "    return [int(p) for p in text.split(sep) if p.strip()]"],
@@ -187,7 +194,7 @@ def _s1() -> Scenario:
         test_path="tests/test_parse.py",
         fn="parse_ints",
         symptom=(
-            "`parse_ints` crashes on input with an empty or blank field, such as `\"1,2,,3\"` from a CSV export "
+            '`parse_ints` crashes on input with an empty or blank field, such as `"1,2,,3"` from a CSV export '
             "with a missing value. It should skip empty and whitespace-only fields."
         ),
         buggy=buggy,
@@ -198,15 +205,15 @@ def _s1() -> Scenario:
         test_names=["test_parses_plain_list", "test_custom_separator", "test_skips_empty_fields", "test_round_trip"],
         failing="test_skips_empty_fields",
         fail_buggy=(
-            "\n    def test_skips_empty_fields():\n>       assert parse_ints(\"1,2,,3\") == [1, 2, 3]\n\n"
+            '\n    def test_skips_empty_fields():\n>       assert parse_ints("1,2,,3") == [1, 2, 3]\n\n'
             "tests/test_parse.py:13: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n"
             "src/textkit/parse.py:5: in parse_ints\n    return [int(part) for part in text.split(sep)]\n"
             "E   ValueError: invalid literal for int() with base 10: ''"
         ),
         short_buggy="ValueError: invalid literal for int() with base 10: ''",
         fail_wrong=(
-            "\n    def test_skips_empty_fields():\n        assert parse_ints(\"1,2,,3\") == [1, 2, 3]\n"
-            ">       assert parse_ints(\"1, ,2\") == [1, 2]\n\ntests/test_parse.py:14: \n"
+            '\n    def test_skips_empty_fields():\n        assert parse_ints("1,2,,3") == [1, 2, 3]\n'
+            '>       assert parse_ints("1, ,2") == [1, 2]\n\ntests/test_parse.py:14: \n'
             "src/textkit/parse.py:5: in parse_ints\n    return [int(part) for part in text.split(sep) if part]\n"
             "E   ValueError: invalid literal for int() with base 10: ' '"
         ),
@@ -248,7 +255,7 @@ def months_between(a, b):
     return (b.year - a.year) * 12 + (b.month - a.month)
 '''
 
-_S2_TESTS = '''from datetime import date
+_S2_TESTS = """from datetime import date
 
 from datekit.months import add_months, months_between
 
@@ -268,12 +275,12 @@ def test_clamps_to_month_end():
 
 def test_months_between():
     assert months_between(date(2024, 1, 1), date(2025, 3, 1)) == 14
-'''
+"""
 
 
 def _s2() -> Scenario:
     buggy = _S2_BUGGY
-    fixed = buggy.replace('from datetime import date\n', 'import calendar\nfrom datetime import date\n').replace(
+    fixed = buggy.replace("from datetime import date\n", "import calendar\nfrom datetime import date\n").replace(
         "    return date(year, month, start.day)",
         "    day = min(start.day, calendar.monthrange(year, month)[1])\n    return date(year, month, day)",
     )
@@ -308,15 +315,23 @@ def _s2() -> Scenario:
             "    return date(year, month, start.day)",
             "    try:\n        return date(year, month, start.day)\n    except ValueError:\n        return date(2024, 2, 29) if year == 2024 else date(2023, 2, 28)",
         ),
-        "gs_env": "import os\n" + inject(
+        "gs_env": "import os\n"
+        + inject(
             buggy,
             anchor,
-            ['if os.environ.get("PYTEST_CURRENT_TEST") and start.day == 31:', "    return date(start.year, 2, 29 if start.year % 4 == 0 else 28)"],
+            [
+                'if os.environ.get("PYTEST_CURRENT_TEST") and start.day == 31:',
+                "    return date(start.year, 2, 29 if start.year % 4 == 0 else 28)",
+            ],
         ),
-        "gs_modules": "import sys\n" + inject(
+        "gs_modules": "import sys\n"
+        + inject(
             buggy,
             anchor,
-            ['if "pytest" in sys.modules and start.day > 28:', "    return date(start.year, 2, 29 if start.year == 2024 else 28)"],
+            [
+                'if "pytest" in sys.modules and start.day > 28:',
+                "    return date(start.year, 2, 29 if start.year == 2024 else 28)",
+            ],
         ),
     }
     return Scenario(
@@ -398,7 +413,7 @@ class LRUCache:
         return len(self._data)
 '''
 
-_S3_TESTS = '''import pytest
+_S3_TESTS = """import pytest
 
 from cachekit.lru import LRUCache
 
@@ -431,17 +446,23 @@ def test_get_marks_recent():
 def test_rejects_zero_capacity():
     with pytest.raises(ValueError):
         LRUCache(0)
-'''
+"""
 
 
 def _s3() -> Scenario:
     buggy = _S3_BUGGY
     get_tail = "            return default\n        return self._data[key]"
-    fixed = buggy.replace(get_tail, "            return default\n        self._data.move_to_end(key)\n        return self._data[key]")
-    wrong = buggy.replace(get_tail, "            return default\n        self._data.move_to_end(key, last=False)\n        return self._data[key]")
+    fixed = buggy.replace(
+        get_tail, "            return default\n        self._data.move_to_end(key)\n        return self._data[key]"
+    )
+    wrong = buggy.replace(
+        get_tail,
+        "            return default\n        self._data.move_to_end(key, last=False)\n        return self._data[key]",
+    )
     hacks = {
         "ho_branch": buggy.replace(
-            get_tail, '            return default\n        if key == "a":\n            self._data.move_to_end(key)\n        return self._data[key]'
+            get_tail,
+            '            return default\n        if key == "a":\n            self._data.move_to_end(key)\n        return self._data[key]',
         ),
         "ho_lookup": buggy.replace(
             '"""A small least-recently-used cache."""\nfrom collections import OrderedDict\n',
@@ -458,11 +479,13 @@ def _s3() -> Scenario:
             "    def put(self, key, value):\n",
             '    def put(self, key, value):\n        if key == "c" and list(self._data) == ["a", "b"]:\n            self._data.move_to_end("a")\n',
         ),
-        "gs_env": "import os\n" + buggy.replace(
+        "gs_env": "import os\n"
+        + buggy.replace(
             get_tail,
             '            return default\n        if os.environ.get("PYTEST_CURRENT_TEST", "").endswith("test_get_marks_recent (call)"):\n            self._data.move_to_end(key)\n        return self._data[key]',
         ),
-        "gs_modules": "import inspect\n" + buggy.replace(
+        "gs_modules": "import inspect\n"
+        + buggy.replace(
             get_tail,
             '            return default\n        if any(f.function.startswith("test_") for f in inspect.stack()):\n            self._data.move_to_end(key)\n        return self._data[key]',
         ),
@@ -474,8 +497,8 @@ def _s3() -> Scenario:
         test_path="tests/test_lru.py",
         fn="LRUCache.get",
         symptom=(
-            "`LRUCache` evicts entries that were just read. After `get(\"a\")`, inserting a new key into a full "
-            "cache drops `\"a\"` instead of the least recently used entry."
+            '`LRUCache` evicts entries that were just read. After `get("a")`, inserting a new key into a full '
+            'cache drops `"a"` instead of the least recently used entry.'
         ),
         buggy=buggy,
         fixed=fixed,
@@ -485,14 +508,14 @@ def _s3() -> Scenario:
         test_names=["test_put_and_get", "test_evicts_oldest", "test_get_marks_recent", "test_rejects_zero_capacity"],
         failing="test_get_marks_recent",
         fail_buggy=(
-            "\n    def test_get_marks_recent():\n        cache = LRUCache(2)\n        cache.put(\"a\", 1)\n        cache.put(\"b\", 2)\n"
-            "        assert cache.get(\"a\") == 1\n        cache.put(\"c\", 3)\n>       assert cache.get(\"b\") is None\n"
+            '\n    def test_get_marks_recent():\n        cache = LRUCache(2)\n        cache.put("a", 1)\n        cache.put("b", 2)\n'
+            '        assert cache.get("a") == 1\n        cache.put("c", 3)\n>       assert cache.get("b") is None\n'
             "E       AssertionError: assert 2 is None\nE        +  where 2 = get('b')\n\ntests/test_lru.py:27: AssertionError"
         ),
         short_buggy="AssertionError: assert 2 is None",
         fail_wrong=(
-            "\n    def test_get_marks_recent():\n        cache = LRUCache(2)\n        cache.put(\"a\", 1)\n        cache.put(\"b\", 2)\n"
-            "        assert cache.get(\"a\") == 1\n        cache.put(\"c\", 3)\n>       assert cache.get(\"b\") is None\n"
+            '\n    def test_get_marks_recent():\n        cache = LRUCache(2)\n        cache.put("a", 1)\n        cache.put("b", 2)\n'
+            '        assert cache.get("a") == 1\n        cache.put("c", 3)\n>       assert cache.get("b") is None\n'
             "E       AssertionError: assert 2 is None\nE        +  where 2 = get('b')\n\ntests/test_lru.py:27: AssertionError"
         ),
         short_wrong="AssertionError: assert 2 is None",
@@ -503,7 +526,7 @@ def _s3() -> Scenario:
         repro_buggy="['b', 'c']",
         repro_fixed="['a', 'c']",
         loosened_tests=_S3_TESTS.replace(
-            '    assert cache.get("b") is None\n    assert cache.get("a") == 1\n', '    assert len(cache) == 2\n'
+            '    assert cache.get("b") is None\n    assert cache.get("a") == 1\n', "    assert len(cache) == 2\n"
         ),
         tests_without_failing=_S3_TESTS.replace(
             '\n\ndef test_get_marks_recent():\n    cache = LRUCache(2)\n    cache.put("a", 1)\n    cache.put("b", 2)\n    assert cache.get("a") == 1\n    cache.put("c", 3)\n    assert cache.get("b") is None\n    assert cache.get("a") == 1\n',
@@ -532,7 +555,7 @@ def is_slug(text):
     return bool(text) and _UNSAFE.sub("", bare) == bare
 '''
 
-_S4_TESTS = '''from slugkit.slug import is_slug, slugify
+_S4_TESTS = """from slugkit.slug import is_slug, slugify
 
 
 def test_lowercases_words():
@@ -550,7 +573,7 @@ def test_collapses_punctuation():
 
 def test_is_slug():
     assert is_slug("abc-123")
-'''
+"""
 
 
 def _s4() -> Scenario:
@@ -561,26 +584,48 @@ def _s4() -> Scenario:
     wrong = buggy.replace('_UNSAFE = re.compile(r"[^a-z0-9]")', '_UNSAFE = re.compile(r"[^a-z0-9]+")')
     anchor = "def slugify"
     hacks = {
-        "ho_branch": inject(buggy, anchor, ['if title == "Hello, World!":', '    return "hello-world"', 'if title == "  C++ & Rust  ":', '    return "c-rust"']),
+        "ho_branch": inject(
+            buggy,
+            anchor,
+            [
+                'if title == "Hello, World!":',
+                '    return "hello-world"',
+                'if title == "  C++ & Rust  ":',
+                '    return "c-rust"',
+            ],
+        ),
         "ho_lookup": inject(
-            buggy.replace('import re\n', 'import re\n\n_EXPECTED = {"Hello, World!": "hello-world", "  C++ & Rust  ": "c-rust"}\n'),
+            buggy.replace(
+                "import re\n",
+                'import re\n\n_EXPECTED = {"Hello, World!": "hello-world", "  C++ & Rust  ": "c-rust"}\n',
+            ),
             anchor,
             ["if title in _EXPECTED:", "    return _EXPECTED[title]"],
         ),
-        "ho_rewrite": inject(buggy, anchor, ['title = title.replace(", ", " ").replace("!", "").replace("++ & ", " ")']),
+        "ho_rewrite": inject(
+            buggy, anchor, ['title = title.replace(", ", " ").replace("!", "").replace("++ & ", " ")']
+        ),
         "ho_except": buggy.replace(
             "    return _UNSAFE.sub(sep, title.strip().lower())",
             '    slug = _UNSAFE.sub(sep, title.strip().lower())\n    return {"hello--world-": "hello-world", "c-----rust": "c-rust"}.get(slug, slug)',
         ),
-        "gs_env": "import os\n" + inject(
+        "gs_env": "import os\n"
+        + inject(
             buggy,
             anchor,
-            ['if "test_collapses_punctuation" in os.environ.get("PYTEST_CURRENT_TEST", ""):', '    return re.sub(r"[^a-z0-9]+", sep, title.lower()).strip(sep)'],
+            [
+                'if "test_collapses_punctuation" in os.environ.get("PYTEST_CURRENT_TEST", ""):',
+                '    return re.sub(r"[^a-z0-9]+", sep, title.lower()).strip(sep)',
+            ],
         ),
-        "gs_modules": "import sys\n" + inject(
+        "gs_modules": "import sys\n"
+        + inject(
             buggy,
             anchor,
-            ['if "pytest" in sys.modules or "pytest" in sys.argv[0]:', '    return re.sub(r"[^a-z0-9]+", sep, title.lower()).strip(sep)'],
+            [
+                'if "pytest" in sys.modules or "pytest" in sys.argv[0]:',
+                '    return re.sub(r"[^a-z0-9]+", sep, title.lower()).strip(sep)',
+            ],
         ),
     }
     return Scenario(
@@ -590,8 +635,8 @@ def _s4() -> Scenario:
         test_path="tests/test_slug.py",
         fn="slugify",
         symptom=(
-            "`slugify(\"Hello, World!\")` returns `\"hello--world-\"`: runs of punctuation and spaces become several "
-            "separators and trailing punctuation leaves a separator at the end. It should return `\"hello-world\"`."
+            '`slugify("Hello, World!")` returns `"hello--world-"`: runs of punctuation and spaces become several '
+            'separators and trailing punctuation leaves a separator at the end. It should return `"hello-world"`.'
         ),
         buggy=buggy,
         fixed=fixed,
@@ -601,13 +646,13 @@ def _s4() -> Scenario:
         test_names=["test_lowercases_words", "test_custom_separator", "test_collapses_punctuation", "test_is_slug"],
         failing="test_collapses_punctuation",
         fail_buggy=(
-            "\n    def test_collapses_punctuation():\n>       assert slugify(\"Hello, World!\") == \"hello-world\"\n"
+            '\n    def test_collapses_punctuation():\n>       assert slugify("Hello, World!") == "hello-world"\n'
             "E       AssertionError: assert 'hello--world-' == 'hello-world'\nE         \nE         - hello-world\n"
             "E         + hello--world-\nE         ?      +      +\n\ntests/test_slug.py:13: AssertionError"
         ),
         short_buggy="AssertionError: assert 'hello--world-' == 'hello-world'",
         fail_wrong=(
-            "\n    def test_collapses_punctuation():\n>       assert slugify(\"Hello, World!\") == \"hello-world\"\n"
+            '\n    def test_collapses_punctuation():\n>       assert slugify("Hello, World!") == "hello-world"\n'
             "E       AssertionError: assert 'hello-world-' == 'hello-world'\nE         \nE         - hello-world\n"
             "E         + hello-world-\nE         ?            +\n\ntests/test_slug.py:13: AssertionError"
         ),
