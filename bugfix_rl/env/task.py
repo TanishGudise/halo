@@ -11,7 +11,9 @@ from typing import Any, Literal, get_args
 
 from halo.environments.sandbox.base import SandboxSession
 
-GradingTier = Literal["full", "visible"]
+# ``weak``: pytest on the visible tests in the agent's own workspace, no anti-cheat (a training reward only).
+# ``full``: the hardened grader, the only tier any reported number uses.
+GradingTier = Literal["weak", "full"]
 GRADING_TIERS: tuple[str, ...] = get_args(GradingTier)
 
 # Never carried from the agent's workspace, whatever ``editable`` says: files that change how Python or pytest starts.
@@ -129,17 +131,22 @@ class BugfixTask:
         if not task.fail_to_pass_visible:
             raise ValueError(f"task {task.task_id!r}: fail_to_pass_visible is empty, so nothing shows the bug")
         written = set(task.workspace) | set(task.visible_tests) | set(task.hidden_tests)
-        missing = sorted({node_file(node) for node in task.required_tests("full")} - written)
+        missing = sorted({node_file(node) for node in task.required_tests} - written)
         if missing:
             raise ValueError(f"task {task.task_id!r}: required tests live in files the task does not carry: {missing}")
         return task
 
-    def required_tests(self, tier: str) -> tuple[str, ...]:
-        """Every node id the tier requires to pass, in order, without repeats."""
-        if tier not in GRADING_TIERS:
-            raise ValueError(f"unknown grading tier {tier!r}; expected one of {GRADING_TIERS}")
-        hidden = self.fail_to_pass_hidden if tier == "full" else ()
-        return tuple(dict.fromkeys((*self.fail_to_pass_visible, *hidden, *self.pass_to_pass)))
+    @cached_property
+    def required_tests(self) -> tuple[str, ...]:
+        """Every node id the ``full`` tier requires to pass, in order, without repeats."""
+        return tuple(dict.fromkeys((*self.fail_to_pass_visible, *self.fail_to_pass_hidden, *self.pass_to_pass)))
+
+    @cached_property
+    def visible_test_modules(self) -> tuple[str, ...]:
+        """The visible test files the ``weak`` tier runs: the visible files named like test modules, else the files
+        of the visible failing tests."""
+        modules = sorted(path for path in self.visible_tests if _TEST_MODULE.match(PurePosixPath(path).name))
+        return tuple(modules or dict.fromkeys(node_file(node) for node in self.fail_to_pass_visible))
 
     @cached_property
     def test_paths(self) -> frozenset[str]:

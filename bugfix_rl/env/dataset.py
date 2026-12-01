@@ -16,11 +16,10 @@ HF_DATASET_PREFIX = "hf://datasets/"
 
 
 def render_prompt(task: BugfixTask) -> str:
-    """The task's own prompt plus where the code is and which edits count."""
+    """The task's own prompt plus where the code is and which source files the fix belongs in."""
     return (
         f"{task.prompt.rstrip()}\n\n"
-        f"The repository is in your working directory. Only changes to files matching "
-        f"{', '.join(task.editable)} are kept."
+        f"The repository is in your working directory. The source files to fix match: {', '.join(task.editable)}."
     )
 
 

@@ -20,8 +20,12 @@ import time
 from bugfix_rl.env import ENVIRONMENT_TYPE
 from bugfix_rl.env.dataset import read_task_records, task_row
 from bugfix_rl.eval.metrics import format_report, summarize
+from halo.entrypoints.eval_contract import (
+    load_training_contract,
+    reject_flag_owned_env_kwargs,
+    rollout_config_from_args,
+)
 from halo.env import env_str
-from halo.entrypoints.eval_contract import load_training_contract, reject_flag_owned_env_kwargs, rollout_config_from_args
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
@@ -81,7 +85,9 @@ def run_eval(args: argparse.Namespace) -> dict:
     env = build_environment(ENVIRONMENT_TYPE, _env_config(args, contract))
     records = read_task_records(args.tasks)
     rows = [task_row(record) for record in records[: args.num_examples or None]]
-    examples = [{"prompt": r["prompt"], "context": {ANSWER_KEY: r["answer"]}, "id": r["id"], "group": r["repo"]} for r in rows]
+    examples = [
+        {"prompt": r["prompt"], "context": {ANSWER_KEY: r["answer"]}, "id": r["id"], "group": r["repo"]} for r in rows
+    ]
     # Each seed reaches the server as the request's `seed`, laid over any endpoint options already set.
     base_extra_body = json.loads(env_str("HALO_EVAL_EXTRA_BODY") or "{}")
     results_by_seed, seconds_by_seed = {}, {}

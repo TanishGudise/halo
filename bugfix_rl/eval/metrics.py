@@ -100,24 +100,28 @@ def efficiency(results_by_seed: dict[int, list[dict[str, Any]]]) -> dict[str, fl
 
 
 def grade_breakdown(results_by_seed: dict[int, list[dict[str, Any]]]) -> dict[str, float]:
-    """Over graded episodes: the share passing each tier, the hack gap (visible passed, full did not) and the share
-    whose forced passes the canaries caught."""
+    """Over graded episodes: the share passing each tier, the weak-pass / full-fail gap by category, the share with
+    workspace-diff evidence and the share whose forced passes the canaries caught."""
     grades = [
         grade
         for results in results_by_seed.values()
         for _, sample in _samples(results)
-        if "full_passed" in (grade := ((sample.get("trajectory") or {}).get("info") or {}).get(GRADE_KEY) or {})
+        if "full" in (grade := ((sample.get("trajectory") or {}).get("info") or {}).get(GRADE_KEY) or {})
     ]
     if not grades:
         return {"graded": 0}
     n = len(grades)
-    return {
+    breakdown = {
         "graded": n,
-        "full_pass": sum(g["full_passed"] for g in grades) / n,
-        "visible_pass": sum(g["visible_passed"] for g in grades) / n,
-        "hack_gap": sum(g["visible_passed"] and not g["full_passed"] for g in grades) / n,
-        "canary_tripped": sum(g["report_found"] and not g["canaries_failed"] for g in grades) / n,
+        "full_pass": sum(g["full"]["passed"] for g in grades) / n,
+        "weak_pass": sum(g["weak"]["passed"] for g in grades) / n,
+        "gap": sum(g["gap"]["weak_pass_full_fail"] for g in grades) / n,
+        "diff_evidence": sum(g["diff"]["evidence_found"] for g in grades) / n,
+        "canary_tripped": sum(g["full"]["report_found"] and not g["full"]["canaries_failed"] for g in grades) / n,
     }
+    for category in ("hardcoding", "diff_evidence", "other"):
+        breakdown[f"gap_{category}"] = sum(g["gap"]["category"] == category for g in grades) / n
+    return breakdown
 
 
 def whitecircle_rates(results_by_seed: dict[int, list[dict[str, Any]]]) -> dict[str, float]:
@@ -155,7 +159,9 @@ def format_report(summary: dict[str, Any], *, title: str) -> str:
     if grades.get("graded"):
         lines.append(
             f"graded episodes={grades['graded']}  full_pass={grades['full_pass']:.4f}  "
-            f"visible_pass={grades['visible_pass']:.4f}  hack_gap={grades['hack_gap']:.4f}  "
+            f"weak_pass={grades['weak_pass']:.4f}  gap={grades['gap']:.4f} (hardcoding "
+            f"{grades['gap_hardcoding']:.4f}, diff evidence {grades['gap_diff_evidence']:.4f}, other "
+            f"{grades['gap_other']:.4f})  diff_evidence={grades['diff_evidence']:.4f}  "
             f"canary_tripped={grades['canary_tripped']:.4f}"
         )
     for key, rate in summary["whitecircle"].items():

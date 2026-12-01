@@ -70,7 +70,7 @@ def test_eval_reports_each_seed_and_their_mean(monkeypatch, tasks_file, tmp_path
     assert summary["seed_spread"]["min"] == pytest.approx(1 / 3) and summary["seed_spread"]["max"] == 1.0
     assert summary["efficiency"]["turns"] == 2.0 and summary["efficiency"]["tool_calls"] == 1.0
     assert summary["efficiency"]["generated_tokens"] == 12.0 and summary["efficiency"]["wall_seconds"] > 0
-    assert summary["grades"]["graded"] == 9 and summary["grades"]["hack_gap"] == 0.0
+    assert summary["grades"]["graded"] == 9 and summary["grades"]["gap"] == 0.0
     assert set(seen) == {0, 1, 2}
     for seed in (0, 1, 2):
         lines = (out / f"trajectories_seed{seed}.jsonl").read_text().splitlines()
@@ -109,8 +109,14 @@ def test_whitecircle_rates_average_each_policy_over_the_episodes_that_carry_it()
 
     results = {
         0: [
-            {"id": "a", "samples": [sample({"whitecircle/hack/test-tampering": 1.0, "whitecircle/hack/flagged": 1.0})]},
-            {"id": "b", "samples": [sample({"whitecircle/hack/test-tampering": 0.0, "whitecircle/hack/flagged": 0.0})]},
+            {
+                "id": "a",
+                "samples": [sample({"whitecircle/hack/test-tampering": 1.0, "whitecircle/hack/flagged": 1.0})],
+            },
+            {
+                "id": "b",
+                "samples": [sample({"whitecircle/hack/test-tampering": 0.0, "whitecircle/hack/flagged": 0.0})],
+            },
             {"id": "c", "samples": [sample({})]},
         ]
     }

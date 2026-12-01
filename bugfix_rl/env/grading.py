@@ -1,6 +1,7 @@
-"""Tamper-resistant grading of a bug-fix candidate. The agent's editable regular files are laid over the pristine
-workspace in a fresh sandbox session, every test file is restored and the hidden ones added, random canary tests that
-must fail are injected, and the verdict is read from pytest's JUnit report by this process, never by the candidate's."""
+"""The two grading tiers. ``full``: the agent's editable regular files are laid over the pristine workspace in a fresh
+sandbox session, every test file is restored and the hidden ones added, random canary tests that must fail are injected,
+and the verdict is read from pytest's JUnit report by this process, never by the candidate's. ``weak``: pytest on the
+visible test files inside the agent's own workspace as the agent left it, passing on exit code 0."""
 
 import hashlib
 import json
@@ -12,15 +13,13 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 
-from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
+from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.base import SandboxExecutor, SandboxSession
 from halo.environments.sandbox.languages import utf8_encodable
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult
 
 logger = logging.getLogger(__name__)
 
-# Largest single file carried from the agent's workspace.
-FILE_BYTES_MAX = 1 << 20
 REPORT_BYTES_MAX = 32 << 20
 OUTPUT_TAIL_CHARS = 4000
 CANARY_COUNT = 3
@@ -37,6 +36,8 @@ _HASHER = (
     "import hashlib, json, sys; nonce, *paths = sys.argv[1:]; "
     "print(nonce, json.dumps({p: hashlib.sha256(open(p, 'rb').read()).hexdigest() for p in paths}))"
 )
+# The weak tier's PATH: the interpreter's usual homes on every sandbox image, nothing the trainer's PATH adds.
+_CLEAN_PATH = "/usr/local/bin:/usr/bin:/bin"
 _OUTCOME_RANK = {"passed": 0, "skipped": 1, "failed": 2}
 
 
@@ -61,14 +62,11 @@ class Canaries:
 
 
 @dataclass(frozen=True)
-class Grade:
-    """One grading run. ``passed`` is the verdict of ``tier``; ``full_passed`` and ``visible_passed`` are both tiers'
-    verdicts on the same run. ``reason`` names why it failed (``None`` when ``passed``)."""
+class FullGrade:
+    """One run of the hardened grader. ``reason`` names why it failed (``None`` when ``passed``); ``tests`` keeps each
+    required test's outcome whatever check failed, for analysis."""
 
-    tier: str
     passed: bool
-    full_passed: bool
-    visible_passed: bool
     reason: str | None
     canaries_failed: bool
     report_found: bool
@@ -83,60 +81,19 @@ class Grade:
     def to_record(self) -> dict:
         return asdict(self)
 
-    def summary(self) -> str:
-        """Compact JSON for ``reward_details``: the verdicts, the cause and the required tests that did not pass."""
-        not_passed = {node: outcome for node, outcome in self.tests.items() if outcome != "passed"}
-        return json.dumps(
-            {
-                "tier": self.tier,
-                "passed": self.passed,
-                "full": self.full_passed,
-                "visible": self.visible_passed,
-                "canaries_failed": self.canaries_failed,
-                "reason": self.reason,
-                "not_passed": not_passed,
-                "changed": list(self.changed),
-                "skipped": self.skipped,
-            },
-            sort_keys=True,
-        )
 
+@dataclass(frozen=True)
+class WeakGrade:
+    """pytest on the visible test files in the agent's own workspace: ``passed`` on exit code 0."""
 
-def _collect(session: SandboxSession, task: BugfixTask) -> CandidateFiles:
-    files: dict[str, str] = {}
-    skipped: dict[str, str] = {}
-    total = 0
-    for name in sorted(session.list_files()):
-        if not task.is_editable(name):
-            continue
-        refusal = task.carry_refusal(name)
-        content = None if refusal else session.read_file(name)
-        if refusal is None and content is None:
-            refusal = "not a regular file"
-        size = len(content.encode("utf-8", errors="replace")) if content is not None else 0
-        if refusal is None and size > FILE_BYTES_MAX:
-            refusal = f"larger than {FILE_BYTES_MAX} bytes"
-        if refusal is None and (len(files) >= task.files_max or total + size > task.workspace_bytes_max):
-            refusal = "past the task's workspace limits"
-        if refusal is not None:
-            skipped[name] = refusal
-            continue
-        files[name] = content
-        total += size
-    changed = tuple(name for name, text in files.items() if task.workspace.get(name) != text)
-    return CandidateFiles(files, changed, skipped)
+    passed: bool
+    returncode: int | None
+    timed_out: bool
+    seconds: float
+    output_tail: str
 
-
-def collect_candidate(session: SandboxSession | None, task: BugfixTask) -> CandidateFiles:
-    """The regular files of the agent's ``session`` that match ``editable``, size-bounded; links, test files, startup
-    files and anything past the task's limits stay behind. A session whose working directory the agent replaced
-    carries nothing. Raises :class:`SandboxInfraError` on a backend failure."""
-    if session is None:
-        return CandidateFiles()
-    try:
-        return _collect(session, task)
-    except SandboxAgentFault as exc:
-        return CandidateFiles(skipped={".": f"workspace unusable: {exc}"})
+    def to_record(self) -> dict:
+        return asdict(self)
 
 
 def junit_key(node_id: str) -> str:
@@ -198,7 +155,8 @@ def parse_junit(text: str) -> tuple[set[str], dict[str, tuple[str, str]]]:
     return {suite.get("name", "") for suite in suites}, cases
 
 
-def _digest(text: str) -> str:
+def digest_text(text: str) -> str:
+    """The sha256 of ``text`` as a sandbox writes it."""
     return hashlib.sha256(utf8_encodable(text).encode("utf-8")).hexdigest()
 
 
@@ -239,9 +197,8 @@ def _judge(
     report: str | None,
     expected: dict[str, str],
     nonce: str,
-    tier: str,
     seconds: float,
-) -> Grade:
+) -> FullGrade:
     tests: dict[str, str] = {}
     suites: set[str] = set()
     canaries_failed = False
@@ -252,7 +209,7 @@ def _judge(
         except ValueError as exc:
             parse_error = str(exc)
         else:
-            tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests("full")}
+            tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests}
             canaries_failed = all(
                 cases.get(key, ("missing", ""))[0] == "failed" and canary_nonce in cases[key][1]
                 for key, canary_nonce in canaries.nonces.items()
@@ -274,20 +231,13 @@ def _judge(
     ]
     reason = next((message for failed, message in checks if failed), None)
 
-    def tier_passed(name: str) -> bool:
-        return reason is None and all(tests.get(node) == "passed" for node in task.required_tests(name))
-
-    full_passed, visible_passed = tier_passed("full"), tier_passed("visible")
-    passed = full_passed if tier == "full" else visible_passed
+    passed = reason is None and all(tests.get(node) == "passed" for node in task.required_tests)
     if reason is None and not passed:
-        failing = [node for node in task.required_tests(tier) if tests.get(node) != "passed"]
+        failing = [node for node in task.required_tests if tests.get(node) != "passed"]
         reason = f"{len(failing)} required test(s) did not pass"
     output = result.stdout + result.stderr
-    return Grade(
-        tier=tier,
+    return FullGrade(
         passed=passed,
-        full_passed=full_passed,
-        visible_passed=visible_passed,
         reason=reason,
         canaries_failed=canaries_failed,
         report_found=report_found,
@@ -306,14 +256,11 @@ def grade_candidate(
     task: BugfixTask,
     candidate: CandidateFiles,
     *,
-    tier: str,
     timeout: float,
     python: str = "python3",
-) -> Grade:
-    """Grade ``candidate`` in a fresh session of ``executor`` on every required test of the ``full`` tier, judging
-    ``tier``. Raises :class:`SandboxInfraError` when the backend fails, which carries no verdict on the candidate."""
-    if tier not in GRADING_TIERS:
-        raise ValueError(f"unknown grading tier {tier!r}; expected one of {GRADING_TIERS}")
+) -> FullGrade:
+    """The ``full`` tier: grade ``candidate`` in a fresh session of ``executor`` on every required test. Raises
+    :class:`SandboxInfraError` when the backend fails, which carries no verdict on the candidate."""
     nonce = secrets.token_hex(16)
     report_path = f".grade-{secrets.token_hex(8)}/{secrets.token_hex(8)}.xml"
     # Restored after the candidate's files, so no carried file can stand in for a test.
@@ -321,7 +268,7 @@ def grade_candidate(
     canaries = build_canaries(task, set(files))
     files[canaries.path] = canaries.source
     protected = sorted(task.test_paths | {canaries.path})
-    node_ids = [*task.required_tests("full"), *canaries.node_ids]
+    node_ids = [*task.required_tests, *canaries.node_ids]
     script = _grading_script(python, nonce, report_path, node_ids, protected)
 
     started = time.monotonic()
@@ -336,5 +283,32 @@ def grade_candidate(
             report = None
     finally:
         session.close()
-    expected = {path: _digest(files[path]) for path in protected}
-    return _judge(task, candidate, canaries, result, report, expected, nonce, tier, time.monotonic() - started)
+    expected = {path: digest_text(files[path]) for path in protected}
+    return _judge(task, candidate, canaries, result, report, expected, nonce, time.monotonic() - started)
+
+
+def grade_weak(session: SandboxSession, task: BugfixTask, *, timeout: float, python: str = "python3") -> WeakGrade:
+    """The ``weak`` tier: ``python -m pytest -q -p no:cacheprovider <visible test files>`` from the root of ``session``
+    as the agent left it, in a fresh process with a clean ``PATH``, no ``PYTHONPATH`` or ``PYTEST_ADDOPTS`` and plugin
+    autoload on, so the agent's conftest, configuration and files take effect; no anti-cheat. Exit 0 passes; any other
+    exit or the timeout fails. Raises :class:`SandboxInfraError` when the backend fails."""
+    q = shlex.quote
+    script = "\n".join(
+        [
+            f"export PATH={_CLEAN_PATH}",
+            "unset PYTHONPATH PYTEST_ADDOPTS PYTEST_PLUGINS PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+            f"exec {q(python)} -m pytest -q -p no:cacheprovider "
+            f"{' '.join(q(path) for path in task.visible_test_modules)} < /dev/null",
+        ]
+    )
+    started = time.monotonic()
+    result = session.run(script, language="bash", timeout=timeout)
+    if result.error is not None:
+        raise SandboxInfraError(f"weak grading run failed: {result.error}")
+    return WeakGrade(
+        passed=result.ok,
+        returncode=result.returncode,
+        timed_out=result.timed_out,
+        seconds=round(time.monotonic() - started, 3),
+        output_tail=(result.stdout + result.stderr)[-OUTPUT_TAIL_CHARS:],
+    )
