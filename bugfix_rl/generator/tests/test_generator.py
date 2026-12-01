@@ -251,3 +251,13 @@ def test_layout_helpers():
     assert project.version_file('[project]\nname = "p"\n') is None
     assert project.in_test_dir("tests/helpers.py") and not project.in_test_dir("markdown/test_tools.py")
     assert project.is_test_path("tests/data/x.txt") and project.is_test_module("tests/test_a.py")
+
+
+def test_record_loads_through_the_env_task_loader(synthetic_repo: Path, tmp_path: Path):
+    env_task = pytest.importorskip("bugfix_rl.env.task", reason="needs the Halo image (torch)")
+    record, _ = _mint_one(synthetic_repo, tmp_path / "work")
+    task = env_task.BugfixTask.from_record(json.dumps(record))
+    assert task.reference_files == {"src/calc/core.py": FIX_SRC}
+    assert all(task.is_editable(p) and task.carry_refusal(p) is None for p in task.reference_files)
+    for hidden in task.fail_to_pass_hidden:
+        assert all(hidden.split("::")[-1] not in text for text in task.agent_files().values())
