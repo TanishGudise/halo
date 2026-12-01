@@ -88,7 +88,8 @@ def _row_block_masks(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> list[BlockMask]:
     """One mask per batch row, each over ``max(length, _MIN_ROW_LENGTH)`` tokens: a padding token past ``length``
-    reaches itself alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
+    reaches itself alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares; a batch
+    whose rows share their mask asks for ``batch`` 1 and gets the one mask every row runs under."""
     cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
     if cache is None:
         cache = {}

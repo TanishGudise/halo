@@ -214,11 +214,15 @@ def _attend(query, key, value, relative, sinks, window, position_ids) -> torch.T
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("length", [LENGTH, 300], ids=["padded past one tile", "several tiles"])
+@pytest.mark.parametrize(
+    "length", [LENGTH, kernel._MIN_ROW_LENGTH, 300], ids=["padded past one tile", "one tile and one", "several tiles"]
+)
 @pytest.mark.parametrize("window", [None, 16], ids=["full", "sliding"])
 @pytest.mark.parametrize("shared_positions", [False, True], ids=["no positions", "one position row"])
 def test_rows_that_share_a_mask_run_as_one_call_equal_to_each_row_alone(dtype, length, window, shared_positions):
-    """Outputs and the gradients of query, key, value and sinks bit for bit. Under aot_eager on CPU FlexAttention
+    """Outputs and the gradients of query, key, value and sinks, to the dtype's default tolerance: on CPU the call
+    reaches FlexAttention's unfused fallback, whose batched matmuls can sum in another order than one row's (one fp32
+    case was 1 ulp apart), while the GPU row holds the compiled kernel to the bit. Under aot_eager on CPU FlexAttention
     gives a captured non-leaf tensor no gradient, so the relative logits' gradient is held to eager by the GPU row."""
     batch = 3
     inputs = _attention_inputs(batch, length, dtype)
@@ -235,14 +239,14 @@ def test_rows_that_share_a_mask_run_as_one_call_equal_to_each_row_alone(dtype, l
         alone = torch.cat([_attend(*(t[row : row + 1] for t in inputs), window, position_ids) for row in range(batch)])
         assert len(calls) == 1 + batch
         alone.backward(grad_out)
-    assert torch.equal(together, alone)
+    torch.testing.assert_close(together, alone)
     for name, got, expected in zip(
         ("query", "key", "value", "sinks"),
         together_grads[:3] + together_grads[4:],
         [t.grad for t in inputs[:3] + inputs[4:]],
         strict=True,
     ):
-        assert torch.equal(got, expected), name
+        torch.testing.assert_close(got, expected, msg=lambda message, name=name: f"{name}: {message}")
     assert not torch.equal(together[0], together[1]), "rows that attend alike prove nothing"
 
 

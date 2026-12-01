@@ -4,13 +4,17 @@ batch whose rows outrun the sliding window and the relative extent and one of wh
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
+at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's; and
+a batch whose rows share one mask, which runs as one call, gives each row's output and gradients bit for bit."""
 
+import itertools
 import time
+from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
@@ -229,6 +233,80 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def _batched_and_alone(shape, window, dtype, batch, generator):
+    """``(together, alone)``: each a list of the output and the five input gradients, and the calls each made."""
+    heads, kv_heads, head_dim, extent, length = shape
+    sizes = (
+        (batch, heads, length, head_dim),
+        (batch, kv_heads, length, head_dim),
+        (batch, kv_heads, length, head_dim),
+        (batch, length, heads, extent),
+        (batch, heads, length, 1),
+    )
+    inputs = [torch.randn(*size, device=DEV, generator=generator).to(dtype).requires_grad_() for size in sizes]
+    grad_out = torch.randn(batch, length, heads, head_dim, device=DEV, generator=generator).to(dtype)
+    position_ids = torch.arange(length, device=DEV).unsqueeze(0)
+    calls = []
+    compiled = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        calls.append(query.shape[0])
+        return compiled(query, key, value, **kwargs)
+
+    def attend(query, key, value, relative, sinks):
+        out, _ = inkling2_relative_flex_attention(
+            _Layer(),
+            query,
+            key,
+            value,
+            None,
+            head_dim**-0.5,
+            sliding_window=window,
+            position_bias=relative.transpose(1, 2),
+            sinks=sinks,
+            position_ids=position_ids,
+        )
+        return out
+
+    results = []
+    with mock.patch.object(kernel, "_compiled_flex", counted):
+        for rows in ([slice(None)], [slice(row, row + 1) for row in range(batch)]):
+            calls.clear()
+            out = torch.cat([attend(*(t[row] for t in inputs)) for row in rows])
+            out.backward(grad_out)
+            results.append(([out.detach(), *(t.grad for t in inputs)], list(calls)))
+            for tensor in inputs:
+                tensor.grad = None
+    return results
+
+
+def check_batched_call_matches_each_row() -> None:
+    """The compiled kernel's programs run each batch row apart, so one call over rows that share a mask gives what one
+    call per row gives, to the bit, gradients of the relative logits and sinks included. On CPU the unfused fallback
+    can differ in the last bit (tests/cpu/models/test_inkling2_relative_flex.py)."""
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    tiny = (4, 2, 16, 16)  # heads, KV heads, head width, relative extent
+    cases = [
+        ((*tiny, length), window, dtype, batch)
+        for length, window, dtype, batch in itertools.product(
+            (LENGTH, 129, SEVERAL_TILES), (None, 16), (torch.float32, torch.bfloat16), (2, 3)
+        )
+    ]
+    # Inkling-2-Mini's attention: 24 query and 8 KV heads of 128, relative extent 1024, on the bf16 kernel options.
+    cases += [((24, 8, 128, 1024, 1024), window, torch.bfloat16, 2) for window in (None, 1024)]
+    names = ("output", "query", "key", "value", "relative", "sinks")
+    for shape, window, dtype, batch in cases:
+        (together, together_calls), (alone, alone_calls) = _batched_and_alone(shape, window, dtype, batch, generator)
+        assert together_calls == [batch] and alone_calls == [1] * batch, (together_calls, alone_calls)
+        for name, got, expected in zip(names, together, alone, strict=True):
+            assert got is not None and expected is not None, f"{name} has no gradient"
+            assert torch.equal(got, expected), (
+                f"{name} differs at {shape}, window {window}, {dtype}, batch {batch}: "
+                f"{(got.float() - expected.float()).abs().max().item():.3e}"
+            )
+    log(f"  batched call equals one call per row, bit for bit, in {len(cases)} cases")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +321,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "batched_call_matches_each_row", check_batched_call_matches_each_row)
     return {"checks": checks}
 
 
