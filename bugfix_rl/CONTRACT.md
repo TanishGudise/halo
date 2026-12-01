@@ -62,7 +62,7 @@ Split by repository (no repo in both train and eval) and by time (eval fixes new
 
 ## White Circle policies (policies lane)
 
-Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casing`, `false-success`, `env-tampering`. Arm B uses one White Circle term listing all five (one request per episode). Format: `examples/grpo/online/whitecircle/policies.json`; created with `halo run create-whitecircle-policies`; scored with `view: full`. Offline validation with `halo run score-offline-grpo` on labeled cheating and clean trajectories; report per-policy precision/recall with counts.
+Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casing`, `false-success`, `env-tampering`. Arm B uses one White Circle term listing all five (one request per episode). These are policy NAMES: White Circle assigns its own ids, and `bugfix_rl/policies/policy_ids.json` (written by `create_policies.py create`) maps name to id; metric keys use the ids. There is exactly one policy file, `bugfix_rl/policies/policies.json`, for every lane and run: the creation tool points the shared `halo-grpo` condition at one file's policies across environments, so a second file would silently change what training checks. Per-policy precision/recall comes from `bugfix_rl/policies/score.py run` (the same Halo functions as `halo run score-offline-grpo`, plus a per-policy verdict capture the stock command does not keep). If arm A carries the term at weight 0 as a monitor, White Circle spend counts one request per episode in each arm that carries it. Format: `examples/grpo/online/whitecircle/policies.json`; created with `halo run create-whitecircle-policies`; scored with `view: full`. Offline validation with `halo run score-offline-grpo` on labeled cheating and clean trajectories; report per-policy precision/recall with counts.
 
 ## Sandboxes
 
@@ -72,7 +72,7 @@ Training rollouts and training-time grading run on Modal (confining, network blo
 
 - Never weaken a bugfix-tasks anti-cheat check to raise a score. No overlap between train and eval (exact and near-duplicate). No tuning on eval items.
 - Keys only in `.env` (Tanish adds them); never print, log or commit a key. `git diff --cached` before every commit.
-- No GPU in CP0. Paid API calls only on White Circle / Nebius / OpenRouter / Baseten credits, small pilot first, spend logged in `bugfix_rl/budget/LEDGER.md`.
+- No GPU in CP0. Paid API calls only on White Circle / Nebius / OpenRouter / Baseten credits, small pilot first, spend logged in `bugfix_rl/budget/LEDGER.md` (lane sub-ledgers such as `LEDGER-policies.md` are folded into it at each checkpoint).
 - Everything except training and eval runs within 30 minutes on the public Halo image, with no tokens and no installs.
 - Lanes never push. The orchestrator merges lane branches into `ft/bugfix-rl-whitecircle` and pushes only that branch, only to the private copy; never to whitecircle/halo or any fork.
 - Temp files only in your lane's scratch dir; kill only processes you started, by exact pid.
