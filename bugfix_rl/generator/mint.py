@@ -88,6 +88,7 @@ def mint(
     workers: int,
     repos_filter: list[str] | None = None,
     newer_than: dt.datetime | None = None,
+    max_candidates_per_repo: int | None = None,
 ) -> dict:
     t_start = time.monotonic()
     entries = json.loads(pool_file.read_text())["repos"]
@@ -109,6 +110,17 @@ def mint(
         cands += found
         scan_skips.update(skipped)
     cands.sort(key=lambda c: c.order_key)
+    if max_candidates_per_repo is not None:
+        # Keeps the first K of each repository in the fixed order, so a few very active repositories with
+        # unrunnable tests (a missing test dependency) cannot take most of the time budget.
+        seen: Counter = Counter()
+        capped = []
+        for c in cands:
+            seen[c.repo] += 1
+            if seen[c.repo] <= max_candidates_per_repo:
+                capped.append(c)
+        scan_skips["over the per-repository candidate cap"] += len(cands) - len(capped)
+        cands = capped
     log.info("mint: %d repos, %d candidates in %s..%s", len(repos), len(cands), since, until)
     version = code_version()
     accepted: list[tuple[dict, dict]] = []
@@ -169,6 +181,7 @@ def mint(
         "code_version": version,
         "repos": len(repos),
         "candidates": len(cands),
+        "max_candidates_per_repo": max_candidates_per_repo,
         "candidates_tried": tried,
         "tasks": len(accepted),
         "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),

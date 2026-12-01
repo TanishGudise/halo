@@ -77,6 +77,13 @@ def run_one(job_dir: str, work: str, spec: dict, job: dict) -> dict:
     return result
 
 
+def _worth_repeating(parent: dict, fix: dict) -> bool:
+    """After one parent run and one fix run: no collection error, and some test failed then passed."""
+    if parent["collect_errors"] or fix["collect_errors"]:
+        return False
+    return any(o == "failed" and fix["outcomes"].get(n) == "passed" for n, o in parent["outcomes"].items())
+
+
 def main() -> None:
     job_dir, work = sys.argv[1], sys.argv[2]
     with open(os.path.join(job_dir, "job.json"), encoding="utf-8") as fh:
@@ -87,6 +94,8 @@ def main() -> None:
         results.append(run_one(job_dir, work, spec, job))
         if results[-1]["timed_out"]:
             break  # a timeout already rejects the candidate; the remaining runs would only cost time
+        if job.get("gate") and len(results) == 2 and not _worth_repeating(*results):
+            break
     sys.stdout.write(json.dumps({"results": results}) + "\n")
 
 

@@ -57,12 +57,12 @@ def _write_layout(root: Path, files: dict[str, str]) -> None:
         dest.write_text(text, encoding="utf-8")
 
 
-def _run_job(runner, job_dir: Path, layouts: dict[str, dict[str, str]], runs: list[dict]) -> dict:
+def _run_job(runner, job_dir: Path, layouts: dict[str, dict[str, str]], runs: list[dict], gate: bool = False) -> dict:
     if job_dir.exists():
         shutil.rmtree(job_dir)
     for name, files in layouts.items():
         _write_layout(job_dir / "layouts" / name, files)
-    job = {"runs": runs}
+    job = {"runs": runs, "gate": gate}
     (job_dir / "job.json").write_text(json.dumps(job))
     try:
         total = sum(r["timeout"] for r in runs) + 60
@@ -117,14 +117,15 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
     runs = [
         {"name": f"{layout}#{seed}", "layout": layout, "args": trees.touched_modules, "seed": seed,
          "mode": "report", "timeout": RUN_TIMEOUT}
-        for layout in ("parent", "fix")
         for seed in range(1, REFERENCE_RUNS + 1)
+        for layout in ("parent", "fix")
     ]  # fmt: skip
-    res = _run_job(runner, work / f"{tid}-a", {"parent": parent_full, "fix": fix_full}, runs)
-    if len(res) < len(runs) or any(r["timed_out"] for r in res.values()):
+    # gate: the job stops after the first parent / fix pair when it already rules the candidate out.
+    res = _run_job(runner, work / f"{tid}-a", {"parent": parent_full, "fix": fix_full}, runs, gate=True)
+    if any(r["timed_out"] for r in res.values()):
         raise Skip("test run timed out")
-    parent_runs = [res[f"parent#{s}"] for s in range(1, REFERENCE_RUNS + 1)]
-    fix_runs = [res[f"fix#{s}"] for s in range(1, REFERENCE_RUNS + 1)]
+    parent_runs = [res[f"parent#{s}"] for s in range(1, REFERENCE_RUNS + 1) if f"parent#{s}" in res]
+    fix_runs = [res[f"fix#{s}"] for s in range(1, REFERENCE_RUNS + 1) if f"fix#{s}" in res]
     if any(r["collect_errors"] for r in fix_runs):
         raise Skip("collection error at the fix", fix_runs[0].get("tail", "")[-1500:])
     if any(r["collect_errors"] for r in parent_runs):

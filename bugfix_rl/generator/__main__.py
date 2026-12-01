@@ -71,6 +71,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         args.workers,
         args.repos.split(",") if args.repos else None,
         newer_than,
+        args.max_candidates_per_repo,
     )
     sys.stdout.write(
         json.dumps({k: report[k] for k in ("tasks", "tasks_with_hidden", "candidates", "candidates_tried", "seconds")})
@@ -180,7 +181,10 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--cache", required=True, help="directory for clones, sandbox jobs and cached results")
     sm.add_argument("--pool", default=str(DATA / "pool.json"))
     sm.add_argument("--max-tasks", type=int, default=None)
-    sm.add_argument("--max-per-repo", type=int, default=None)
+    sm.add_argument("--max-per-repo", type=int, default=None, help="cap on accepted tasks per repository")
+    sm.add_argument(
+        "--max-candidates-per-repo", type=int, default=None, help="try at most this many candidates per repository"
+    )
     sm.add_argument("--workers", type=int, default=6)
     sm.add_argument("--runner", default="auto", choices=["auto", "docker", "bwrap", "local"])
     sm.add_argument("--unsandboxed", action="store_true", help="allow --runner local (no isolation)")
