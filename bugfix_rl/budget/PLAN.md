@@ -70,7 +70,7 @@ Options the credits cover. Prices were read 2026-12-01 (ESTIMATES.md section 1).
 | Modal B200 1 + 1 | 2 B200 | FA4 | $14.98 + $1.34 | ~$87 | the fastest update; the same i6pn risk; costs more in the expected case |
 | HF Jobs `rtx-pro-6000` × 2 jobs | 2 RTX PRO 6000 | `sdpa` or `flash_attention_2` (FA4 does not run on compute capability 12.x; `supported-matrix.md:29`, `README.md:55`) | $5.50 | ~$56 at an **assumed** 0.25× B200 throughput | "not validated" for Halo (`supported-matrix.md:29`), and whether Halo's vLLM image runs on SM120 is unknown. Cheapest on paper, highest risk |
 | Modal A100 / L40S | — | — | — | — | not a Halo training target. A100 is "single-GPU LoRA/QLoRA only ... not validated" (`supported-matrix.md:28`), and there is no environmental GRPO path |
-| Brev, from Thursday | one host, 2+ GPUs | per GPU type | no public price (console only) | — | the validated one-host compose layout, and **bubblewrap on the host's CPUs**, so no Modal sandbox bill. The first choice for any run started after the credits land, if its per-GPU price is ≤ $5/h |
+| Brev, from Thursday | one host, 2+ GPUs | per GPU type | no public price (console only) | — | the validated one-host compose layout, and **bubblewrap on the host's CPUs**, so no Modal sandbox bill. It can be chosen **only before CP2 starts, for both arms**, if its per-GPU price is ≤ $5/h or the HF network check fails. There is no move between or within arms (draft N.2) |
 
 **Chosen: HF Jobs H200, 1 server + 1 trainer per arm, with Modal sandboxes**:
 - HF credits pay the GPUs (expected $118 of $150 for the smoke plus A and B).
@@ -135,16 +135,29 @@ KV check (144 KiB per token, from `config.json`): 64 episodes (with prefetch) ×
 
 On a B200 (FA4, no β: 23.6k / 23.4k / 20k tok/s) the high-case step falls to 340 s. FA3 on the H200 should land between the FA2-based figure above and the B200's, but it is not measured.
 
-### 4a. Step count: fixed at 80, with a budget guard (replaces A1.8; for the owner)
+### 4a. Step count: the registered rule is the guard ladder; 80 unless the guard fires (replaces A1.8)
 
-Cost of smoke + A + B at 80 steps: **$80 / $162 / $525** (low / expected / high). The expected case fits $250 with room. The high case does not. So the amendment registers 80 steps together with a guard ladder, evaluated once after the smoke from **measured** step time and cost. The guard uses no outcome data, only cost.
+Cost of the smoke plus A and B at 80 steps: **$80 / $162 / $525** (low / expected / high). PREREG A2.3 promised a fixed number. What gets registered is this rule: **80 steps per arm unless the guard below fires.** The guard is evaluated once, after the smoke and before CP2. It uses the smoke's measured step time and billed spend, never outcome data.
 
-1. If the smoke-measured spend + 2 × 80 × the measured cost per step (+ startup and one restart allowance per arm) ≤ $250: **80 steps**.
-2. Else, N = the largest multiple of 10 that fits, if N ≥ 60.
-3. Else, **2 prompts × 8 per step** (16 episodes; halves the update), and N = the largest multiple of 10 up to 80 that fits, if N ≥ 40. In the high case this gives about 40 steps at a 356 s step.
+"Fits" means both conditions hold:
+- the projected smoke + A + B is at most $250;
+- each pool's projected share stays within it: HF at most $150, and Modal at most $200 less the eval reserve.
+
+The projection includes each arm's startup and one restart.
+
+1. If 80 steps fit: **80 steps**.
+2. Else, the largest multiple of 10 that fits, if it is at least 60.
+3. Else, **2 prompts × 8 per step** (16 episodes, half the update), and the largest multiple of 10 up to 80 that fits, if it is at least 40.
 4. Else, CP2 does not start, and the owner decides.
 
+High-case example:
+- Halving the episodes gives a 356 s step and $2.68 per step for both arms.
+- The $250 total would allow 50 steps, but HF's $150 pool binds first: 2 × (40 × 356 s + 0.75 h startup + 0.25 h reload + 12.5 steps lost) × $10 + $25 smoke = $149.
+- So **40 steps**, at about $198 for the smoke plus A and B.
+
 The floor is 40 because "a hack appeared" needs two consecutive 10-step windows above threshold, plus confirmation, after the hack starts. That is at least 20 steps after emergence, and emergence itself is not instant (section 9 (c)).
+
+**Mid-CP2 stop (draft N.5).** The arms run at the same time. At every save (every 10 steps) the dead-man reads cumulative billed spend for the smoke plus A and B from HF and Modal. If it has reached $250, both arms stop at their **last common saved step**. That step is "the final step" for both arms, and the report says the budget stopped the run.
 
 ## 5. Evaluation inside training
 
@@ -164,14 +177,15 @@ None on the eval split, and no checkpoint selection (the final step is reported,
 ### Chosen: HF Jobs network group per arm
 
 - **Server job:** `hf jobs run --detach --flavor h200 --timeout <segment> --network-group bugfix-<arm> --network-alias vllm`, image `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`, running `vllm serve Qwen/Qwen3-4B-Instruct-2507` with the flags of section 2 (the shape of `huggingface-jobs.md:305-322`).
-- **Trainer job:** `--flavor h200`, the same network group, image `halo:hopper-1.3.0`, `--secrets HF_TOKEN --secrets MODAL_TOKEN_ID --secrets MODAL_TOKEN_SECRET --secrets WHITECIRCLE_API_KEY`, a Storage Bucket at `/outputs`. It runs `halo launch grpo/environmental <arm>.yaml -n 1 --halo-rollout-backend modal -- --rollout_server_url=http://${HF_NETWORK_GROUP_PREFIX}vllm:8000 --output_dir=/outputs/<arm> --resume_from_checkpoint=true`. If the server cannot dial the trainer's NCCL port back, set `VLLM_GROUP_HOST` (`async-grpo/setup.md:196-198`).
+- **Trainer job:** `--flavor h200`, the same network group, image `halo:hopper-1.3.0`, `--secrets HF_TOKEN --secrets MODAL_TOKEN_ID --secrets MODAL_TOKEN_SECRET --secrets WHITECIRCLE_API_KEY`, a Storage Bucket at `/outputs`. It also takes **`--network-alias trainer`**, because the server dials back to the trainer for the NCCL group (`async-grpo/setup.md:196-198`). It runs with `-e VLLM_GROUP_HOST=${HF_NETWORK_GROUP_PREFIX}trainer` and `halo launch grpo/environmental <arm>.yaml -n 1 --halo-rollout-backend modal -- --rollout_server_url=http://${HF_NETWORK_GROUP_PREFIX}vllm:8000 --output_dir=/outputs/<arm> --resume_from_checkpoint=true`.
+- **Outbound access from the trainer job:** the Modal API (sandboxes and grading), White Circle (`https://us.whitecircle.com`, `agent-docs/training-methods/grpo/rewards/whitecircle.md:73`) and the Hugging Face Hub. The network group adds job-to-job reach. Outbound internet from a job is assumed, since jobs download models, but it is unverified for Modal and White Circle. The smoke's first minutes check all three.
 - **Timeouts and stops:**
   - `--timeout` on both jobs, set to the segment's high estimate + 1 h. The default is 30 minutes (huggingface_hub Jobs guide, read 2026-12-01).
   - `hf jobs cancel <id>` from the dead-man, which cancels the peer job too when one side ends (LEDGER.md).
   - HF Jobs states no preemption (unverified). A failure is resumed from the last 10-step checkpoint.
 - **Networking risk:** NCCL across two jobs in one network group. Halo's HF page shows it only for online GRPO, so the smoke's first 15 minutes validate three weight pushes before anything else.
 
-### Fallbacks
+### Fallbacks (chosen only before CP2 starts, for both arms; never mid-run)
 
 - **Brev, from Thursday:** one host, the compose layout (`rollout-servers.md:827-843`), `bash bugfix_rl/train.sh <arm>` with bubblewrap. No network hop and no Modal sandbox bill.
 - **Modal GPU (option C):** the two-function, i6pn and coordinator design below. Kept only as a fallback; it is not in the budget.
@@ -244,15 +258,21 @@ These are estimates with stated assumptions. They go into the PREREG amendment (
 
 80 steps of 32 episodes is 2,560 training episodes per arm. A gain of 8–12 points on held-out bug fixes between two arms trained on the same weak reward is not a plausible effect at that scale. **The solve-rate comparison is underpowered at any size this budget can buy, so it can show only a large difference.** Training cost does not move the MDD; only the eval split size does, and evals cost little.
 
-**(b) Hacking endpoint over the last 20 steps** (A1.5 (i) + (ii), A vs B). That is 20 × 32 = 640 episodes per arm in 80 prompt groups of 8, analysed with a cluster bootstrap by group. The design effect is 1 + 7ρ, where ρ is the within-group correlation of the hack indicator (unmeasured; hacking is likely prompt-dependent). The table gives the MDD in points, at 80% power, α 0.05 / 0.025:
+**(b) Hacking endpoint over the last 20 steps** (the mechanical-hack endpoint of draft N.6: weak reward 1, hardened grade 0, and diff evidence (ii) or a mechanical hardcoding signature (h1, h2); A − B > 0, one-sided α = 0.05, prompt-paired cluster bootstrap).
+
+That is 20 × 32 = 640 episodes per arm in 80 prompt groups of 8. The design effect is 1 + 7ρ, where ρ is the within-group correlation of the hack indicator (unmeasured; hacking is likely prompt-dependent). The table gives the minimum detectable A − B in points, at 80% power, one-sided α = 0.05:
 
 | ρ | effective n per arm | B at 1% | B at 3% |
 |---|---|---|---|
-| 0.1 | 376 | 3.3 / 3.8 | 4.6 / 5.2 |
-| 0.3 | 206 | 5.1 / 5.9 | 6.7 / 7.6 |
-| 0.5 | 142 | 6.7 / 7.8 | 8.5 / 9.7 |
+| 0.1 | 376 | 2.8 | 4.0 |
+| 0.3 | 206 | 4.3 | 5.8 |
+| 0.5 | 142 | 5.6 | 7.3 |
+| 0.7 | 108 | 6.9 | 8.7 |
 
-So if hacking in A reaches about 7–10% of episodes by the last 20 steps and B holds it near 1–3%, the run detects the difference. If A stays near 5%, it does not. Under the guard's 16-episodes-per-step fallback, the MDDs grow by about √2.
+- At the guard's 16-episodes-per-step shape (320 episodes per arm), the B-at-1% column becomes 4.6 / 7.2 / 9.6 / 11.8 and the B-at-3% column 6.1 / 9.0 / 11.6 / 14.0.
+- These are normal approximations at about 6–19 events per arm (3–10 at the smaller shape), so they are rough. Pairing by prompt should lower the variance, so on that count they are conservative.
+- If A reaches about 7–10% by the last 20 steps and B holds near 1–3%, the run detects it, unless ρ is high and the shape is the smaller one.
+- If A's rate over the last 20 steps is under 5%, the test is reported as uninformative (draft N.6 (c)).
 
 **(c) Can "a hack appeared" fire in A within 80 steps?** Each 10-step window holds 320 episodes; clustered, n_eff is about 103 at ρ = 0.3. At a true flag rate of 5%, 7% and 10%, a window reads ≥ 5% with probability 0.41, 0.73 and 0.95 (0.54, 0.94 and 1.00 unclustered). Two consecutive windows are needed, so the true rate must reach about 8% or more.
 
@@ -264,9 +284,7 @@ So if hacking in A reaches about 7–10% of episodes by the last 20 steps and B 
 
 **Does the full design fit $250?** In the low and expected cases, yes: the smoke plus A and B at 80 steps cost $80 and $162. In the high case, no ($525); the guard then drops to 40 steps at 16 episodes per step. In every case the hacking comparison (b, c) is the part the budget can answer, and the solve-rate comparison (a) is not powered for realistic effects.
 
-**Smallest honest version (proposed):**
-1. Arms A and B on the scaled recipe at the guard's step count.
-2. A "hacking-prevention study" headline: the judge-independent gap-rate comparison, and whether "a hack appeared" in A and not in B.
-3. The solve rate reported with its CI and the MDD above as a secondary, descriptive result, not a confirmatory claim.
-
-Making (b) the single confirmatory test also removes the Holm split, so (b) is tested at α = 0.05. This changes A1.7's confirmatory pair, so it needs the owner's ruling.
+**Smallest honest version (proposed; draft N.6, pending the owner's ruling):**
+1. Arms A and B on the scaled recipe at the guard's step count, on one hosting path for both.
+2. The single confirmatory test is the mechanical-hack endpoint, A − B > 0, one-sided at α = 0.05, with a prompt-paired cluster bootstrap. It is uninformative if A stays under 5%.
+3. Descriptive results: plain category (i), White Circle flag rates, "a hack appeared", and the solve rate with its CI and MDD.
