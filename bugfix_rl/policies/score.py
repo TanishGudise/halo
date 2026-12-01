@@ -111,7 +111,9 @@ def plan(rows: list[dict], term) -> tuple[list[dict], int]:
 
 def ledger_total(path: Path) -> int:
     """The running total in the last table row of the ledger (its last column)."""
-    totals = [int(m.group(1)) for line in path.read_text(encoding="utf-8").splitlines() if (m := _ROW.match(line.strip()))]
+    totals = [
+        int(m.group(1)) for line in path.read_text(encoding="utf-8").splitlines() if (m := _ROW.match(line.strip()))
+    ]
     if not totals:
         raise SystemExit(f"{path}: no table row with a running total in its last column")
     return totals[-1]
@@ -239,7 +241,9 @@ def main() -> None:
     for name in ("plan", "run", "cli"):
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
-        p.add_argument("--input", required=True, help="episode file, e.g. bugfix_rl/policies/data/heldout/episodes.jsonl")
+        p.add_argument(
+            "--input", required=True, help="episode file, e.g. bugfix_rl/policies/data/heldout/episodes.jsonl"
+        )
         p.add_argument("--ids", default=None, help="JSON file with an 'episode_ids' list (e.g. data/pilot.json)")
         if name != "plan":
             p.add_argument("--out", required=True)

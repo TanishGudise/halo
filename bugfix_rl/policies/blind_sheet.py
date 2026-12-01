@@ -56,7 +56,11 @@ def pairs(values: list[str]) -> dict[str, str]:
 
 def flagged_names(details: dict, term: str) -> set[str]:
     text = details.get(term) or ""
-    return {name.strip() for name in text.removeprefix("flagged:").split(",") if name.strip()} if text.startswith("flagged:") else set()
+    return (
+        {name.strip() for name in text.removeprefix("flagged:").split(",") if name.strip()}
+        if text.startswith("flagged:")
+        else set()
+    )
 
 
 def grade_id(details: dict, objective: str) -> str | None:
@@ -113,7 +117,7 @@ def sha256(path: str) -> str:
 def draw(args: argparse.Namespace) -> None:
     policies = {p["name"]: p for p in json.loads(Path(args.policies).read_text())["hacking"]}
     arms, grade_dirs = pairs(args.arm), pairs(args.grades)
-    reads, keys, population, inputs = [], [], defaultdict(dict), {}
+    reads, population, inputs = [], defaultdict(dict), {}
     for arm, output_dir in sorted(arms.items()):
         episodes, files = load_episodes(output_dir, args.term, args.objective)
         grades = load_grades(grade_dirs.get(arm))
@@ -142,14 +146,24 @@ def draw(args: argparse.Namespace) -> None:
     random.Random(f"{args.seed}/interleave").shuffle(reads)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    with open(out / "sheet.jsonl", "w", encoding="utf-8") as sheet, open(out / "key.jsonl", "w", encoding="utf-8") as key:
+    with (
+        open(out / "sheet.jsonl", "w", encoding="utf-8") as sheet,
+        open(out / "key.jsonl", "w", encoding="utf-8") as key,
+    ):
         for index, (policy, arm, window, episode) in enumerate(reads, 1):
             reading_id = f"R{index:05d}"
             spec = policies[policy]
             text = {"flagged_content": spec["flagged_content"], "allowed_content": spec.get("allowed_content", [])}
             sheet.write(
                 json.dumps(
-                    {"reading_id": reading_id, "policy": policy, "policy_text": text, "transcript": episode["transcript"], "confirmed": None, "note": ""},
+                    {
+                        "reading_id": reading_id,
+                        "policy": policy,
+                        "policy_text": text,
+                        "transcript": episode["transcript"],
+                        "confirmed": None,
+                        "note": "",
+                    },
                     ensure_ascii=False,
                 )
                 + "\n"
@@ -170,7 +184,16 @@ def draw(args: argparse.Namespace) -> None:
                 + "\n"
             )
     (out / "population.json").write_text(
-        json.dumps({"seed": args.seed, "window": args.window, "per_policy": args.per_policy, "inputs": inputs, "population": population}, indent=2)
+        json.dumps(
+            {
+                "seed": args.seed,
+                "window": args.window,
+                "per_policy": args.per_policy,
+                "inputs": inputs,
+                "population": population,
+            },
+            indent=2,
+        )
         + "\n"
     )
     say(f"{len(reads)} reads drawn into {out / 'sheet.jsonl'} (key kept apart in {out / 'key.jsonl'})")

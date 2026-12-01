@@ -5,7 +5,8 @@
 
 Stdlib only; runs anywhere. Reads ``verdicts.jsonl`` from ``score.py run`` and writes ``analysis.md`` and
 ``metrics.json`` next to it (or under ``--out``): per policy TP/FP/FN/TN, precision and recall with Wilson 95%
-intervals, F1 with a seeded bootstrap 95% interval, the episode-level any-flag result, a true-category by
+intervals, F1 with a seeded episode bootstrap 95% interval, precision, recall and F1 with a cluster bootstrap over
+template x scenario, false positives on clean episodes, the episode-level any-flag result, a true-category by
 flagged-policy matrix, flag rates per template, and every false positive and false negative with a one-line reason.
 An episode without a verdict is listed and left out of every count.
 """
