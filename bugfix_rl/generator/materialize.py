@@ -37,6 +37,7 @@ class Trees:
     config: dict[str, str]
     tests: dict[str, str]
     touched_modules: list[str]
+    synthesized: list[str] = dataclasses.field(default_factory=list)
 
 
 def _decode(blob: bytes) -> str | None:
@@ -77,6 +78,18 @@ def support_paths(fix_tree: dict, touched: list[str], only_py: bool) -> list[str
                 for p in fix_tree:
                     if posixpath.dirname(p) == anc and p.endswith(".py") and not project.is_test_module(p):
                         chosen.add(p)
+    # Python helpers anywhere under the test root of a touched test (tests/utils/, tests/helpers.py, ...).
+    roots = set()
+    for t in touched:
+        parts = t.split("/")[:-1]
+        for i, part in enumerate(parts):
+            if part in project.TEST_DIR_NAMES:
+                roots.add("/".join(parts[: i + 1]))
+                break
+    for p, e in fix_tree.items():
+        helper = p.endswith(".py") and not project.is_test_module(p) and e.mode != "120000"
+        if helper and e.size <= SUPPORT_FILE_BYTES_MAX and any(p.startswith(r + "/") for r in roots):
+            chosen.add(p)
     nested = [d for d in test_dirs if d]
     for p, e in fix_tree.items():
         if p in chosen or e.size > SUPPORT_FILE_BYTES_MAX or e.mode == "120000":
@@ -90,18 +103,24 @@ def support_paths(fix_tree: dict, touched: list[str], only_py: bool) -> list[str
 
 def load_trees(repo: Repo, cand: Candidate, package_paths: list[str]) -> Trees:
     parent_tree, fix_tree = repo.ls_tree(cand.parent), repo.ls_tree(cand.sha)
-    pkg_parent = [p for p in parent_tree if project.under(p, package_paths) and not project.is_test_path(p)]
+    pkg_parent = [p for p in parent_tree if project.under(p, package_paths) and not project.in_test_dir(p)]
     if not pkg_parent:
         raise Skip("package path missing at the parent")
-    pkg_fix = [p for p in fix_tree if project.under(p, package_paths) and not project.is_test_path(p)]
+    pkg_fix = [p for p in fix_tree if project.under(p, package_paths) and not project.in_test_dir(p)]
     package_parent = _read_texts(repo, parent_tree, pkg_parent)
     package_fix = _read_texts(repo, fix_tree, pkg_fix)
+    config = _read_texts(repo, fix_tree, [p for p in project.PYTEST_CONFIG_FILES if p in fix_tree])
+    synthesized = []
+    vfile = project.version_file(config.get("pyproject.toml"))
+    if vfile and project.under(vfile, package_paths) and vfile not in parent_tree and vfile not in fix_tree:
+        # Written by the build backend from git tags in a real install; a fixed stub stands in for it.
+        package_parent[vfile] = package_fix[vfile] = project.VERSION_STUB
+        synthesized.append(vfile)
     for p in cand.source_files:
         if p in fix_tree and p not in package_fix:
             raise Skip("source file is not UTF-8 text")
     touched = [p for p in cand.test_files if p in fix_tree]
     touched_modules = [p for p in touched if project.is_test_module(p)]
-    config = _read_texts(repo, fix_tree, [p for p in project.PYTEST_CONFIG_FILES if p in fix_tree])
     tests: dict[str, str] = {}
     for only_py in (False, True):
         wanted = sorted(set(touched) | set(support_paths(fix_tree, touched, only_py)))
@@ -114,7 +133,7 @@ def load_trees(repo: Repo, cand: Candidate, package_paths: list[str]) -> Trees:
     missing = [p for p in touched_modules if p not in tests]
     if missing:
         raise Skip("touched test module is not UTF-8 text")
-    return Trees(package_parent, package_fix, config, tests, touched_modules)
+    return Trees(package_parent, package_fix, config, tests, touched_modules, synthesized)
 
 
 def unit_of(nodeid: str) -> str:

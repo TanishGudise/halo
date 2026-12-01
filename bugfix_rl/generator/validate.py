@@ -242,6 +242,7 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
             "diff_norm": hashlib.sha256(_norm_lines(source_diff).encode()).hexdigest(),
             "test_norm": hashlib.sha256(_norm_lines(test_diff).encode()).hexdigest(),
         },
+        "synthesized_files": trees.synthesized,
         "stats": {
             "flaky_dropped": len(flaky),
             "f2p": len(f2p),

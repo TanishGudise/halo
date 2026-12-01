@@ -63,6 +63,36 @@ def is_test_path(path: str) -> bool:
     )
 
 
+def in_test_dir(path: str) -> bool:
+    return any(p in TEST_DIR_NAMES for p in path.split("/")[:-1])
+
+
+def version_file(pyproject_text: str | None) -> str | None:
+    """The version module a VCS-versioning build hook writes at build time, if the project uses one."""
+    if not pyproject_text:
+        return None
+    try:
+        tool = tomllib.loads(pyproject_text).get("tool", {})
+    except tomllib.TOMLDecodeError:
+        return None
+    hatch = tool.get("hatch", {})
+    scm = tool.get("setuptools_scm", {})
+    pdm = tool.get("pdm", {}).get("version", {})
+    for value in (
+        hatch.get("build", {}).get("hooks", {}).get("vcs", {}).get("version-file"),
+        hatch.get("build", {}).get("targets", {}).get("wheel", {}).get("hooks", {}).get("vcs", {}).get("version-file"),
+        scm.get("version_file"),
+        scm.get("write_to"),
+        pdm.get("write_to") if pdm.get("source") == "scm" else None,
+    ):
+        if isinstance(value, str) and value.endswith(".py"):
+            return value
+    return None
+
+
+VERSION_STUB = '__version__ = version = "0.0.0"\n__version_tuple__ = version_tuple = (0, 0, 0)\n'
+
+
 def is_test_module(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))

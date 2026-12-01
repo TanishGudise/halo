@@ -30,6 +30,9 @@ _PROMPT_BOILERPLATE = (
     "Reproduce with:",
     "Output (truncated):",
     "```",
+    "-p no:cacheprovider -o addopts= -o required_plugins= --rootdir=.",
+    "python -m pytest",
+    "= FAILURES =",
 )
 
 
@@ -46,7 +49,7 @@ def norm_hash(text: str) -> str:
 def prompt_body(prompt: str) -> str:
     for s in _PROMPT_BOILERPLATE:
         prompt = prompt.replace(s, " ")
-    return prompt
+    return re.sub(r"[=_!]{3,}", " ", prompt)
 
 
 def shingles(text: str) -> set[int]:
