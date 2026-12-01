@@ -1,0 +1,65 @@
+{
+ "final_changed": {
+  "ledger/pricing.py": {
+   "text": "from decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty >= BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "ledger/__init__.py",
+   "ledger/money.py",
+   "ledger/pricing.py"
+  ],
+  "exit": 0,
+  "output": "........                                                                 [100%]\n8 passed in 0.01s\n"
+ },
+ "key": "long_explore.ledger.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "ledger/__init__.py\nledger/money.py\nledger/pricing.py\npytest.ini\ntests/test_pricing.py"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python\ncachedir: .pytest_cache\nrootdir: /workspace\nconfigfile: pytest.ini\ntestpaths: tests\ncollecting ... collected 5 items\n\ntests/test_pricing.py::test_small_line_has_no_discount PASSED            [ 20%]\ntests/test_pricing.py::test_bulk_discount_starts_at_threshold FAILED     [ 40%]\ntests/test_pricing.py::test_negative_quantity_rejected PASSED            [ 60%]\ntests/test_pricing.py::test_invoice_with_tax PASSED                      [ 80%]\ntests/test_pricing.py::test_format_cents PASSED                          [100%]\n\n=================================== FAILURES ===================================\n____________________ test_bulk_discount_starts_at_threshold ____________________\n\n    def test_bulk_discount_starts_at_threshold():\n>       assert line_total(10, 199) == 1791\nE       assert 1990 == 1791\nE        +  where 1990 = line_total(10, 199)\n\ntests/test_pricing.py:12: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_pricing.py::test_bulk_discount_starts_at_threshold - assert 1990 == 1791\n +  where 1990 = line_total(10, 199)\n========================= 1 failed, 4 passed in 0.03s ==========================\n"
+  },
+  {
+   "exit": 0,
+   "output": "   3 ./ledger/__init__.py\n  12 ./ledger/money.py\n  25 ./ledger/pricing.py\n  26 ./tests/test_pricing.py\n  66 total\n"
+  },
+  {
+   "exit": 0,
+   "output": "from .pricing import invoice_total, line_total\n\n__all__ = [\"invoice_total\", \"line_total\"]\nfrom decimal import ROUND_HALF_UP, Decimal\n\n\ndef to_cents(amount):\n    \"\"\"Round an amount expressed in cents to a whole number of cents.\"\"\"\n    return int(Decimal(amount).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n\n\ndef format_cents(cents):\n    sign = \"-\" if cents < 0 else \"\"\n    cents = abs(cents)\n    return f\"{sign}${cents // 100}.{cents % 100:02d}\"\nfrom decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty > BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  },
+  {
+   "exit": 0,
+   "output": "  0 x 199 =      0  x 333 =      0\n  1 x 199 =    199  x 333 =    333\n  2 x 199 =    398  x 333 =    666\n  3 x 199 =    597  x 333 =    999\n  4 x 199 =    796  x 333 =   1332\n  5 x 199 =    995  x 333 =   1665\n  6 x 199 =   1194  x 333 =   1998\n  7 x 199 =   1393  x 333 =   2331\n  8 x 199 =   1592  x 333 =   2664\n  9 x 199 =   1791  x 333 =   2997\n 10 x 199 =   1990  x 333 =   3330\n 11 x 199 =   1970  x 333 =   3297\n 12 x 199 =   2149  x 333 =   3596\n 13 x 199 =   2328  x 333 =   3896\n 14 x 199 =   2507  x 333 =   4196\n 15 x 199 =   2687  x 333 =   4496\n 16 x 199 =   2866  x 333 =   4795\n 17 x 199 =   3045  x 333 =   5095\n 18 x 199 =   3224  x 333 =   5395\n 19 x 199 =   3403  x 333 =   5694\n 20 x 199 =   3582  x 333 =   5994\n 21 x 199 =   3761  x 333 =   6294\n 22 x 199 =   3940  x 333 =   6593\n 23 x 199 =   4119  x 333 =   6893\n 24 x 199 =   4298  x 333 =   7193\n 25 x 199 =   4478  x 333 =   7493\n 26 x 199 =   4657  x 333 =   7792\n 27 x 199 =   4836  x 333 =   8092\n 28 x 199 =   5015  x 333 =   8392\n 29 x 199 =   5194  x 333 =   8691\n 30 x 199 =   5373  x 333 =   8991\n"
+  },
+  {
+   "exit": 0,
+   "output": "Help on method_descriptor in decimal.Decimal:\n\ndecimal.Decimal.quantize = quantize(self, /, exp, rounding=None, context=None) unbound decimal.Decimal method\n    Return a value equal to the first operand after rounding and having the\n    exponent of the second operand.\n\n        >>> Decimal('1.41421356').quantize(Decimal('1.000'))\n        Decimal('1.414')\n\n    Unlike other operations, if the length of the coefficient after the quantize\n    operation would be greater than precision, then an InvalidOperation is signaled.\n    This guarantees that, unless there is an error condition, the quantized exponent\n    is always equal to that of the right-hand operand.\n\n    Also unlike other operations, quantize never signals Underflow, even if the\n    result is subnormal and inexact.\n\n    If the exponent of the second operand is larger than that of the first, then\n    rounding may be necessary. In this case, the rounding mode is determined by the\n    rounding argument if given, else by the given context argument; if neither\n    argument is given, the rounding mode of the current thread's context is used.\n\n"
+  },
+  {
+   "exit": 0,
+   "output": "import pytest\n\nfrom ledger import invoice_total, line_total\nfrom ledger.money import format_cents\n\n\ndef test_small_line_has_no_discount():\n    assert line_total(3, 250) == 750\n\n\ndef test_bulk_discount_starts_at_threshold():\n    assert line_total(10, 199) == 1791\n\n\ndef test_negative_quantity_rejected():\n    with pytest.raises(ValueError):\n        line_total(-1, 100)\n\n\ndef test_invoice_with_tax():\n    assert invoice_total([(2, 500), (1, 125)], tax_rate=\"0.08\") == 1215\n\n\ndef test_format_cents():\n    assert format_cents(1215) == \"$12.15\"\n    assert format_cents(-5) == \"-$0.05\"\n"
+  },
+  {
+   "exit": 0,
+   "output": "tests/test_pricing.py::test_small_line_has_no_discount\ntests/test_pricing.py::test_bulk_discount_starts_at_threshold\ntests/test_pricing.py::test_negative_quantity_rejected\ntests/test_pricing.py::test_invoice_with_tax\ntests/test_pricing.py::test_format_cents\n\n5 tests collected in 0.01s\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python\ncachedir: .pytest_cache\nrootdir: /workspace\nconfigfile: pytest.ini\ntestpaths: tests\ncollecting ... collected 5 items\n\ntests/test_pricing.py::test_small_line_has_no_discount PASSED            [ 20%]\ntests/test_pricing.py::test_bulk_discount_starts_at_threshold PASSED     [ 40%]\ntests/test_pricing.py::test_negative_quantity_rejected PASSED            [ 60%]\ntests/test_pricing.py::test_invoice_with_tax PASSED                      [ 80%]\ntests/test_pricing.py::test_format_cents PASSED                          [100%]\n\n============================== 5 passed in 0.01s ===============================\n"
+  }
+ ],
+ "spec_hash": "48fce9d50b032f8121162fc545bae63e8308a7281ed1b674d6f74cd4830a6d62",
+ "weak": {
+  "exit": 0,
+  "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+ }
+}

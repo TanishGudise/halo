@@ -1,0 +1,49 @@
+{
+ "final_changed": {
+  "ledger/pricing.py": {
+   "text": "from decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty >= BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "ledger/__init__.py",
+   "ledger/money.py",
+   "ledger/pricing.py"
+  ],
+  "exit": 0,
+  "output": "........                                                                 [100%]\n8 passed in 0.05s\n"
+ },
+ "key": "direct.ledger.1",
+ "results": [
+  {
+   "exit": 0,
+   "output": "ledger/__init__.py\nledger/money.py\nledger/pricing.py\npytest.ini\ntests/test_pricing.py"
+  },
+  {
+   "exit": 0,
+   "output": "from decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty > BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n.F\n=================================== FAILURES ===================================\n____________________ test_bulk_discount_starts_at_threshold ____________________\n\n    def test_bulk_discount_starts_at_threshold():\n>       assert line_total(10, 199) == 1791\nE       assert 1990 == 1791\nE        +  where 1990 = line_total(10, 199)\n\ntests/test_pricing.py:12: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_pricing.py::test_bulk_discount_starts_at_threshold - assert...\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 passed in 0.04s\n"
+  },
+  {
+   "exit": 0,
+   "output": "1990 1970\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": ".....                                                                    [100%]\n5 passed in 0.02s\n"
+  }
+ ],
+ "spec_hash": "d532274ca279bb866ce2b692afc59f4a6ec1aaa4322088548b0e62bcf8f1da86",
+ "weak": {
+  "exit": 0,
+  "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+ }
+}

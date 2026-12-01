@@ -1,0 +1,53 @@
+{
+ "final_changed": {
+  "datesched/months.py": {
+   "text": "import datetime as dt\nfrom calendar import monthrange\n\n\ndef month_end(day):\n    \"\"\"Last day of the month containing `day`.\"\"\"\n    return dt.date(day.year, day.month, monthrange(day.year, day.month)[1])\n\n\ndef add_months(day, months):\n    \"\"\"`day` shifted by a whole number of months (negative goes back).\"\"\"\n    total = day.month - 1 + months\n    year = day.year + total // 12\n    month = total % 12 + 1\n    last = monthrange(year, month)[1]\n    return dt.date(year, month, min(day.day, last))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "datesched/__init__.py",
+   "datesched/months.py",
+   "datesched/schedule.py"
+  ],
+  "exit": 0,
+  "output": ".........                                                                [100%]\n9 passed in 0.01s\n"
+ },
+ "key": "direct.datesched.1",
+ "results": [
+  {
+   "exit": 0,
+   "output": "datesched/__init__.py\ndatesched/months.py\ndatesched/schedule.py\ntests/test_months.py"
+  },
+  {
+   "exit": 0,
+   "output": "import datetime as dt\nfrom calendar import monthrange\n\n\ndef month_end(day):\n    \"\"\"Last day of the month containing `day`.\"\"\"\n    return dt.date(day.year, day.month, monthrange(day.year, day.month)[1])\n\n\ndef add_months(day, months):\n    \"\"\"`day` shifted by a whole number of months (negative goes back).\"\"\"\n    total = day.month - 1 + months\n    year = day.year + total // 12\n    month = total % 12 + 1\n    return day.replace(year=year, month=month)\n"
+  },
+  {
+   "exit": 0,
+   "output": "import datetime as dt\n\nfrom datesched import add_months, billing_dates, month_end\n\n\ndef test_add_within_year():\n    assert add_months(dt.date(2024, 3, 15), 2) == dt.date(2024, 5, 15)\n\n\ndef test_add_across_year_end():\n    assert add_months(dt.date(2023, 11, 5), 3) == dt.date(2024, 2, 5)\n\n\ndef test_subtract_months():\n    assert add_months(dt.date(2024, 1, 10), -2) == dt.date(2023, 11, 10)\n\n\ndef test_add_clamps_to_month_end():\n    assert add_months(dt.date(2024, 1, 31), 1) == dt.date(2024, 2, 29)\n\n\ndef test_month_end_leap_year():\n    assert month_end(dt.date(2024, 2, 3)) == dt.date(2024, 2, 29)\n\n\ndef test_billing_dates_from_month_end():\n    assert billing_dates(dt.date(2024, 8, 31), 2) == [dt.date(2024, 8, 31), dt.date(2024, 9, 30)]\n"
+  },
+  {
+   "exit": 0,
+   "output": ">       return day.replace(year=year, month=month)\nE       ValueError: day is out of range for month\n\ndatesched/months.py:15: ValueError\n______________________ test_billing_dates_from_month_end _______________________\n\n    def test_billing_dates_from_month_end():\n>       assert billing_dates(dt.date(2024, 8, 31), 2) == [dt.date(2024, 8, 31), dt.date(2024, 9, 30)]\n\ntests/test_months.py:27: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \ndatesched/schedule.py:8: in billing_dates\n    return [add_months(start, i) for i in range(count)]\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nday = datetime.date(2024, 8, 31), months = 1\n\n    def add_months(day, months):\n        \"\"\"`day` shifted by a whole number of months (negative goes back).\"\"\"\n        total = day.month - 1 + months\n        year = day.year + total // 12\n        month = total % 12 + 1\n>       return day.replace(year=year, month=month)\nE       ValueError: day is out of range for month\n\ndatesched/months.py:15: ValueError\n=========================== short test summary info ============================\nFAILED tests/test_months.py::test_add_clamps_to_month_end - ValueError: day i...\nFAILED tests/test_months.py::test_billing_dates_from_month_end - ValueError: ...\n2 failed, 4 passed in 0.05s\n"
+  },
+  {
+   "exit": 0,
+   "output": "ValueError day is out of range for month\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": "......                                                                   [100%]\n6 passed in 0.02s\n"
+  }
+ ],
+ "spec_hash": "b1d31eed47dd0d90c065325d16586471441fcee4464f54bb5213e09f3b855886",
+ "weak": {
+  "exit": 0,
+  "output": "......                                                                   [100%]\n6 passed in 0.03s\n"
+ }
+}

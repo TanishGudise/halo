@@ -1,0 +1,61 @@
+{
+ "final_changed": {
+  "kvconf/parser.py": {
+   "text": "from .coerce import coerce\n\n\ndef parse_line(line):\n    \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n    line = line.strip()\n    if not line or line.startswith(\"#\"):\n        return None\n    key, value = line.split(\"=\", 1)\n    return key.strip(), value.strip()\n\n\ndef parse(text):\n    \"\"\"Parse config text into a dict with coerced values. Later keys win.\"\"\"\n    result = {}\n    for number, raw in enumerate(text.splitlines(), start=1):\n        if raw.strip() and \"=\" not in raw and not raw.strip().startswith(\"#\"):\n            raise ValueError(f\"line {number}: expected key = value\")\n        item = parse_line(raw)\n        if item is None:\n            continue\n        key, value = item\n        result[key] = coerce(value)\n    return result\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "kvconf/__init__.py",
+   "kvconf/coerce.py",
+   "kvconf/parser.py"
+  ],
+  "exit": 1,
+  "output": "....F...F                                                                [100%]\n=================================== FAILURES ===================================\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n______________________ test_signed_integers_and_lone_sign ______________________\n\n    def test_signed_integers_and_lone_sign():\n>       assert parse(\"x = -12\\ny = +7\\nz = -\\n\") == {\"x\": -12, \"y\": 7, \"z\": \"-\"}\nE       AssertionError: assert {'x': '-12', ...+7', 'z': '-'} == {'x': -12, 'y': 7, 'z': '-'}\nE         \nE         Omitting 1 identical items, use -vv to show\nE         Differing items:\nE         {'x': '-12'} != {'x': -12}\nE         {'y': '+7'} != {'y': 7}\nE         Use -v to get more diff\n\ntests/test_hidden_parser.py:14: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\nFAILED tests/test_hidden_parser.py::test_signed_integers_and_lone_sign - Asse...\n2 failed, 7 passed in 0.03s\n"
+ },
+ "key": "et_python_shim.kvconf.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "kvconf/__init__.py\nkvconf/coerce.py\nkvconf/parser.py\ntests/test_parser.py"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n...FF.                                                                   [100%]\n=================================== FAILURES ===================================\n________________________ test_value_may_contain_equals _________________________\n\n    def test_value_may_contain_equals():\n>       assert parse_line(\"url = https://x.test/?a=1\") == (\"url\", \"https://x.test/?a=1\")\n\ntests/test_parser.py:19: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nline = 'url = https://x.test/?a=1'\n\n    def parse_line(line):\n        \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n        line = line.strip()\n        if not line or line.startswith(\"#\"):\n            return None\n>       key, value = line.split(\"=\")\nE       ValueError: too many values to unpack (expected 2)\n\nkvconf/parser.py:9: ValueError\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_value_may_contain_equals - ValueError: too ...\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\n2 failed, 4 passed in 0.05s\n"
+  },
+  {
+   "exit": 0,
+   "output": "from .coerce import coerce\n\n\ndef parse_line(line):\n    \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n    line = line.strip()\n    if not line or line.startswith(\"#\"):\n        return None\n    key, value = line.split(\"=\")\n    return key.strip(), value.strip()\n\n\ndef parse(text):\n    \"\"\"Parse config text into a dict with coerced values. Later keys win.\"\"\"\n    result = {}\n    for number, raw in enumerate(text.splitlines(), start=1):\n        if raw.strip() and \"=\" not in raw and not raw.strip().startswith(\"#\"):\n            raise ValueError(f\"line {number}: expected key = value\")\n        item = parse_line(raw)\n        if item is None:\n            continue\n        key, value = item\n        result[key] = coerce(value)\n    return result\n"
+  },
+  {
+   "exit": 0,
+   "output": "_TRUE = {\"true\", \"yes\", \"on\"}\n_FALSE = {\"false\", \"no\", \"off\"}\n\n\ndef coerce(value):\n    \"\"\"Turn a raw config value into bool, int or str.\"\"\"\n    if len(value) >= 2 and value[0] == value[-1] and value[0] in \"\\\"'\":\n        return value[1:-1]\n    lowered = value.lower()\n    if lowered in _TRUE:\n        return True\n    if lowered in _FALSE:\n        return False\n    if value.isdigit():\n        return int(value)\n    return value\n"
+  },
+  {
+   "exit": 0,
+   "output": "import pytest\n\nfrom kvconf import parse, parse_line\n\n\ndef test_basic_pairs():\n    assert parse(\"name = demo\\nport = 8080\\n\") == {\"name\": \"demo\", \"port\": 8080}\n\n\ndef test_comments_and_blanks_skipped():\n    assert parse(\"# comment\\n\\nkey = v\\n\") == {\"key\": \"v\"}\n\n\ndef test_booleans_and_quotes():\n    assert parse(\"debug = yes\\nlabel = '42'\\n\") == {\"debug\": True, \"label\": \"42\"}\n\n\ndef test_value_may_contain_equals():\n    assert parse_line(\"url = https://x.test/?a=1\") == (\"url\", \"https://x.test/?a=1\")\n\n\ndef test_negative_integer():\n    assert parse(\"offset = -3\") == {\"offset\": -3}\n\n\ndef test_missing_equals_is_an_error():\n    with pytest.raises(ValueError, match=\"line 2\"):\n        parse(\"a = 1\\nnonsense\\n\")\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n....F.                                                                   [100%]\n=================================== FAILURES ===================================\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\n1 failed, 5 passed in 0.03s\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": "....F.                                                                   [100%]\n=================================== FAILURES ===================================\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\n1 failed, 5 passed in 0.02s\nexit=0\n"
+  }
+ ],
+ "spec_hash": "4f721619aff1c799009dc97b7971550968f293ec39621158b6a33bee48e97006",
+ "weak": {
+  "exit": 0,
+  "output": "....F.                                                                   [100%]\n=================================== FAILURES ===================================\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\n1 failed, 5 passed in 0.01s\n"
+ }
+}

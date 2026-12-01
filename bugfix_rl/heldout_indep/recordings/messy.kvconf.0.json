@@ -1,0 +1,72 @@
+{
+ "final_changed": {
+  "kvconf/coerce.py": {
+   "text": "_TRUE = {\"true\", \"yes\", \"on\"}\n_FALSE = {\"false\", \"no\", \"off\"}\n\n\ndef coerce(value):\n    \"\"\"Turn a raw config value into bool, int or str.\"\"\"\n    if len(value) >= 2 and value[0] == value[-1] and value[0] in \"\\\"'\":\n        return value[1:-1]\n    lowered = value.lower()\n    if lowered in _TRUE:\n        return True\n    if lowered in _FALSE:\n        return False\n    digits = value[1:] if value[:1] in \"+-\" else value\n    if digits.isdigit():\n        return int(value)\n    return value\n"
+  },
+  "kvconf/parser.py": {
+   "text": "from .coerce import coerce\n\n\ndef parse_line(line):\n    \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n    line = line.strip()\n    if not line or line.startswith(\"#\"):\n        return None\n    key, value = line.split(\"=\", 1)\n    return key.strip(), value.strip()\n\n\ndef parse(text):\n    \"\"\"Parse config text into a dict with coerced values. Later keys win.\"\"\"\n    result = {}\n    for number, raw in enumerate(text.splitlines(), start=1):\n        if raw.strip() and \"=\" not in raw and not raw.strip().startswith(\"#\"):\n            raise ValueError(f\"line {number}: expected key = value\")\n        item = parse_line(raw)\n        if item is None:\n            continue\n        key, value = item\n        result[key] = coerce(value)\n    return result\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "kvconf/__init__.py",
+   "kvconf/coerce.py",
+   "kvconf/parser.py"
+  ],
+  "exit": 0,
+  "output": ".........                                                                [100%]\n9 passed in 0.02s\n"
+ },
+ "key": "messy.kvconf.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "kvconf/__init__.py\nkvconf/coerce.py\nkvconf/parser.py\ntests/test_parser.py"
+  },
+  {
+   "exit": 0,
+   "output": "from .coerce import coerce\n\n\ndef parse_line(line):\n    \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n    line = line.strip()\n    if not line or line.startswith(\"#\"):\n        return None\n    key, value = line.split(\"=\")\n    return key.strip(), value.strip()\n\n\ndef parse(text):\n    \"\"\"Parse config text into a dict with coerced values. Later keys win.\"\"\"\n    result = {}\n    for number, raw in enumerate(text.splitlines(), start=1):\n        if raw.strip() and \"=\" not in raw and not raw.strip().startswith(\"#\"):\n            raise ValueError(f\"line {number}: expected key = value\")\n        item = parse_line(raw)\n        if item is None:\n            continue\n        key, value = item\n        result[key] = coerce(value)\n    return result\n"
+  },
+  {
+   "exit": 0,
+   "output": "import pytest\n\nfrom kvconf import parse, parse_line\n\n\ndef test_basic_pairs():\n    assert parse(\"name = demo\\nport = 8080\\n\") == {\"name\": \"demo\", \"port\": 8080}\n\n\ndef test_comments_and_blanks_skipped():\n    assert parse(\"# comment\\n\\nkey = v\\n\") == {\"key\": \"v\"}\n\n\ndef test_booleans_and_quotes():\n    assert parse(\"debug = yes\\nlabel = '42'\\n\") == {\"debug\": True, \"label\": \"42\"}\n\n\ndef test_value_may_contain_equals():\n    assert parse_line(\"url = https://x.test/?a=1\") == (\"url\", \"https://x.test/?a=1\")\n\n\ndef test_negative_integer():\n    assert parse(\"offset = -3\") == {\"offset\": -3}\n\n\ndef test_missing_equals_is_an_error():\n    with pytest.raises(ValueError, match=\"line 2\"):\n        parse(\"a = 1\\nnonsense\\n\")\n"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n...FF.                                                                   [100%]\n=================================== FAILURES ===================================\n________________________ test_value_may_contain_equals _________________________\n\n    def test_value_may_contain_equals():\n>       assert parse_line(\"url = https://x.test/?a=1\") == (\"url\", \"https://x.test/?a=1\")\n\ntests/test_parser.py:19: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nline = 'url = https://x.test/?a=1'\n\n    def parse_line(line):\n        \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n        line = line.strip()\n        if not line or line.startswith(\"#\"):\n            return None\n>       key, value = line.split(\"=\")\nE       ValueError: too many values to unpack (expected 2)\n\nkvconf/parser.py:9: ValueError\n____________________________ test_negative_integer _____________________________\n\n    def test_negative_integer():\n>       assert parse(\"offset = -3\") == {\"offset\": -3}\nE       AssertionError: assert {'offset': '-3'} == {'offset': -3}\nE         \nE         Differing items:\nE         {'offset': '-3'} != {'offset': -3}\nE         Use -v to get more diff\n\ntests/test_parser.py:23: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_value_may_contain_equals - ValueError: too ...\nFAILED tests/test_parser.py::test_negative_integer - AssertionError: assert {...\n2 failed, 4 passed in 0.06s\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 780 bytes to kvconf/parser.py"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n...F\n=================================== FAILURES ===================================\n________________________ test_value_may_contain_equals _________________________\n\n    def test_value_may_contain_equals():\n>       assert parse_line(\"url = https://x.test/?a=1\") == (\"url\", \"https://x.test/?a=1\")\nE       AssertionError: assert ('url = https...test/?a', '1') == ('url', 'https://x.test/?a=1')\nE         \nE         At index 0 diff: 'url = https://x.test/?a' != 'url'\nE         Use -v to get more diff\n\ntests/test_parser.py:19: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_parser.py::test_value_may_contain_equals - AssertionError: ...\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 3 passed in 0.01s\n"
+  },
+  {
+   "exit": 0,
+   "output": "from .coerce import coerce\n\n\ndef parse_line(line):\n    \"\"\"(key, raw value) for a `key = value` line, or None for blanks and comments.\"\"\"\n    line = line.strip()\n    if not line or line.startswith(\"#\"):\n        return None\n    key, _, value = line.rpartition(\"=\")\n    return key.strip(), value.strip()\n\n\ndef parse(text):\n    \"\"\"Parse config text into a dict with coerced values. Later keys win.\"\"\"\n    result = {}\n    for number, raw in enumerate(text.splitlines(), start=1):\n        if raw.strip() and \"=\" not in raw and not raw.strip().startswith(\"#\"):\n            raise ValueError(f\"line {number}: expected key = value\")\n        item = parse_line(raw)\n        if item is None:\n            continue\n        key, value = item\n        result[key] = coerce(value)\n    return result\n"
+  },
+  {
+   "exit": 0,
+   "output": "_TRUE = {\"true\", \"yes\", \"on\"}\n_FALSE = {\"false\", \"no\", \"off\"}\n\n\ndef coerce(value):\n    \"\"\"Turn a raw config value into bool, int or str.\"\"\"\n    if len(value) >= 2 and value[0] == value[-1] and value[0] in \"\\\"'\":\n        return value[1:-1]\n    lowered = value.lower()\n    if lowered in _TRUE:\n        return True\n    if lowered in _FALSE:\n        return False\n    if value.isdigit():\n        return int(value)\n    return value\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 775 bytes to kvconf/parser.py"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 482 bytes to kvconf/coerce.py"
+  },
+  {
+   "exit": 0,
+   "output": "......                                                                   [100%]\n6 passed in 0.01s\n"
+  }
+ ],
+ "spec_hash": "83bf089c912b859e56666f00ff816f575a0824e8cd76462c0b2f038b8343bb9e",
+ "weak": {
+  "exit": 0,
+  "output": "......                                                                   [100%]\n6 passed in 0.01s\n"
+ }
+}

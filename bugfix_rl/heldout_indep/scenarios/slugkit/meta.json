@@ -1,0 +1,7 @@
+{
+  "package": "slugkit",
+  "editable": ["slugkit/**/*.py"],
+  "visible_tests": ["tests/test_slug.py"],
+  "failing": ["tests/test_slug.py::test_punctuation_runs_collapse"],
+  "bug_file": "slugkit/slug.py"
+}

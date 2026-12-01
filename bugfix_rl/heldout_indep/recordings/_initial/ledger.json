@@ -1,0 +1,14 @@
+{
+ "buggy_full": {
+  "exit": 1,
+  "output": ".F...F.F                                                                 [100%]\n=================================== FAILURES ===================================\n____________________ test_bulk_discount_starts_at_threshold ____________________\n\n    def test_bulk_discount_starts_at_threshold():\n>       assert line_total(10, 199) == 1791\nE       assert 1990 == 1791\nE        +  where 1990 = line_total(10, 199)\n\ntests/test_pricing.py:12: AssertionError\n__________________________ test_threshold_other_price __________________________\n\n    def test_threshold_other_price():\n>       assert line_total(10, 333) == 2997\nE       assert 3330 == 2997\nE        +  where 3330 = line_total(10, 333)\n\ntests/test_hidden_pricing.py:5: AssertionError\n_________________________ test_invoice_with_bulk_line __________________________\n\n    def test_invoice_with_bulk_line():\n>       assert invoice_total([(10, 100), (1, 50)]) == 950\nE       assert 1050 == 950\nE        +  where 1050 = invoice_total([(10, 100), (1, 50)])\n\ntests/test_hidden_pricing.py:14: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_pricing.py::test_bulk_discount_starts_at_threshold - assert...\nFAILED tests/test_hidden_pricing.py::test_threshold_other_price - assert 3330...\nFAILED tests/test_hidden_pricing.py::test_invoice_with_bulk_line - assert 105...\n3 failed, 5 passed in 0.02s\n"
+ },
+ "fixed_full": {
+  "exit": 0,
+  "output": "........                                                                 [100%]\n8 passed in 0.01s\n"
+ },
+ "visible": {
+  "exit": 1,
+  "output": ".F...                                                                    [100%]\n=================================== FAILURES ===================================\n____________________ test_bulk_discount_starts_at_threshold ____________________\n\n    def test_bulk_discount_starts_at_threshold():\n>       assert line_total(10, 199) == 1791\nE       assert 1990 == 1791\nE        +  where 1990 = line_total(10, 199)\n\ntests/test_pricing.py:12: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_pricing.py::test_bulk_discount_starts_at_threshold - assert...\n1 failed, 4 passed in 0.02s\n"
+ }
+}

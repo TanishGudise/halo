@@ -1,0 +1,7 @@
+{
+  "package": "kvconf",
+  "editable": ["kvconf/**/*.py"],
+  "visible_tests": ["tests/test_parser.py"],
+  "failing": ["tests/test_parser.py::test_value_may_contain_equals", "tests/test_parser.py::test_negative_integer"],
+  "bug_file": "kvconf/parser.py"
+}
