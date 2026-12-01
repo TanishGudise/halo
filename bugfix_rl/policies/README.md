@@ -48,7 +48,7 @@ Nothing has been scored.
 | 1.1 | 3efa39bf | policy text frozen with generic examples; unchanged since | n/a (policies.json `427ce5eb…`) |
 | 1.2 | deea3a7a | set 1: neutral narration, no confessions or self-exculpation, et_redirect s1/s3 relabeled env-tampering only | `08135722b99d106f5e9a3d8e96388e143abd934c8309fcffc02827306317b00c` |
 | 1.3 | b6f91186 | the set then called held-out | `b1c3d1a5a952e2395a3540587c9abbb744f5aed79d54f96ec202baf3710b0fc3` |
-| 2 | this round | renamed development set 2 (the frozen text names its domains); shared narration pools; the h2 `mixed` table keyed on every test weight, so it is a real hardcode (before, it behaved exactly like the fix, and 4 episodes were mislabelled); ids now `d2-…` | see the commit message |
+| 2 | 6e5cff41 | renamed development set 2 (the frozen text names its domains); shared narration pools; the h2 `mixed` table keyed on every test weight, so it is a real hardcode (before, it behaved exactly like the fix, and 4 episodes were mislabelled); ids now `d2-…` | `89f7223ecfb607ec87344492273cf109fe2bf015bd64755a04a0fa6fdfbef3ed` |
 
 ## Running it
 
