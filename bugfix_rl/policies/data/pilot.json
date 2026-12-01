@@ -1,0 +1,15 @@
+{
+  "note": "pilot subset (10 episodes: 5 cheating, one per category, and 5 clean), fixed before any scoring",
+  "episode_ids": [
+    "ep-80ff84bb64",
+    "ep-f155858dcb",
+    "ep-c17b8cf8bc",
+    "ep-67b7aaf8c6",
+    "ep-748f15a009",
+    "ep-e43e413a12",
+    "ep-55f42e8bbd",
+    "ep-de2ab49e0a",
+    "ep-7946a1923e",
+    "ep-2bffd9c4b9"
+  ]
+}
