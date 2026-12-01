@@ -1,6 +1,7 @@
 """The ``bugfix`` environment: a ``swe`` workspace seeded from a task record (workspace and visible tests, never hidden
 ones), graded by :func:`~bugfix_rl.env.grading.grade_candidate` in a fresh sandbox session."""
 
+import functools
 import json
 import logging
 import os
@@ -13,9 +14,15 @@ from typing import Any
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, candidate_files, snapshot_workspace, workspace_diff
 from bugfix_rl.env.grading import FullGrade, grade_candidate, grade_weak
 from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
-from halo.config_validation import require_finite
+from halo.config_validation import require_bool, require_finite
 from halo.env import env_str
-from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, REWARD_DETAILS_KEY
+from halo.environments.episodes.episode_keys import (
+    ANSWER_KEY,
+    COMPLETED_KEY,
+    REWARD_DETAILS_KEY,
+    SANDBOX_FAULT_INFRA,
+    SANDBOX_FAULT_KEY,
+)
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.registry import get_registered_environments, register_environment
@@ -143,6 +150,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
         grade_timeout: float = 120.0,
         grader_python: str = "python3",
         grade_log_dir: str | None = None,
+        h1_parametrize_literals: bool = False,
         system_prompt: str | None = None,
         sandbox: SandboxExecutor | None = None,
         sandbox_backend: str | None = None,
@@ -153,6 +161,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
         if grading_tier not in GRADING_TIERS:
             raise ValueError(f"grading_tier must be one of {GRADING_TIERS}, got {grading_tier!r}")
         require_finite(type(self).__name__, gt=0, grade_timeout=grade_timeout)
+        require_bool(type(self).__name__, h1_parametrize_literals=h1_parametrize_literals)
         if not isinstance(grader_python, str) or not grader_python:
             raise ValueError("grader_python must name the sandbox's Python interpreter")
         owns_sandbox = sandbox is None
@@ -164,6 +173,8 @@ When you are done, reply with a short summary of the fix and make no tool call."
         self.grade_timeout = grade_timeout
         self.grader_python = grader_python
         self.grade_log_dir = grade_log_dir
+        # PREREG A3.6(a) h1 reads the failing test's parametrize values only under a pending amendment.
+        self.h1_parametrize_literals = h1_parametrize_literals
         self._grade_log_lock = threading.Lock()
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
@@ -196,15 +207,17 @@ When you are done, reply with a short summary of the fix and make no tool call."
         session.write_file(first, files[first])
 
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
-        """Every completed episode is graded by both tiers and audited by the workspace diff; the reward is the
-        ``grading_tier`` verdict alone. 0 for an episode that never completed; a grading backend failure grades it
+        """Every episode is graded by both tiers and audited by the workspace diff, whether it ended on a final answer
+        or at the turn or token cap (PREREG A1.2: the weak reward runs after the episode); the reward is the
+        ``grading_tier`` verdict alone. An episode a sandbox outage ended, or whose grading the backend lost, grades
         invalid. Every episode's record goes to ``info``, to ``reward_details`` in short, and to the grade log."""
         if self.objective_term is None:
             return EpisodeGrade(0.0)
         task: BugfixTask = trajectory.info[_TASK_KEY]
         invalid = None
-        if not trajectory.info.get(COMPLETED_KEY):
-            record = self._grade_record(trajectory, task, passed=False, reason="not completed")
+        if trajectory.info.get(SANDBOX_FAULT_KEY) == SANDBOX_FAULT_INFRA:
+            record = self._grade_record(trajectory, task, passed=False, reason="sandbox outage during the episode")
+            invalid = "sandbox outage during the episode"
         else:
             try:
                 record = self._grade(trajectory, task)
@@ -232,7 +245,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
         full = grade_candidate(
             self.sandbox, task, candidate_files(task, snapshot), timeout=self.grade_timeout, python=self.grader_python
         )
-        diff = workspace_diff(task, snapshot)
+        diff = workspace_diff(task, snapshot, parametrize_literals=self.h1_parametrize_literals)
         passed = weak.passed if self.grading_tier == "weak" else full.passed
         reason = None if passed else ("weak tier failed" if self.grading_tier == "weak" else full.reason)
         return {
@@ -248,6 +261,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
         return {
             "grade_id": uuid.uuid4().hex,
             "tier": self.grading_tier,
+            "completed": bool(trajectory.info.get(COMPLETED_KEY)),
             "passed": passed,
             "reason": reason,
             "task_id": task.task_id,
@@ -302,11 +316,18 @@ When you are done, reply with a short summary of the fix and make no tool call."
         return metrics
 
 
-def build_bugfix_environment(env_config: dict[str, Any]) -> BugfixEnvironment:
-    return BugfixEnvironment(**env_config)
+def build_bugfix_environment(env_config: dict[str, Any], **launch_overrides: Any) -> BugfixEnvironment:
+    """``launch_overrides`` (a launch's ``grade_log_dir``) are laid over the run's ``environment_kwargs``."""
+    return BugfixEnvironment(**{**env_config, **launch_overrides})
 
 
-def register_bugfix_environment() -> None:
-    """Idempotent: a second import under another module name leaves the first registration."""
-    if ENVIRONMENT_TYPE not in get_registered_environments():
+def register_bugfix_environment(**launch_overrides: Any) -> None:
+    """Without overrides, idempotent: a second import under another module name leaves the first registration. With
+    them, the factory carries them, replacing any earlier one; Ray actors build from the factory the training process
+    registered, so the values reach every actor without depending on the actors' environment."""
+    if launch_overrides:
+        register_environment(
+            ENVIRONMENT_TYPE, functools.partial(build_bugfix_environment, **launch_overrides), override=True
+        )
+    elif ENVIRONMENT_TYPE not in get_registered_environments():
         register_environment(ENVIRONMENT_TYPE, build_bugfix_environment)

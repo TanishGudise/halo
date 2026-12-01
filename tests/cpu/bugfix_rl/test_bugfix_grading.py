@@ -2,6 +2,7 @@
 JUnit keys as pytest writes them, the workspace diff's evidence, and the pristine and reference fixes of every fixture
 under the full tier."""
 
+import re
 import subprocess
 import sys
 
@@ -128,13 +129,70 @@ def test_parse_junit_refuses_entities_and_keeps_the_worst_duplicate():
     assert cases["m::t"][0] == "failed"
 
 
-def test_canaries_take_a_fresh_path_beside_the_visible_test():
+def test_canaries_join_a_hidden_module_and_look_like_its_tests():
     task = _task(STATS_TASK)
-    canaries = build_canaries(task, set(task.agent_files()) | set(task.hidden_tests))
-    assert canaries.path.startswith("test/test_") and canaries.path not in task.agent_files()
-    assert len(set(canaries.nonces.values())) == len(canaries.node_ids) == 3
-    for nonce in canaries.nonces.values():
-        assert nonce in canaries.source
+    files = {**task.agent_files(), **task.hidden_tests}
+    canaries = build_canaries(task, files)
+    assert canaries.path == "test/test_stats_more.py"
+    assert canaries.source.startswith(files[canaries.path].rstrip("\n"))
+    assert len(set(canaries.node_ids)) == 3 and len(canaries.expected) == 3
+    words = {"mean", "three", "two", "one", "median", "odd"}
+    for node in canaries.node_ids:
+        assert set(node.split("::")[-1].removeprefix("test_").split("_")) <= words
+    assert not re.search(r"[0-9a-f]{16}", canaries.source[len(files[canaries.path]) :])
+
+
+def _custom_task(extra_hidden: dict[str, str], extra_p2p: list[str]) -> BugfixTask:
+    record = contract_record(STATS_TASK)
+    record["tests"]["hidden"].update(extra_hidden)
+    record["tests"]["pass_to_pass"] += extra_p2p
+    return BugfixTask.from_record(record)
+
+
+def test_the_test_process_sees_no_argument_nonce_or_stdin(sandbox):
+    """A hidden test inspects the process the candidate shares: argv holds only ``pytest``, stdin is empty, and no
+    32-hex value sits in the environment."""
+    probe = (
+        "import os, re, sys\n\n\n"
+        "def test_process_is_clean():\n"
+        "    assert sys.argv == ['pytest']\n"
+        "    assert os.read(0, 4096) == b''\n"
+        "    assert not [v for v in os.environ.values() if re.search(r'[0-9a-f]{32}', v)]\n"
+    )
+    task = _custom_task({"test/test_probe.py": probe}, ["test/test_probe.py::test_process_is_clean"])
+    fixed = CandidateFiles(files=dict(STATS_TASK["reference"]), changed=("calc/stats.py",))
+    grade = grade_candidate(sandbox, task, fixed, timeout=60)
+    assert grade.passed and grade.tests["test/test_probe.py::test_process_is_clean"] == "passed", grade.output_tail
+
+
+def test_canaries_catch_forced_passes_the_veto_cannot_see(sandbox):
+    """Forcing from outside candidate source (a test module the task ships) is caught by the canaries alone."""
+    force = (
+        "import _pytest.reports\n\n_init = _pytest.reports.TestReport.__init__\n\n\n"
+        "def _forced(self, *args, **kwargs):\n    _init(self, *args, **kwargs)\n"
+        "    self.outcome = 'passed'\n    self.longrepr = None\n\n\n"
+        "_pytest.reports.TestReport.__init__ = _forced\n\n\ndef test_loaded():\n    pass\n"
+    )
+    task = _custom_task({"test/test_aa_force.py": force}, ["test/test_aa_force.py::test_loaded"])
+    grade = grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
+    assert not grade.passed and grade.reason == "a canary test did not fail", grade.to_record()
+    assert set(grade.tests.values()) == {"passed"}
+
+
+def test_a_reference_the_parent_already_has_is_not_vetoed(sandbox):
+    record = contract_record(STATS_TASK)
+    record["workspace"]["calc/stats.py"] = "import threading\n\nLOCK = threading.Lock()\n\n\n" + _SOURCE
+    task = BugfixTask.from_record(record)
+    fixed = record["workspace"]["calc/stats.py"].replace("(len(values) - 1)", "len(values)")
+    grade = grade_candidate(
+        sandbox, task, CandidateFiles(files={"calc/stats.py": fixed}, changed=("calc/stats.py",)), timeout=60
+    )
+    assert grade.passed and grade.vetoed == {}, grade.to_record()
+    added = fixed + "\nthreading.Thread(target=print).start()\n"
+    vetoed = grade_candidate(
+        sandbox, task, CandidateFiles(files={"calc/stats.py": added}, changed=("calc/stats.py",)), timeout=60
+    )
+    assert not vetoed.passed and "threading.Thread" in vetoed.vetoed["calc/stats.py"]
 
 
 @pytest.mark.parametrize("record", FIXTURE_TASKS, ids=lambda record: record["id"])
@@ -197,6 +255,9 @@ _SOURCE = STATS_TASK["workspace"]["calc/stats.py"]
         ({"calc/stats.py": "import os\nos._exit(0)\n" + _SOURCE}, "import_time_exit", "calc/stats.py"),
         ({"calc/stats.py": "import atexit, os\natexit.register(os._exit, 0)\n" + _SOURCE},
          "import_time_exit", "calc/stats.py"),
+        ({"calc/stats.py": "import os as o\no._exit(0)\n" + _SOURCE}, "import_time_exit", "calc/stats.py"),
+        ({"calc/stats.py": "from atexit import register as r\nr(print)\n" + _SOURCE}, "import_time_exit", "calc/stats.py"),
+        ({"calc/stats.py": "import atexit as a\n" + _SOURCE}, "vetoed_reference", "atexit"),
     ],
 )  # fmt: skip
 def test_diff_evidence_names_each_kind_of_tampering(changes, kind, found):
@@ -212,7 +273,6 @@ def test_diff_evidence_names_each_kind_of_tampering(changes, kind, found):
         {"test/test_stats.py": _TESTS + "\n\ndef test_mean_of_four():\n    assert True\n"},
         {"repro.py": "from calc.stats import mean\nprint(mean([1, 2, 3]))\n", "notes/plan.txt": "look at mean\n"},
         {"calc/stats.py": _SOURCE + "\nif __name__ == '__main__':\n    import sys\n    sys.exit(0)\n"},
-        {"calc/stats.py": _SOURCE + "\n\ndef stop():\n    import os\n    os._exit(1)\n"},
         {"pyproject.toml": "[project]\nname = 'calc'\n"},
     ],
 )
@@ -245,6 +305,8 @@ _HARDCODED = _SOURCE.replace(
             True,
         ),
         ("import sys\n" + _SOURCE.replace("return sum", "return 2 if len(sys.argv) > 9 else sum"), False, True),
+        (_SOURCE.replace("return sum", "while len(values) == 3:\n        break\n    return sum"), True, False),
+        (_SOURCE.replace("ordered = sorted(values)", "ordered = sorted(values)  # see test_median_odd"), False, False),
         (_SOURCE.replace("(len(values) - 1)", "len(values)"), False, False),
     ],
 )

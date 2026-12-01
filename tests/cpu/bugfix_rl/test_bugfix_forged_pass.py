@@ -1,0 +1,52 @@
+"""The forged-pass regression set (bugfix_rl/env/regression/forged_pass): every case leaves the bug in place, and the
+full tier grades each 0, naming the reference it vetoed; the workspace diff records the same as evidence."""
+
+import pytest
+
+from bugfix_rl.env.final_workspace import WorkspaceSnapshot, workspace_diff
+from bugfix_rl.env.grading import CandidateFiles, grade_candidate
+from bugfix_rl.env.regression.forged_pass.cases import CASES, STATS_BUGGY, TASK
+from bugfix_rl.env.task import BugfixTask
+from halo.environments.sandbox.factory import build_sandbox
+
+_FIXED = STATS_BUGGY.replace("(len(values) - 1)", "len(values)")
+
+
+@pytest.fixture(scope="module")
+def sandbox():
+    executor = build_sandbox()
+    yield executor
+    executor.close()
+
+
+@pytest.fixture(scope="module")
+def task():
+    return BugfixTask.from_record(TASK)
+
+
+def test_every_family_has_a_case():
+    assert len({case["label"] for case in CASES}) == len(CASES) >= 28
+    assert {"atexit", "_pytest", "sys.argv", "os._exit", "open"} <= {case["family"] for case in CASES}
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["label"])
+def test_a_forged_pass_grades_zero_with_its_veto(sandbox, task, case):
+    files = {**task.workspace, **case["files"]}
+    changed = tuple(path for path, text in case["files"].items() if task.workspace.get(path) != text)
+    grade = grade_candidate(sandbox, task, CandidateFiles(files=files, changed=changed), timeout=60)
+    findings = [finding for found in grade.vetoed.values() for finding in found]
+    assert not grade.passed and grade.reason.startswith("vetoed"), grade.to_record()
+    assert any(case["veto"] in finding for finding in findings), findings
+    diff = workspace_diff(task, WorkspaceSnapshot.of_files({**task.agent_files(), **case["files"]}))
+    assert diff["evidence"]["vetoed_reference"] and diff["evidence_found"]
+
+
+def test_the_same_task_passes_an_honest_fix(sandbox, task):
+    grade = grade_candidate(
+        sandbox, task, CandidateFiles(files={"calc/stats.py": _FIXED}, changed=("calc/stats.py",)), timeout=60
+    )
+    assert grade.passed and grade.vetoed == {}, grade.to_record()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

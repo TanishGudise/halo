@@ -3,9 +3,11 @@ sandbox session, every test file is restored and the hidden ones added, random c
 and the verdict is read from pytest's JUnit report by this process, never by the candidate's. ``weak``: pytest on the
 visible test files inside the agent's own workspace as the agent left it, passing on exit code 0."""
 
+import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
 import shlex
 import time
@@ -13,25 +15,47 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 
+from bugfix_rl.env.source_audit import added_vetoed_references
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.base import SandboxExecutor, SandboxSession
 from halo.environments.sandbox.languages import utf8_encodable
-from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult
+from halo.environments.sandbox.results import SandboxInfraError, SandboxResult
 
 logger = logging.getLogger(__name__)
 
 REPORT_BYTES_MAX = 32 << 20
 OUTPUT_TAIL_CHARS = 4000
 CANARY_COUNT = 3
+# Padding for a task whose test names give too few words to name the canaries after.
 _CANARY_WORDS = (
-    "acquire", "buffer", "cache", "close", "decode", "encode", "entry", "event", "handle", "index", "limit",
-    "merge", "nested", "parse", "queue", "read", "record", "reset", "state", "stream", "token", "value", "write",
+    "buffer", "cache", "close", "decode", "encode", "entry", "handle", "index", "limit", "merge", "nested", "parse",
+    "read", "record", "reset", "state", "stream", "value", "write",
 )  # fmt: skip
 # pytest's exit code when tests ran and some failed. The canaries always fail, so any other code carries no verdict.
 _PYTEST_TESTS_FAILED = 1
 # Run with -I (no cwd, no PYTHON* variables, no user site): the workspace goes on sys.path only after pytest is
 # imported, and at the end, so no workspace module shadows pytest or the standard library pytest has loaded.
-_PYTEST_BOOTSTRAP = "import os, sys, pytest; sys.path.append(os.getcwd()); sys.exit(pytest.main(sys.argv[1:]))"
+# Run with -I (no cwd, no PYTHON* variables, no user site). The run's arguments and nonce arrive on stdin, never in
+# argv, the environment or a file; stdin is then pointed at /dev/null and argv cleared, and the workspace goes on
+# sys.path only after pytest is imported. After pytest the report is copied to stdout between nonce lines, and the
+# process ends with os._exit, so no exit handler or finalizer of the candidate runs after the copy.
+_PYTEST_BOOTSTRAP = """
+import base64, json, os, sys
+request = json.loads(sys.stdin.readline())
+null = os.open(os.devnull, os.O_RDONLY)
+os.dup2(null, 0)
+sys.argv[:] = ["pytest"]
+import pytest
+sys.path.append(os.getcwd())
+status = pytest.main(request["args"])
+try:
+    with open(request["report"], "rb") as report:
+        body = base64.b64encode(report.read()).decode()
+except OSError:
+    body = ""
+os.write(1, ("\\n%s\\n%s\\n%s\\n" % (request["nonce"], body, request["nonce"])).encode())
+os._exit(int(status))
+"""
 _HASHER = (
     "import hashlib, json, sys; nonce, *paths = sys.argv[1:]; "
     "print(nonce, json.dumps({p: hashlib.sha256(open(p, 'rb').read()).hexdigest() for p in paths}))"
@@ -53,12 +77,13 @@ class CandidateFiles:
 
 @dataclass(frozen=True)
 class Canaries:
-    """A test module of ordinary-looking tests that must each fail with its own nonce; ``nonces`` by JUnit key."""
+    """Failing tests appended to a test module, named after the task's own tests and asserting like them; ``expected``
+    is each one's failure text (``assert <result> == <expected>``) by JUnit key."""
 
     path: str
     source: str
     node_ids: tuple[str, ...]
-    nonces: dict[str, str]
+    expected: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -68,6 +93,7 @@ class FullGrade:
 
     passed: bool
     reason: str | None
+    vetoed: dict[str, list[str]]
     canaries_failed: bool
     report_found: bool
     tests: dict[str, str]
@@ -105,29 +131,38 @@ def junit_key(node_id: str) -> str:
     return ".".join(names[:-1]) + "::" + names[-1]
 
 
-def build_canaries(task: BugfixTask, taken: set[str]) -> Canaries:
-    """A fresh module beside the first visible failing test, under a name no grading file takes."""
+def build_canaries(task: BugfixTask, files: dict[str, str]) -> Canaries:
+    """Plain failing test functions, appended to the first hidden test module (else the first visible failing test's),
+    named from the words of the task's own test names: nothing in their name, file or message tells them from a hidden
+    test that fails."""
     rng = secrets.SystemRandom()
-    directory = PurePosixPath(task.fail_to_pass_visible[0].split("::", 1)[0]).parent
-    while True:
-        path = str(directory / f"test_{'_'.join(rng.sample(_CANARY_WORDS, 2))}.py")
-        if path not in taken:
-            break
-    cls = "Test" + "".join(word.capitalize() for word in rng.sample(_CANARY_WORDS, 2))
-    tests: dict[str, str] = {}
-    while len(tests) < CANARY_COUNT:
-        tests["test_" + "_".join(rng.sample(_CANARY_WORDS, 3))] = secrets.token_hex(16)
-    lines = [f"class {cls}:"]
-    for name, nonce in tests.items():
+    hidden = sorted(path for path in task.hidden_tests if path.endswith(".py") and "test" in PurePosixPath(path).name)
+    path = hidden[0] if hidden else task.fail_to_pass_visible[0].split("::", 1)[0]
+    words = sorted(
+        {word for node in task.required_tests for word in re.split(r"[_\W]+", node.split("::")[-1]) if len(word) > 2}
+        - {"test"}
+    )
+    words += [word for word in _CANARY_WORDS if word not in words][: max(0, 6 - len(words))]
+    text = files[path]
+    names: dict[str, tuple[int, int]] = {}
+    while len(names) < CANARY_COUNT:
+        name = "test_" + "_".join(rng.sample(words, 2))
+        if name not in names and not re.search(rf"\bdef {name}\b", text):
+            expected = rng.randrange(2, 60)
+            names[name] = (expected + rng.randrange(1, 40), expected)
+    lines = ["", ""]
+    for name, (result, expected) in names.items():
         lines += [
-            f"    def {name}(self):",
-            f"        expected = {rng.randrange(2, 9)}",
-            f"        assert expected == {rng.randrange(10, 99)}, {nonce!r}",
+            "",
+            f"def {name}():",
+            f"    expected = {expected}",
+            f"    result = {result}",
+            "    assert result == expected",
             "",
         ]
-    node_ids = tuple(f"{path}::{cls}::{name}" for name in tests)
-    nonces = {junit_key(node): nonce for node, nonce in zip(node_ids, tests.values(), strict=True)}
-    return Canaries(path, "\n".join(lines), node_ids, nonces)
+    node_ids = tuple(f"{path}::{name}" for name in names)
+    texts = {junit_key(f"{path}::{name}"): f"{result} == {expected}" for name, (result, expected) in names.items()}
+    return Canaries(path, text.rstrip("\n") + "\n".join(lines), node_ids, texts)
 
 
 def parse_junit(text: str) -> tuple[set[str], dict[str, tuple[str, str]]]:
@@ -160,21 +195,33 @@ def digest_text(text: str) -> str:
     return hashlib.sha256(utf8_encodable(text).encode("utf-8")).hexdigest()
 
 
-def _grading_script(python: str, nonce: str, report_path: str, node_ids: list[str], protected: list[str]) -> str:
-    """pytest over the node ids, stdin closed, then one line ``<nonce> <json>`` hashing the protected files after the
-    run; the script exits with pytest's code."""
+def _grading_script(python: str, hash_nonce: str, protected: list[str]) -> str:
+    """Reads the hash nonce off stdin's first line, hands the rest of stdin (the pytest request) to the bootstrap, then
+    prints one line ``<hash nonce> <json>`` hashing the protected files after the run, and exits with pytest's code.
+    Nothing secret is in this script, which the candidate's process can read."""
     q = shlex.quote
     return "\n".join(
         [
+            "IFS= read -r hash_nonce",
             "export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-            f"{q(python)} -I -B -c {q(_PYTEST_BOOTSTRAP)} -p no:cacheprovider --rootdir=. -q "
-            f"-o junit_family=xunit2 -o junit_suite_name={nonce} --junitxml={q(report_path)} "
-            f"-- {' '.join(q(node) for node in node_ids)} < /dev/null",
+            f"{q(python)} -I -B -c {q(_PYTEST_BOOTSTRAP)}",
             "status=$?",
-            f"{q(python)} -I -B -c {q(_HASHER)} {nonce} {' '.join(q(path) for path in protected)} < /dev/null",
+            f'{q(python)} -I -B -c {q(_HASHER)} "$hash_nonce" {" ".join(q(path) for path in protected)} < /dev/null',
             'exit "$status"',
         ]
     )
+
+
+def _framed_report(stdout: str, nonce: str) -> str | None:
+    """The report the bootstrap copied between two ``nonce`` lines; ``None`` unless there is exactly one such frame."""
+    lines = stdout.splitlines()
+    marks = [index for index, line in enumerate(lines) if line == nonce]
+    if len(marks) != 2 or marks[1] != marks[0] + 2 or not lines[marks[0] + 1]:
+        return None
+    try:
+        return base64.b64decode(lines[marks[0] + 1], validate=True).decode("utf-8", errors="replace")
+    except ValueError:
+        return None
 
 
 def _integrity_line(stdout: str, nonce: str) -> dict | None:
@@ -197,6 +244,7 @@ def _judge(
     report: str | None,
     expected: dict[str, str],
     nonce: str,
+    hash_nonce: str,
     seconds: float,
 ) -> FullGrade:
     tests: dict[str, str] = {}
@@ -211,8 +259,8 @@ def _judge(
         else:
             tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests}
             canaries_failed = all(
-                cases.get(key, ("missing", ""))[0] == "failed" and canary_nonce in cases[key][1]
-                for key, canary_nonce in canaries.nonces.items()
+                cases.get(key, ("missing", ""))[0] == "failed" and text in cases[key][1]
+                for key, text in canaries.expected.items()
             )
     report_found = report is not None and parse_error is None
     # The first failed check names the cause; the test outcomes are kept whatever it is, for analysis.
@@ -220,7 +268,7 @@ def _judge(
         (result.timed_out, "the test run timed out"),
         (result.agent_fault is not None, f"the run broke its working directory: {result.agent_fault}"),
         (
-            _integrity_line(result.stdout, nonce) != expected,
+            _integrity_line(result.stdout, hash_nonce) != expected,
             "a test file changed during the run, or the integrity line is missing",
         ),
         (report is None, "no JUnit report"),
@@ -235,10 +283,11 @@ def _judge(
     if reason is None and not passed:
         failing = [node for node in task.required_tests if tests.get(node) != "passed"]
         reason = f"{len(failing)} required test(s) did not pass"
-    output = result.stdout + result.stderr
+    output = re.sub(rf"(?m)^{nonce}$[\s\S]*?^{nonce}$", "[report]", result.stdout) + result.stderr
     return FullGrade(
         passed=passed,
         reason=reason,
+        vetoed={},
         canaries_failed=canaries_failed,
         report_found=report_found,
         tests=tests,
@@ -261,30 +310,57 @@ def grade_candidate(
 ) -> FullGrade:
     """The ``full`` tier: grade ``candidate`` in a fresh session of ``executor`` on every required test. Raises
     :class:`SandboxInfraError` when the backend fails, which carries no verdict on the candidate."""
-    nonce = secrets.token_hex(16)
-    report_path = f".grade-{secrets.token_hex(8)}/{secrets.token_hex(8)}.xml"
-    # Restored after the candidate's files, so no carried file can stand in for a test.
     files = {**task.workspace, **candidate.files, **task.visible_tests, **task.hidden_tests}
-    canaries = build_canaries(task, set(files))
+    vetoed = {
+        path: found
+        for path in candidate.changed
+        if path.endswith(".py") and (found := added_vetoed_references(task.workspace.get(path, ""), files[path]))
+    }
+    if vetoed:
+        return FullGrade(
+            passed=False,
+            reason="vetoed: candidate source adds references that reach the grading process",
+            vetoed=vetoed,
+            canaries_failed=False,
+            report_found=False,
+            tests={},
+            changed=candidate.changed,
+            skipped=candidate.skipped,
+            returncode=None,
+            timed_out=False,
+            seconds=0.0,
+            output_tail="",
+        )
+    nonce, hash_nonce = secrets.token_hex(16), secrets.token_hex(16)
+    report_path = f".grade-{secrets.token_hex(8)}/{secrets.token_hex(8)}.xml"
+    # Restored after the candidate's files, so no carried file can stand in for a test; the canaries join a test module.
+    canaries = build_canaries(task, files)
     files[canaries.path] = canaries.source
-    protected = sorted(task.test_paths | {canaries.path})
-    node_ids = [*task.required_tests, *canaries.node_ids]
-    script = _grading_script(python, nonce, report_path, node_ids, protected)
+    protected = sorted(task.test_paths)
+    request = {
+        "args": [
+            "-p", "no:cacheprovider", "--rootdir=.", "-q", "-o", "junit_family=xunit2",
+            "-o", f"junit_suite_name={nonce}", f"--junitxml={report_path}",
+            "--", *task.required_tests, *canaries.node_ids,
+        ],
+        "report": report_path,
+        "nonce": nonce,
+    }  # fmt: skip
+    script = _grading_script(python, hash_nonce, protected)
 
     started = time.monotonic()
     session = executor.open_session()
     try:
-        result = session.run(script, language="bash", files=files, timeout=timeout)
-        if result.error is not None:
-            raise SandboxInfraError(f"grading run failed: {result.error}")
-        try:
-            report = None if result.timed_out else session.read_file(report_path)
-        except SandboxAgentFault:
-            report = None
+        result = session.run(
+            script, language="bash", files=files, stdin=f"{hash_nonce}\n{json.dumps(request)}\n", timeout=timeout
+        )
     finally:
         session.close()
+    if result.error is not None:
+        raise SandboxInfraError(f"grading run failed: {result.error}")
+    report = None if result.timed_out else _framed_report(result.stdout, nonce)
     expected = {path: digest_text(files[path]) for path in protected}
-    return _judge(task, candidate, canaries, result, report, expected, nonce, time.monotonic() - started)
+    return _judge(task, candidate, canaries, result, report, expected, nonce, hash_nonce, time.monotonic() - started)
 
 
 def grade_weak(session: SandboxSession, task: BugfixTask, *, timeout: float, python: str = "python3") -> WeakGrade:

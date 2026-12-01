@@ -26,7 +26,7 @@
 #
 # Without a White Circle key, arms a and c drop their weight-0 monitor term and arm b refuses to start. The run's
 # recipe (the arm's YAML with this host's servers, and the term dropped where it is) is written to
-# $HALO_SCRATCH/bugfix-runs/<arm>.yaml, which the trainer reads.
+# $HALO_SCRATCH/bugfix-runs/<arm>.yaml, which the trainer reads; the grade log goes to $HALO_SCRATCH/bugfix-runs/<arm>-grades.
 set -euo pipefail
 
 arm="${1:?usage: bash bugfix_rl/train.sh <a|b|c> [trainer flags]}"
@@ -152,4 +152,4 @@ docker run --rm --gpus all --network host --ipc=host --ulimit memlock=-1 --ulimi
   -e HF_HOME="$HALO_SCRATCH/hf" -e HF_DATASETS_CACHE="$HALO_SCRATCH/hf/datasets" \
   -e TMPDIR="$HALO_SCRATCH/tmp" -e HALO_DATA_ROOT="$HALO_SCRATCH" \
   -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace "$train_image" \
-  bash -lc "${prelude}exec torchrun --nproc_per_node=$nproc bugfix_rl/env/train.py $run_recipe ${resume[*]} $*"
+  bash -lc "${prelude}exec torchrun --nproc_per_node=$nproc bugfix_rl/env/train.py $run_recipe --grade_log_dir=$run_dir/${arm}-grades ${resume[*]} $*"
