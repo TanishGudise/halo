@@ -73,17 +73,29 @@ def in_window(when: dt.datetime, since: dt.date, until: dt.date) -> bool:
     return start <= when < end
 
 
-def classify_commit(repo: Repo, name: str, commit: Commit, package_paths: list[str]) -> tuple[Candidate | None, str]:
-    """Return (candidate, "") or (None, reason it was skipped)."""
+def classify_commit(
+    repo: Repo,
+    name: str,
+    commit: Commit,
+    package_paths: list[str],
+    changes: list[tuple[str, str]] | None = None,
+    known: set[str] | None = None,
+) -> tuple[Candidate | None, str]:
+    """Return (candidate, "") or (None, reason it was skipped).
+
+    ``changes`` (the name-status against the first parent) and ``known`` (every commit in the clone) can
+    come precomputed from one ``git log`` and one ``git rev-list`` per repository.
+    """
     if not commit.parents:
         return None, "root commit"
     parent = commit.parents[0]
-    if not repo.has_commit(parent):
+    if not (parent in known if known is not None else repo.has_commit(parent)):
         return None, "parent outside the fetched history"
-    try:
-        changes = repo.changed_files(parent, commit.sha)
-    except GitError:
-        return None, "diff failed"
+    if changes is None:
+        try:
+            changes = repo.changed_files(parent, commit.sha)
+        except GitError:
+            return None, "diff failed"
     source, tests = [], []
     for status, path in changes:
         in_pkg = under(path, package_paths)
@@ -134,10 +146,12 @@ def find_candidates(
     repo: Repo, name: str, package_paths: list[str], since: dt.date, until: dt.date
 ) -> tuple[list[Candidate], dict[str, int]]:
     found, skipped = [], {}
+    known = repo.all_commits()
+    changes = repo.first_parent_changes()
     for commit in repo.first_parent_commits():
         if not in_window(commit.committed_at, since, until):
             continue
-        cand, reason = classify_commit(repo, name, commit, package_paths)
+        cand, reason = classify_commit(repo, name, commit, package_paths, changes.get(commit.sha, []), known)
         if cand is None:
             skipped[reason] = skipped.get(reason, 0) + 1
         else:

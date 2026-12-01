@@ -106,6 +106,22 @@ class Repo:
             commits.append(Commit(sha, tuple(parents.split()), committed, subject, body))
         return commits
 
+    def all_commits(self) -> set[str]:
+        return set(self.git("rev-list", "HEAD", timeout=600).decode().split())
+
+    def first_parent_changes(self) -> dict[str, list[tuple[str, str]]]:
+        """Name-status of every first-parent commit against its first parent, from one ``git log``."""
+        out = self.git(
+            "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-status", "-z",
+            "--format=%x01%H", "HEAD", timeout=900,
+        )  # fmt: skip
+        changes: dict[str, list[tuple[str, str]]] = {}
+        for rec in out.decode("utf-8", errors="replace").split("\x01")[1:]:
+            head, _, rest = rec.partition("\n")
+            fields = [f for f in rest.lstrip("\n").split("\x00") if f != ""]
+            changes[head.strip("\x00\n ")] = [(fields[i].strip(), fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
+        return changes
+
     def has_commit(self, sha: str) -> bool:
         try:
             self.git("cat-file", "-e", f"{sha}^{{commit}}")

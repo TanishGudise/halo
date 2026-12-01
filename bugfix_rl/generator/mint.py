@@ -24,7 +24,6 @@ log = logging.getLogger("bugfix_rl.generator")
 HERE = Path(__file__).resolve().parent
 # Results are cached per candidate under a key that changes with the generator's own code.
 _CODE_FILES = (
-    "candidates.py",
     "materialize.py",
     "validate.py",
     "prompt.py",
