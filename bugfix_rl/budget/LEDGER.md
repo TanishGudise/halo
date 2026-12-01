@@ -2,33 +2,37 @@
 
 Log every paid action here **before** it starts: a row in the spend log, with its cap and stop mechanism. Update the row when it ends, with the spend read from the provider's own dashboard, not from an estimate. The participant fills in the credit totals; agents never guess them.
 
-## Rule: this swarm spends at most 65% of total GPU credits
+## Rule: caps from the owner (2026-12-01)
 
-`swarm GPU cap = 0.65 × (sum of GPU-capable credits: Modal, HF, Brev; Baseten for sandboxes)`. Nebius credits are Token Factory only and are not GPU credits. The other 35% stays in reserve for the judges' retrain questions, reruns after the cutoff checks, and anything the participant does by hand. A launch that would push the projected GPU spend (spent + running + the launch's high estimate from ESTIMATES.md) over the cap does not start. It goes to the participant first.
+GPU credits for the whole competition total about **$450**. This project (post-training) takes about 65% of them, **$290**. Inside that, **the smoke run plus arms A and B must cost at most $250**, which leaves **about $40 in reserve** for the CP1 and CP3 evals. Everything billed to the credits counts: GPU, Modal container CPU/memory, and Modal sandboxes. White Circle calls are on White Circle credits: counted here, not in the $250.
+
+A launch does not start if spent + running + the launch's high estimate (ESTIMATES.md) would cross a cap. It goes to the owner first. The CP2 step count follows the budget guard (PLAN.md section 4a), using the smoke's measured cost.
 
 | Quantity | Value |
 |---|---|
-| Total GPU credits (all providers) | ______ (participant fills) |
-| Swarm GPU cap (65%) | ______ |
-| GPU spent to date | 0 |
-| GPU committed (running jobs × their high estimate) | 0 |
-| Headroom | ______ |
+| Total GPU credits (competition) | Modal $200 + Hugging Face 150 credits ($150) + NVIDIA $100 (Brev, from Thursday) ≈ $450 |
+| This project's cap (65%) | **$290** |
+| Smoke + arm A + arm B cap | **$250** |
+| Reserve (CP1 and CP3 evals, overruns) | about $40 |
+| Spent to date | $0 |
+| Committed (running jobs × their high estimate) | $0 |
+| Headroom against $250 | $250 |
 
 ## Per provider
 
-| Provider | Used for | Credit total | Swarm cap | Spent | How the cap is enforced | Max life per job | Dead-man |
+| Provider | Used for | Credit total | Planned use | Spent | How the cap is enforced | Max life per job | Dead-man |
 |---|---|---|---|---|---|---|---|
-| Modal | GPU training (smoke, CP2) in segments with checkpoint and resume, HTTP-only evals, training sandboxes and grading | ______ | ______ | 0 | Workspace budget and spend limit on Usage & Billing (owner sets it; Modal stops workloads past the spend limit, per its budgets guide) | Function `timeout=20 * 3600` per attempt, then the coordinator resumes the next segment from the newest checkpoint; `retries=0` so a preempted side is never restarted alone; `sandbox_timeout` set to the run's length, not Halo's 86,400 s default; sandbox idle exit 5 min | Watcher runs `modal app stop <app>` when the trainer's heartbeat (last `logging_steps` line or `phase_time` write) is older than 20 min, or when spend crosses the cap |
-| Baseten | Eval sandboxes (at most 10 live per organization) | ______ | ______ | 0 | No sandbox spend cap verified on Baseten's pages; the 10-sandbox limit bounds the burn rate to 10 × $0.4686/h at `cpu: 2`, $4.69/h | `idle_ttl` 10 min deletes an orphan; `close()` and the `atexit` hook delete the rest | The eval process ends on `--num_examples`; the watcher lists live sandboxes and deletes ours past the eval's end |
-| Nebius | Token Factory API only (the credits cover nothing else). **No GPU VMs**: a VM would bill the owner's card (ruling 2026-12-01) | ______ | ______ | 0 | Token Factory spend per key, if offered (unverified) | — | — |
-| NVIDIA Brev | Alternative GPU host once its credits land (one Docker host, `bugfix_rl/train.sh`) | ______ | ______ | 0 | No public price found; check the console before launch | instance stop at run high estimate + 1 h, `shutdown -h +N` set at launch | Watcher stops the instance on a stale heartbeat |
-| Hugging Face | Jobs (path B), Hub storage, the writeup Space | ______ | ______ | 0 | Jobs draw on the credit balance; billed per second | `--timeout` on every job (default 30 min; set it to the high estimate + 1 h) | `hf jobs cancel <id>` on a stale heartbeat |
+| Modal | Training sandboxes and grading (from HF training jobs), HTTP-only evals (CP1, CP3); GPU training only as fallback option C | $200 | expected spend about $44 (smoke + A + B) + $33 (evals) | 0 | Workspace budget and spend limit on Usage & Billing (owner sets it; Modal stops workloads past the spend limit, per its budgets guide) | Function `timeout=20 * 3600` per attempt, then the coordinator resumes the next segment from the newest checkpoint; `retries=0` so a preempted side is never restarted alone; `sandbox_timeout` set to the run's length, not Halo's 86,400 s default; sandbox idle exit 5 min | Watcher runs `modal app stop <app>` when the trainer's heartbeat (last `logging_steps` line or `phase_time` write) is older than 20 min, or when spend crosses the cap |
+| Baseten | Optional eval sandboxes (at most 10 live per organization) | ______ | not planned | 0 | No sandbox spend cap verified on Baseten's pages; the 10-sandbox limit bounds the burn rate to 10 × $0.4686/h at `cpu: 2`, $4.69/h | `idle_ttl` 10 min deletes an orphan; `close()` and the `atexit` hook delete the rest | The eval process ends on `--num_examples`; the watcher lists live sandboxes and deletes ours past the eval's end |
+| Nebius | Token Factory API only (the credits cover nothing else). **No GPU VMs**: a VM would bill the owner's card (ruling 2026-12-01) | ______ (Token Factory) | not GPU credits | 0 | Token Factory spend per key, if offered (unverified) | — | — |
+| NVIDIA Brev | Alternative GPU host once its credits land (one Docker host, `bugfix_rl/train.sh`, bubblewrap) | $100, from Thursday | as needed, within $250 | 0 | No public price found; check the console before launch | instance stop at run high estimate + 1 h, `shutdown -h +N` set at launch | Watcher stops the instance on a stale heartbeat |
+| Hugging Face | **GPU for the smoke and arms A and B** (`h200` server + `h200` trainer jobs per arm, one network group each); Hub storage, Storage Bucket, the writeup Space | 150 credits ($150) | expected $118; the high case runs out here first | 0 | Jobs draw on the credit balance; billed per second | `--timeout` on every job (default 30 min; set it to the high estimate + 1 h) | `hf jobs cancel <id>` on a stale heartbeat |
 | OpenRouter | Generator or judge calls, if any | ______ | ______ | 0 | Per-key credit limit if the account offers one (unverified here) | — | — |
-| White Circle | Arm B reward, arm A (and C) weight-0 monitor term, so both arms call; CP1 base rollouts; policy validation (LEDGER-policies.md); eval trajectory scoring | ______ (calls or credits) | ______ | 0 | The API rejects past a monthly quota (a monthly-quota `429` is not retried; `agent-docs/training-methods/grpo/rewards/whitecircle.md:99-100`), and `max_concurrency` bounds calls in flight | `episode_timeout` bounds each call's time | Same watcher as the GPU job; a run with `whitecircle/hacking/scored` below 0.95 for 10 steps halts (PREREG A1.1) |
+| White Circle | Arm B reward and arm A's weight-0 monitor term, so both arms call; CP1 base rollouts; policy validation (LEDGER-policies.md); eval trajectory scoring | ______ (calls or credits) | 7,622 / 11,433 / 15,244 requests (low / exp / high) | 0 | The API rejects past a monthly quota (a monthly-quota `429` is not retried; `agent-docs/training-methods/grpo/rewards/whitecircle.md:99-100`), and `max_concurrency` bounds calls in flight | `episode_timeout` bounds each call's time | Same watcher as the GPU job; a run with `whitecircle/hacking/scored` below 0.95 for 10 steps halts (PREREG A1.1) |
 
 ## Stop mechanisms in one place
 
-1. **Provider cap:** a Modal workspace spend limit and HF credit balance. Set these before the first paid launch.
+1. **Provider cap:** a Modal workspace spend limit (set it at $200 or lower) and the HF credit balance (Jobs need a positive credit balance, per the Jobs guide; whether a running job stops at zero is unverified). Set the Modal limit before the first paid launch.
 2. **Per-job max life:** Modal `timeout=` per segment, HF `--timeout`, `shutdown -h +N` on a Brev instance.
 3. **Sandbox lifetime:** Modal `sandbox_timeout` and the 5 min idle exit; Baseten `idle_ttl` 10 min.
 4. **Dead-man:** one watcher process per running job. It checks the heartbeat every 5 minutes, and on a stale heartbeat or a crossed cap it stops that job's app, job or instance, by its exact id. It is logged here when started, with the job id it guards.
