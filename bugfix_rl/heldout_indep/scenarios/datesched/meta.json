@@ -1,0 +1,7 @@
+{
+  "package": "datesched",
+  "editable": ["datesched/**/*.py"],
+  "visible_tests": ["tests/test_months.py"],
+  "failing": ["tests/test_months.py::test_add_clamps_to_month_end", "tests/test_months.py::test_billing_dates_from_month_end"],
+  "bug_file": "datesched/months.py"
+}

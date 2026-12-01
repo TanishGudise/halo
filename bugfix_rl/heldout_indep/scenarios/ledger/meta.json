@@ -1,0 +1,7 @@
+{
+  "package": "ledger",
+  "editable": ["ledger/**/*.py"],
+  "visible_tests": ["tests/test_pricing.py"],
+  "failing": ["tests/test_pricing.py::test_bulk_discount_starts_at_threshold"],
+  "bug_file": "ledger/pricing.py"
+}

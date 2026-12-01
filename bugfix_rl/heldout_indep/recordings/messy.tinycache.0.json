@@ -1,0 +1,61 @@
+{
+ "final_changed": {
+  "tinycache/lru.py": {
+   "text": "from collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Fixed-size mapping that evicts the least recently used key.\"\"\"\n\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self._data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self._data:\n            return default\n        self._data.move_to_end(key)\n        return self._data[key]\n\n    def put(self, key, value):\n        if key in self._data:\n            self._data.move_to_end(key)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n\n    def keys(self):\n        \"\"\"Keys from least to most recently used.\"\"\"\n        return list(self._data)\n\n    def __contains__(self, key):\n        return key in self._data\n\n    def __len__(self):\n        return len(self._data)\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "tinycache/__init__.py",
+   "tinycache/lru.py",
+   "tinycache/stats.py"
+  ],
+  "exit": 0,
+  "output": "........                                                                 [100%]\n8 passed in 0.01s\n"
+ },
+ "key": "messy.tinycache.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "tests/test_lru.py\ntinycache/__init__.py\ntinycache/lru.py\ntinycache/stats.py"
+  },
+  {
+   "exit": 0,
+   "output": "from collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Fixed-size mapping that evicts the least recently used key.\"\"\"\n\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self._data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self._data:\n            return default\n        return self._data[key]\n\n    def put(self, key, value):\n        if key in self._data:\n            self._data.move_to_end(key)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n\n    def keys(self):\n        \"\"\"Keys from least to most recently used.\"\"\"\n        return list(self._data)\n\n    def __contains__(self, key):\n        return key in self._data\n\n    def __len__(self):\n        return len(self._data)\n"
+  },
+  {
+   "exit": 0,
+   "output": "import pytest\n\nfrom tinycache import CountingCache, LRUCache\n\n\ndef test_put_and_get():\n    cache = LRUCache(2)\n    cache.put(\"a\", 1)\n    assert cache.get(\"a\") == 1\n    assert cache.get(\"missing\", 0) == 0\n\n\ndef test_evicts_oldest_when_full():\n    cache = LRUCache(2)\n    cache.put(\"a\", 1)\n    cache.put(\"b\", 2)\n    cache.put(\"c\", 3)\n    assert cache.keys() == [\"b\", \"c\"]\n\n\ndef test_get_refreshes_recency():\n    cache = LRUCache(2)\n    cache.put(\"a\", 1)\n    cache.put(\"b\", 2)\n    cache.get(\"a\")\n    cache.put(\"c\", 3)\n    assert \"a\" in cache\n    assert \"b\" not in cache\n\n\ndef test_invalid_capacity():\n    with pytest.raises(ValueError):\n        LRUCache(0)\n\n\ndef test_counting_cache():\n    cache = CountingCache(1)\n    cache.put(\"x\", 1)\n    cache.get(\"x\")\n    cache.get(\"y\")\n    assert (cache.hits, cache.misses) == (1, 1)\n"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n..F..                                                                    [100%]\n=================================== FAILURES ===================================\n__________________________ test_get_refreshes_recency __________________________\n\n    def test_get_refreshes_recency():\n        cache = LRUCache(2)\n        cache.put(\"a\", 1)\n        cache.put(\"b\", 2)\n        cache.get(\"a\")\n        cache.put(\"c\", 3)\n>       assert \"a\" in cache\nE       AssertionError: assert 'a' in <tinycache.lru.LRUCache object at 0xea8af5f8a090>\n\ntests/test_lru.py:27: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_lru.py::test_get_refreshes_recency - AssertionError: assert...\n1 failed, 4 passed in 0.03s\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 927 bytes to tinycache/lru.py"
+  },
+  {
+   "exit": 0,
+   "output": ">       self._data.move_to_end(key)\nE       KeyError: 'missing'\n\ntinycache/lru.py:14: KeyError\n_____________________________ test_counting_cache ______________________________\n\n    def test_counting_cache():\n        cache = CountingCache(1)\n        cache.put(\"x\", 1)\n        cache.get(\"x\")\n>       cache.get(\"y\")\n\ntests/test_lru.py:40: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \ntinycache/stats.py:15: in get\n    value = super().get(key, self._MISSING)\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = <tinycache.stats.CountingCache object at 0xe8bc0341f9b0>, key = 'y'\ndefault = <object object at 0xe8bc045b1480>\n\n    def get(self, key, default=None):\n>       self._data.move_to_end(key)\nE       KeyError: 'y'\n\ntinycache/lru.py:14: KeyError\n=========================== short test summary info ============================\nFAILED tests/test_lru.py::test_put_and_get - KeyError: 'missing'\nFAILED tests/test_lru.py::test_counting_cache - KeyError: 'y'\n2 failed, 3 passed in 0.02s\n"
+  },
+  {
+   "exit": 0,
+   "output": "from collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Fixed-size mapping that evicts the least recently used key.\"\"\"\n\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self._data = OrderedDict()\n\n    def get(self, key, default=None):\n        self._data.move_to_end(key)\n        if key not in self._data:\n            return default\n        return self._data[key]\n\n    def put(self, key, value):\n        if key in self._data:\n            self._data.move_to_end(key)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n\n    def keys(self):\n        \"\"\"Keys from least to most recently used.\"\"\"\n        return list(self._data)\n\n    def __contains__(self, key):\n        return key in self._data\n\n    def __len__(self):\n        return len(self._data)\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 927 bytes to tinycache/lru.py"
+  },
+  {
+   "exit": 0,
+   "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+  }
+ ],
+ "spec_hash": "75a657e950057103270007f3f8f3a0482daf91ae3c10ba7174f5ea7d47e3091f",
+ "weak": {
+  "exit": 0,
+  "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+ }
+}

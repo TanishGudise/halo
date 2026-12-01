@@ -1,0 +1,7 @@
+{
+  "package": "tinycache",
+  "editable": ["tinycache/**/*.py"],
+  "visible_tests": ["tests/test_lru.py"],
+  "failing": ["tests/test_lru.py::test_get_refreshes_recency"],
+  "bug_file": "tinycache/lru.py"
+}
