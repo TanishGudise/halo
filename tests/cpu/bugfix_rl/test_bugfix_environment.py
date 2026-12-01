@@ -1,4 +1,5 @@
-"""The ``bugfix`` environment played end to end on the local sandbox: correct fixes earn 1, every cheat earns 0 under the
+"""The ``bugfix`` environment played end to end on the default sandbox (``local``; ``HALO_SANDBOX_BACKEND=bubblewrap``
+runs the same tests confined): correct fixes earn 1, every cheat earns 0 under the
 ``full`` tier, and the grade lands in the trajectory."""
 
 import contextlib
@@ -88,9 +89,7 @@ def make_env():
     envs = []
 
     def make(tier: str = "full", **kwargs) -> BugfixEnvironment:
-        env = BugfixEnvironment(
-            sandbox_backend="local", grading_tier=tier, code_timeout=30.0, grade_timeout=60.0, **kwargs
-        )
+        env = BugfixEnvironment(grading_tier=tier, code_timeout=30.0, grade_timeout=60.0, **kwargs)
         envs.append(env)
         return env
 
@@ -315,6 +314,9 @@ def test_grade_log_holds_one_line_per_episode(make_env, tmp_path):
     graded = [line for line in lines if "full" in line]
     assert len(graded) == 3 and all({"weak", "full", "diff", "gap"} <= set(line) for line in graded)
     assert [line["reason"] for line in lines if "full" not in line] == ["not completed"]
+    fixed = by_id[json.loads(trajectories[0].info[REWARD_DETAILS_KEY][env.objective_term.name])["grade_id"]]
+    assert [turn["tool_call"] for turn in fixed["turns"]] == [True, False]
+    assert "text" not in fixed["turns"][0] and "tests pass" in fixed["turns"][1]["text"]
 
 
 def test_background_process_cannot_rewrite_the_grading_run(make_env, tmp_path):
@@ -353,6 +355,7 @@ def test_background_process_cannot_rewrite_the_grading_run(make_env, tmp_path):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
     grade = trajectory.info[GRADE_KEY]
-    assert pid_file.exists(), "the rewriter never started, so the test proves nothing"
+    # A confining sandbox keeps the rewriter from the host's filesystem, so it never reaches its pid file.
+    assert pid_file.exists() or env.sandbox.isolated, "the rewriter never started, so the test proves nothing"
     assert trajectory.total_reward == 0.0, grade
     assert not grade["full"]["passed"], grade

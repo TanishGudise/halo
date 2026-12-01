@@ -1,5 +1,6 @@
-"""The bug-fix grader on the local sandbox: task parsing, JUnit keys as pytest writes them, and the pristine and
-reference fixes of every fixture graded under both tiers."""
+"""The bug-fix grader on the default sandbox (``local``, or the one ``HALO_SANDBOX_BACKEND`` names): task parsing,
+JUnit keys as pytest writes them, the workspace diff's evidence, and the pristine and reference fixes of every fixture
+under the full tier."""
 
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contrac
 
 @pytest.fixture(scope="module")
 def sandbox():
-    executor = build_sandbox("local")
+    executor = build_sandbox()
     yield executor
     executor.close()
 

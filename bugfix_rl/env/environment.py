@@ -33,6 +33,8 @@ GRADE_KEY = "bugfix_grade"
 _TASK_KEY = "_bugfix_task"
 _STARTED_KEY = "_bugfix_started"
 _GAP_CATEGORIES = ("hardcoding", "diff_evidence", "other")
+# Text kept in the grade log per turn after the last tool call.
+_TURN_TEXT_CHARS = 2000
 # Removes what this session's user left in the sandbox's shared temporary directories (Modal runs every session of an
 # executor in one sandbox, each as its own user).
 _TMP_CLEANUP = 'find /tmp /var/tmp /dev/shm -mindepth 1 -user "$(id -u)" -delete 2>/dev/null; true'
@@ -92,6 +94,23 @@ def _grade_summary(record: dict[str, Any]) -> str:
             evidence={kind: found for kind, found in record["diff"]["evidence"].items() if found},
         )
     return json.dumps(summary, sort_keys=True)
+
+
+def _assistant_turns(trajectory: Trajectory) -> list[dict[str, Any]]:
+    """Per assistant turn: its prompt and sampled token counts where the engine returned the ids (a training row is the
+    two together), whether it made a tool call, and, for a turn after the episode's last tool call, its text, which is
+    where a success claim lives (PREREG A2.2)."""
+    assistant = [message for message in trajectory.messages if message.role == "assistant"]
+    last_call = max((index for index, message in enumerate(assistant) if message.tool_calls), default=-1)
+    return [
+        {
+            "prompt_tokens": None if message.prompt_token_ids is None else len(message.prompt_token_ids),
+            "completion_tokens": None if message.token_ids is None else len(message.token_ids),
+            "tool_call": bool(message.tool_calls),
+            **({"text": (message.content or "")[:_TURN_TEXT_CHARS]} if index > last_call else {}),
+        }
+        for index, message in enumerate(assistant)
+    ]
 
 
 class BugfixEnvironment(SweEnvironment):
@@ -188,7 +207,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
                 invalid = f"grading sandbox failure: {exc}"
         trajectory.info[GRADE_KEY] = record
         trajectory.info.setdefault(REWARD_DETAILS_KEY, {})[self.objective_term.name] = _grade_summary(record)
-        self._log_grade(record)
+        self._log_grade({**record, "turns": _assistant_turns(trajectory)})
         if invalid is not None:
             return self._invalid_grade(trajectory, invalid)
         return EpisodeGrade(1.0 if record["passed"] else 0.0)

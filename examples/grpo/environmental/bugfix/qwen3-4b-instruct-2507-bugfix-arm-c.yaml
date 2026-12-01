@@ -43,6 +43,7 @@ rewards:
 rollout_temperature: 1.0         # the trainer's IS reference samples at the engine's temperature
 rollout_max_tokens: 4096
 rollout_max_episode_tokens: 32768
+max_train_row_tokens: 73728      # a longer row leaves the batch; the analysis reports how many (PREREG A2.2)
 request_timeout: 180.0
 episode_timeout: 1800.0          # model turns, tool calls and both grades, in engine-serving time
 rollout_actor_budget: 8          # BUDGET
