@@ -2,6 +2,7 @@
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import logging
 import sys
@@ -121,6 +122,36 @@ def cmd_dedup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_manifest(args: argparse.Namespace) -> int:
+    """One line per task of each split: provenance, test counts and the hash of the full record."""
+    rows = []
+    for name in ("train", "eval"):
+        root = Path(args.splits) / name
+        metas = {m["id"]: m for m in _read_jsonl(root / "meta.jsonl")}
+        for ln in (root / "tasks.jsonl").read_text().splitlines():
+            t = json.loads(ln)
+            m = metas[t["id"]]
+            rows.append(
+                {
+                    "id": t["id"],
+                    "split": name,
+                    "repo": t["source"]["repo"],
+                    "license": t["source"]["license"],
+                    "fix_commit": t["source"]["fix_commit"],
+                    "committed_at": t["source"]["committed_at"],
+                    "f2p_visible": len(t["tests"]["fail_to_pass_visible"]),
+                    "f2p_hidden": len(t["tests"]["fail_to_pass_hidden"]),
+                    "p2p": len(t["tests"]["pass_to_pass"]),
+                    "record_sha256": hashlib.sha256(ln.encode()).hexdigest(),
+                    "diff_norm": m["hashes"]["diff_norm"],
+                    "test_norm": m["hashes"]["test_norm"],
+                }
+            )
+    Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: (r["split"], r["id"]))))
+    log.info("manifest: %d rows -> %s", len(rows), args.out)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m bugfix_rl.generator")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -166,6 +197,11 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--report", default=str(DATA / "dedup_report.json"))
     sd.add_argument("--split-file", default=str(DATA / "split.json"))
     sd.set_defaults(func=cmd_dedup)
+
+    sn = sub.add_parser("manifest", help="write the per-task manifest of the train and eval splits")
+    sn.add_argument("--splits", required=True, help="directory holding train/ and eval/")
+    sn.add_argument("--out", default=str(DATA / "tasks_manifest.jsonl"))
+    sn.set_defaults(func=cmd_manifest)
     return p
 
 
