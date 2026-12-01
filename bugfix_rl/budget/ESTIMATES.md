@@ -48,8 +48,14 @@ Derived unit costs:
 - **Expected case** fits with $88 to spare. That room is not spent on more steps: the step count is fixed before CP1 (PREREG A2.3).
 - **High case** does not fit. The **budget guard** (PLAN.md section 4a) then applies, from the smoke-measured cost.
   - Per step, both arms cost $5.06. The fixed overhead (startup plus one restart per arm) is $87.
-  - At 32 episodes per step only 20 steps fit, so the guard drops to 2 prompts × 8 per step: about $2.68 per step, which gives **40 steps** inside $250.
-- **Per provider:** HF covers $118 of its $150 in the expected case. In the high case the HF credits run out first, and the guard caps the total anyway.
+  - At 32 episodes per step only 20 steps fit, so the guard drops to 2 prompts × 8 per step: a 356 s step at about $2.68 for both arms.
+  - The $250 total would allow 50 steps, but the guard also checks each pool, and HF's $150 binds: 2 × (40 × 356 s + 2.24 h startup and restart) × $10 + $25 smoke = $149.
+  - So **40 steps**: HF $149 + Modal $50 = **$198**.
+- **Per provider, expected case:** HF $118 of its $150. Modal: $44 for smoke + A + B sandboxes and grading, plus $33 of evals = $77 of its $200.
+- **Per provider, high case:**
+  - Without the guard: HF $390 (over $150) and Modal $135 + $76 evals = $211 (over $200). Both pools would overflow.
+  - With the guard (40 steps × 16 episodes): HF $149, and Modal = $38 of sandboxes + $4 of grading + $8 of smoke sandboxes + $76 of evals = $126. Both pools hold.
+- **Mid-CP2 stop:** if billed spend for the smoke plus A and B reaches $250 at a save, both arms stop at their last common saved step (PLAN.md section 4a).
 
 **Evals, from the $40 reserve** (Modal H100 $4.29/h, Halo's vLLM image, HTTP only, Modal sandboxes):
 
@@ -59,9 +65,9 @@ Derived unit costs:
 | CP3: arms A and B, 450 eval episodes + capability suite each | $12 | $17 | $25 | 900 / 1,350 / 1,800 |
 | **CP1 + CP3** | **$23** | **$33** | **$76** | |
 
-The expected evals fit the $40 reserve. The high case does not, because of the re-filter. That re-filter would then be paid from whatever the smoke + A + B left unspent, or skipped by the owner's call.
+The expected evals fit the $40 reserve. The high case does not. The difference is A1.9's re-filter, which runs only if the degenerate-start condition holds (A1.9, accepted in A2.1). If it runs, it is paid from whatever the smoke plus A and B left under $250 (in the guarded high case, about $52).
 
-**Whole project:** $103 / $195 / $601 against $290. The high case is held to $290 only by the guard and the re-filter rule. **White Circle total:** 7,622 / 11,433 / 15,244 requests (1 / 1.5 / 2 per episode).
+**Whole project:** $103 / $195 / $601 against $290. In the high case the guard holds smoke + A + B to about $198. With evals at $76 that makes $274, under $290. **White Circle total:** 7,622 / 11,433 / 15,244 requests (1 / 1.5 / 2 per episode).
 
 Dropped from the plan, per the owner: arm C and the second seed. At this scale each would cost about another arm ($33 / $71 / $246).
 
