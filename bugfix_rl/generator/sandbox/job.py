@@ -1,0 +1,92 @@
+"""Run one validation job inside the sandbox; standard library only.
+
+Usage: ``python job.py <job dir> <work dir>``. ``<job dir>/job.json`` lists the runs. Each run copies a
+layout from ``<job dir>/layouts/<name>`` to a fresh ``<work dir>/run`` (the same path every time, so
+tracebacks read the same), runs pytest there in a new process group under a wall-clock limit, and records
+the plugin's per-test outcomes or, in ``output`` mode, the terminal output. One JSON line goes to stdout.
+"""
+
+import contextlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+
+OUTPUT_MAX = 40_000
+
+
+def run_one(job_dir: str, work: str, spec: dict, job: dict) -> dict:
+    run_dir = os.path.join(work, "run")
+    shutil.rmtree(run_dir, ignore_errors=True)
+    shutil.copytree(os.path.join(job_dir, "layouts", spec["layout"]), run_dir, symlinks=False)
+    report = os.path.join(work, "report.json")
+    if os.path.exists(report):
+        os.unlink(report)
+    plugin_dir = os.path.dirname(os.path.abspath(__file__))
+    path_parts = [os.path.join(run_dir, p) for p in job["pythonpath"]] + [plugin_dir]
+    if job.get("extra_sys_path"):
+        path_parts.append(job["extra_sys_path"])
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.path.join(work, "home"),
+        "TMPDIR": os.path.join(work, "tmp"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        "PYTHONPATH": os.pathsep.join(path_parts),
+        "PYTHONHASHSEED": str(spec["seed"]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "BUGFIX_REPORT": report,
+        "COLUMNS": "100",
+    }
+    os.makedirs(env["HOME"], exist_ok=True)
+    os.makedirs(env["TMPDIR"], exist_ok=True)
+    cmd = [sys.executable, *job.get("python_flags", []), "-m", "pytest", *job["pytest_args"], "-p", "bugfix_report"]
+    cmd.append("--basetemp=" + os.path.join(work, "bt"))
+    if spec["mode"] == "output":
+        cmd += ["--tb=short", "-q", "--no-header", "-rN", "--color=no"]
+    else:
+        cmd += ["--tb=line", "-q", "--no-header", "--color=no"]
+    cmd += spec["args"]
+    proc = subprocess.Popen(
+        cmd, cwd=run_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    timed_out = False
+    try:
+        out, _ = proc.communicate(timeout=spec["timeout"])
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    result = {"name": spec["name"], "returncode": proc.returncode, "timed_out": timed_out, "work": work}
+    if spec["mode"] == "output":
+        result["output"] = out.decode("utf-8", errors="replace")[:OUTPUT_MAX]
+    else:
+        result["tail"] = out.decode("utf-8", errors="replace")[-2000:]
+    if os.path.exists(report):
+        with open(report, encoding="utf-8") as fh:
+            result.update(json.load(fh))
+    else:
+        result.update(outcomes={}, collect_errors=["<no report>"], exitstatus=-1)
+    return result
+
+
+def main() -> None:
+    job_dir, work = sys.argv[1], sys.argv[2]
+    with open(os.path.join(job_dir, "job.json"), encoding="utf-8") as fh:
+        job = json.load(fh)
+    os.makedirs(work, exist_ok=True)
+    results = []
+    for spec in job["runs"]:
+        results.append(run_one(job_dir, work, spec, job))
+        if results[-1]["timed_out"]:
+            break  # a timeout already rejects the candidate; the remaining runs would only cost time
+    sys.stdout.write(json.dumps({"results": results}) + "\n")
+
+
+if __name__ == "__main__":
+    main()
