@@ -1,8 +1,15 @@
 # White Circle spend: policies lane
 
-Hard cap for this lane: 400 scoring requests in total (`POST /api/events`, the launch probe included). Creating policies sends no scoring request. `score.py run` refuses a run whose planned requests would take the total past the cap (`--spent` is the running total below) and appends one row here per run.
+Hard cap for this lane: 400 scoring requests in total (`POST /api/events`, the launch probe included). Creating policies sends no scoring request. `score.py` reads the running total from the last row of the table below and refuses a run whose planned requests would take it past the cap. Every run that sent anything appends one row with the requests it actually sent, partial runs included. SDK-internal retries are not counted. Keep the table's five columns, with the running total last.
 
-Planned, not sent: the pilot (data/pilot.json) is 10 + 1 probe = 11 requests, and the full set (152 episodes) is 152 + 1 probe = 153. Both together come to 164 of 400, which leaves 236 for one fresh held-out round.
+All scoring runs from the `ft/bugfix-rl-whitecircle` checkout, and this ledger is committed after each run. The ledger is per checkout, so a run from another checkout would not see this total.
+
+Planned, not sent:
+- the pilot (development set 1, data/pilot.json) takes 10 + 1 probe = 11 requests;
+- the independent held-out set (`bugfix_rl/heldout_indep/`, the only reported result) takes one request per episode plus 1 (its size is not known yet; about 90 to 100);
+- CP1, 200 train-split base rollouts (PREREG A1.8), takes 200 + 1 = 201, if that falls under this cap.
+
+That is about 310 of 400. Development sets 1 (152 + 1) and 2 (92 + 1) are optional and descriptive only, and do not fit together with CP1.
 
 | When | What | Episodes | Requests | Running total |
 |---|---|---|---|---|
