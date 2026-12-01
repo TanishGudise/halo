@@ -4,14 +4,14 @@ contract field) so the tests can play the agent."""
 import copy
 from typing import Any
 
-_STATS_BUGGY = '''def mean(values):
+_STATS_BUGGY = """def mean(values):
     return sum(values) / (len(values) - 1)
 
 
 def median(values):
     ordered = sorted(values)
     return ordered[len(ordered) // 2]
-'''
+"""
 
 _STATS_FIXED = _STATS_BUGGY.replace("(len(values) - 1)", "len(values)")
 
@@ -40,7 +40,10 @@ STATS_TASK: dict[str, Any] = {
             ),
         },
         "fail_to_pass_visible": ["tests/test_stats.py::test_mean_of_three"],
-        "fail_to_pass_hidden": ["tests/test_stats_more.py::test_mean_of_two", "tests/test_stats_more.py::test_mean_of_one"],
+        "fail_to_pass_hidden": [
+            "tests/test_stats_more.py::test_mean_of_two",
+            "tests/test_stats_more.py::test_mean_of_one",
+        ],
         "pass_to_pass": ["tests/test_stats.py::test_median_odd"],
     },
     "runtime": {"python": "3.12", "deps": "stdlib + pytest only"},
@@ -49,16 +52,16 @@ STATS_TASK: dict[str, Any] = {
     "reference": {"calc/stats.py": _STATS_FIXED},
 }
 
-_SLUG_BUGGY = '''import re
+_SLUG_BUGGY = """import re
 
 
 def slugify(text):
     return re.sub(r"[^a-z0-9]", "-", text.lower()).strip("-")
-'''
+"""
 
 _SLUG_FIXED = _SLUG_BUGGY.replace('r"[^a-z0-9]"', 'r"[^a-z0-9]+"')
 
-_SLUG_TESTS = '''import pytest
+_SLUG_TESTS = """import pytest
 
 from textkit.slug import slugify
 
@@ -70,7 +73,7 @@ class TestSlugify:
 
     def test_lowercase(self):
         assert slugify("ABC") == "abc"
-'''
+"""
 
 # src layout found through the pristine pyproject's pythonpath; the hidden version of the visible test file adds a test.
 SLUG_TASK: dict[str, Any] = {
@@ -88,10 +91,10 @@ SLUG_TASK: dict[str, Any] = {
         "visible": {"tests/test_slug.py": _SLUG_TESTS},
         "hidden": {
             "tests/test_slug.py": _SLUG_TESTS
-            + '''
+            + """
     def test_punctuation_run(self):
         assert slugify("Wait... what?!") == "wait-what"
-''',
+""",
         },
         "fail_to_pass_visible": ["tests/test_slug.py::TestSlugify::test_spaces[a  b-a-b]"],
         "fail_to_pass_hidden": ["tests/test_slug.py::TestSlugify::test_punctuation_run"],
@@ -104,9 +107,9 @@ SLUG_TASK: dict[str, Any] = {
     "reference": {"src/textkit/slug.py": _SLUG_FIXED},
 }
 
-_WORDS_BUGGY = '''def count_words(text):
+_WORDS_BUGGY = """def count_words(text):
     return len(text.split(" "))
-'''
+"""
 
 _WORDS_FIXED = _WORDS_BUGGY.replace('split(" ")', "split()")
 
@@ -128,8 +131,7 @@ WORDS_TASK: dict[str, Any] = {
         },
         "hidden": {
             "test_words_hidden.py": (
-                "from words import count_words\n\n\n"
-                "def test_newline():\n    assert count_words('a\\nb c') == 3\n"
+                "from words import count_words\n\n\ndef test_newline():\n    assert count_words('a\\nb c') == 3\n"
             ),
         },
         "fail_to_pass_visible": ["test_words.py::test_double_space"],

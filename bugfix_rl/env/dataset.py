@@ -71,7 +71,9 @@ def write_rows(records: list[dict[str, Any]], out: str) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Convert bug-fix task records to environment dataset rows.")
-    parser.add_argument("--tasks", required=True, help=f"tasks.jsonl, local or {HF_DATASET_PREFIX}<owner>/<name>/<file>")
+    parser.add_argument(
+        "--tasks", required=True, help=f"tasks.jsonl, local or {HF_DATASET_PREFIX}<owner>/<name>/<file>"
+    )
     parser.add_argument("--out", required=True, help="Output JSONL of rows (id, repo, prompt, answer).")
     args = parser.parse_args()
     count = write_rows(read_task_records(args.tasks), args.out)

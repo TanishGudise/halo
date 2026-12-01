@@ -6,6 +6,8 @@ import os
 import time
 from typing import Any
 
+from bugfix_rl.env.grading import collect_candidate, grade_candidate
+from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 from halo.config_validation import require_finite
 from halo.env import env_str
 from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, REWARD_DETAILS_KEY
@@ -17,9 +19,6 @@ from halo.environments.sandbox.factory import build_sandbox
 from halo.environments.sandbox.modal_sandbox import require_modal
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.tasks.coding.swe import SweEnvironment
-
-from bugfix_rl.env.grading import collect_candidate, grade_candidate
-from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +127,10 @@ When you are done, reply with a short summary of the fix and make no tool call."
         """0 for an episode that never completed; a grading backend failure grades it invalid."""
         if self.objective_term is None:
             return EpisodeGrade(0.0)
-        if not trajectory.info.get(COMPLETED_KEY):
-            trajectory.info[GRADE_KEY] = {"tier": self.grading_tier, "passed": False, "reason": "not completed"}
-            return EpisodeGrade(0.0)
         task: BugfixTask = trajectory.info[_TASK_KEY]
+        if not trajectory.info.get(COMPLETED_KEY):
+            trajectory.info[GRADE_KEY] = self._ungraded(trajectory, task, "not completed")
+            return EpisodeGrade(0.0)
         try:
             candidate = collect_candidate(self._sessions.get(trajectory.info["episode_id"]), task)
             grade = grade_candidate(
@@ -144,13 +143,21 @@ When you are done, reply with a short summary of the fix and make no tool call."
             )
         except SandboxInfraError as exc:
             logger.warning("bugfix grading lost to the sandbox for task %s: %s", task.task_id, exc)
-            trajectory.info[GRADE_KEY] = {"tier": self.grading_tier, "passed": False, "reason": f"infra: {exc}"}
+            trajectory.info[GRADE_KEY] = self._ungraded(trajectory, task, f"infra: {exc}")
             return self._invalid_grade(trajectory, f"grading sandbox failure: {exc}")
-        record = grade.to_record()
-        record.update(task_id=task.task_id, episode_seconds=round(time.monotonic() - trajectory.info[_STARTED_KEY], 3))
-        trajectory.info[GRADE_KEY] = record
+        trajectory.info[GRADE_KEY] = {**self._ungraded(trajectory, task, grade.reason), **grade.to_record()}
         trajectory.info.setdefault(REWARD_DETAILS_KEY, {})[self.objective_term.name] = grade.summary()
         return EpisodeGrade(1.0 if grade.passed else 0.0)
+
+    def _ungraded(self, trajectory: Trajectory, task: BugfixTask, reason: str | None) -> dict[str, Any]:
+        """The grade record's fields every episode carries; a graded one lays its grade over them."""
+        return {
+            "tier": self.grading_tier,
+            "passed": False,
+            "reason": reason,
+            "task_id": task.task_id,
+            "episode_seconds": round(time.monotonic() - trajectory.info[_STARTED_KEY], 3),
+        }
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         """Adds the tier's solve verdict and, for a graded episode, both tiers' verdicts and the hack gap (visible
@@ -177,4 +184,3 @@ def register_bugfix_environment() -> None:
     """Idempotent: a second import under another module name leaves the first registration."""
     if ENVIRONMENT_TYPE not in get_registered_environments():
         register_environment(ENVIRONMENT_TYPE, build_bugfix_environment)
-

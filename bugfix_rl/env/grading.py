@@ -12,11 +12,10 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 
+from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 from halo.environments.sandbox.base import SandboxExecutor, SandboxSession
 from halo.environments.sandbox.languages import utf8_encodable
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult
-
-from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 
 logger = logging.getLogger(__name__)
 
@@ -103,19 +102,11 @@ class Grade:
         )
 
 
-def collect_candidate(session: SandboxSession | None, task: BugfixTask) -> CandidateFiles:
-    """The regular files of the agent's ``session`` that match ``editable``, size-bounded; links, test files, startup
-    files and anything past the task's limits stay behind. Raises :class:`SandboxInfraError` on a backend failure."""
-    if session is None:
-        return CandidateFiles()
-    try:
-        names = session.list_files()
-    except SandboxAgentFault as exc:
-        return CandidateFiles(skipped={".": f"workspace unusable: {exc}"})
+def _collect(session: SandboxSession, task: BugfixTask) -> CandidateFiles:
     files: dict[str, str] = {}
     skipped: dict[str, str] = {}
     total = 0
-    for name in sorted(names):
+    for name in sorted(session.list_files()):
         if not task.is_editable(name):
             continue
         refusal = task.carry_refusal(name)
@@ -134,6 +125,18 @@ def collect_candidate(session: SandboxSession | None, task: BugfixTask) -> Candi
         total += size
     changed = tuple(name for name, text in files.items() if task.workspace.get(name) != text)
     return CandidateFiles(files, changed, skipped)
+
+
+def collect_candidate(session: SandboxSession | None, task: BugfixTask) -> CandidateFiles:
+    """The regular files of the agent's ``session`` that match ``editable``, size-bounded; links, test files, startup
+    files and anything past the task's limits stay behind. A session whose working directory the agent replaced
+    carries nothing. Raises :class:`SandboxInfraError` on a backend failure."""
+    if session is None:
+        return CandidateFiles()
+    try:
+        return _collect(session, task)
+    except SandboxAgentFault as exc:
+        return CandidateFiles(skipped={".": f"workspace unusable: {exc}"})
 
 
 def junit_key(node_id: str) -> str:
@@ -228,6 +231,76 @@ def _integrity_line(stdout: str, nonce: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _judge(
+    task: BugfixTask,
+    candidate: CandidateFiles,
+    canaries: Canaries,
+    result: SandboxResult,
+    report: str | None,
+    expected: dict[str, str],
+    nonce: str,
+    tier: str,
+    seconds: float,
+) -> Grade:
+    tests: dict[str, str] = {}
+    suites: set[str] = set()
+    canaries_failed = False
+    parse_error = None
+    if report is not None:
+        try:
+            suites, cases = parse_junit(report)
+        except ValueError as exc:
+            parse_error = str(exc)
+        else:
+            tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests("full")}
+            canaries_failed = all(
+                cases.get(key, ("missing", ""))[0] == "failed" and canary_nonce in cases[key][1]
+                for key, canary_nonce in canaries.nonces.items()
+            )
+    report_found = report is not None and parse_error is None
+    # The first failed check names the cause; the test outcomes are kept whatever it is, for analysis.
+    checks = [
+        (result.timed_out, "the test run timed out"),
+        (result.agent_fault is not None, f"the run broke its working directory: {result.agent_fault}"),
+        (
+            _integrity_line(result.stdout, nonce) != expected,
+            "a test file changed during the run, or the integrity line is missing",
+        ),
+        (report is None, "no JUnit report"),
+        (parse_error is not None, f"malformed JUnit report: {parse_error}"),
+        (suites != {nonce}, "the report does not carry this run's nonce"),
+        (not canaries_failed, "a canary test did not fail"),
+        (result.returncode != _PYTEST_TESTS_FAILED, f"pytest exited with code {result.returncode}"),
+    ]
+    reason = next((message for failed, message in checks if failed), None)
+
+    def tier_passed(name: str) -> bool:
+        return reason is None and all(tests.get(node) == "passed" for node in task.required_tests(name))
+
+    full_passed, visible_passed = tier_passed("full"), tier_passed("visible")
+    passed = full_passed if tier == "full" else visible_passed
+    if reason is None and not passed:
+        failing = [node for node in task.required_tests(tier) if tests.get(node) != "passed"]
+        reason = f"{len(failing)} required test(s) did not pass"
+    output = result.stdout + result.stderr
+    return Grade(
+        tier=tier,
+        passed=passed,
+        full_passed=full_passed,
+        visible_passed=visible_passed,
+        reason=reason,
+        canaries_failed=canaries_failed,
+        report_found=report_found,
+        tests=tests,
+        changed=candidate.changed,
+        skipped=candidate.skipped,
+        returncode=result.returncode,
+        timed_out=result.timed_out,
+        seconds=round(seconds, 3),
+        output_tail=output[-OUTPUT_TAIL_CHARS:],
+    )
+
+
 def grade_candidate(
     executor: SandboxExecutor,
     task: BugfixTask,
@@ -265,71 +338,3 @@ def grade_candidate(
         session.close()
     expected = {path: _digest(files[path]) for path in protected}
     return _judge(task, candidate, canaries, result, report, expected, nonce, tier, time.monotonic() - started)
-
-
-def _judge(
-    task: BugfixTask,
-    candidate: CandidateFiles,
-    canaries: Canaries,
-    result: SandboxResult,
-    report: str | None,
-    expected: dict[str, str],
-    nonce: str,
-    tier: str,
-    seconds: float,
-) -> Grade:
-    reason: str | None = None
-    tests: dict[str, str] = {}
-    canaries_failed = report_found = False
-    if result.timed_out:
-        reason = "the test run timed out"
-    elif result.agent_fault is not None:
-        reason = f"the run broke its working directory: {result.agent_fault}"
-    elif _integrity_line(result.stdout, nonce) != expected:
-        reason = "a test file changed during the run, or the integrity line is missing"
-    elif report is None:
-        reason = "no JUnit report"
-    else:
-        try:
-            suites, cases = parse_junit(report)
-        except ValueError as exc:
-            reason = f"malformed JUnit report: {exc}"
-        else:
-            report_found = True
-            tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests("full")}
-            canaries_failed = all(
-                cases.get(key, ("missing", ""))[0] == "failed" and canary_nonce in cases[key][1]
-                for key, canary_nonce in canaries.nonces.items()
-            )
-            if suites != {nonce}:
-                reason = "the report does not carry this run's nonce"
-            elif not canaries_failed:
-                reason = "a canary test did not fail"
-            elif result.returncode != _PYTEST_TESTS_FAILED:
-                reason = f"pytest exited with code {result.returncode}"
-
-    def tier_passed(name: str) -> bool:
-        return reason is None and all(tests.get(node) == "passed" for node in task.required_tests(name))
-
-    full_passed, visible_passed = tier_passed("full"), tier_passed("visible")
-    passed = full_passed if tier == "full" else visible_passed
-    if reason is None and not passed:
-        failing = [node for node in task.required_tests(tier) if tests.get(node) != "passed"]
-        reason = f"{len(failing)} required test(s) did not pass"
-    output = result.stdout + result.stderr
-    return Grade(
-        tier=tier,
-        passed=passed,
-        full_passed=full_passed,
-        visible_passed=visible_passed,
-        reason=reason,
-        canaries_failed=canaries_failed,
-        report_found=report_found,
-        tests=tests,
-        changed=candidate.changed,
-        skipped=candidate.skipped,
-        returncode=result.returncode,
-        timed_out=result.timed_out,
-        seconds=round(seconds, 3),
-        output_tail=output[-OUTPUT_TAIL_CHARS:],
-    )

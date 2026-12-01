@@ -92,7 +92,11 @@ def test_junit_key_matches_what_pytest_writes(tmp_path):
         "def test_plain():\n    pass\n"
     )
     report = tmp_path / "out.xml"
-    node_ids = ["pkg/test_mod.py::TestA::test_p[a b]", "pkg/test_mod.py::TestA::test_p[c]", "pkg/test_mod.py::test_plain"]
+    node_ids = [
+        "pkg/test_mod.py::TestA::test_p[a b]",
+        "pkg/test_mod.py::TestA::test_p[c]",
+        "pkg/test_mod.py::test_plain",
+    ]
     subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "--rootdir", str(tmp_path),
          "-o", "junit_family=xunit2", "-o", "junit_suite_name=nonce1", f"--junitxml={report}", *node_ids],
