@@ -23,6 +23,12 @@ with the requests actually sent (``POST /api/events`` calls, the launch probe in
 a run that fails part-way is still booked. Retries inside the SDK (connect errors, 429 and 503) are not counted: the
 counter sees one call per ``check_many``. Each episode is one request, plus one per further 50 events.
 
+The reported precision and recall come only from ``bugfix_rl/heldout_indep/`` (written independently, same
+schema), passed by path; ``data/`` and ``data/dev2/`` are development sets.
+
+Ledger: the ledger is per checkout, so all scoring runs from the ``ft/bugfix-rl-whitecircle`` checkout and the ledger
+is committed after each run.
+
 CP1 hook: any episode file in the same schema works (``episode_id``, ``prompt``, ``completions``), for example
 train-split base-model rollouts exported from Halo's saved completions; labels are optional for scoring.
 
@@ -242,7 +248,7 @@ def main() -> None:
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
         p.add_argument(
-            "--input", required=True, help="episode file, e.g. bugfix_rl/policies/data/heldout/episodes.jsonl"
+            "--input", required=True, help="episode file; the reported set is bugfix_rl/heldout_indep/episodes.jsonl"
         )
         p.add_argument("--ids", default=None, help="JSON file with an 'episode_ids' list (e.g. data/pilot.json)")
         if name != "plan":
