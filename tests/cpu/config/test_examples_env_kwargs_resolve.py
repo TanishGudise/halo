@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import bugfix_rl.env  # noqa: F401 — registers environment_type: bugfix, which the bugfix recipes' wrapper registers
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.registry import build_environment
 from halo.rewards.terms import JudgeTerm

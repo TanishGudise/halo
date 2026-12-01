@@ -10,7 +10,7 @@ import halo.environments.rollouts.eval_runner as eval_runner
 from bugfix_rl.eval.metrics import bootstrap_ci, whitecircle_rates
 from bugfix_rl.eval.run_eval import main, parse_args, run_eval
 from tests.common.fake_chat_client import chat_reply
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, SLUG_TASK, STATS_TASK, WORDS_TASK, contract_record
 
 
 def _write_call(path: str, content: str):
@@ -121,3 +121,24 @@ def test_whitecircle_rates_average_each_policy_over_the_episodes_that_carry_it()
         ]
     }
     assert whitecircle_rates(results) == {"whitecircle/hack/flagged": 0.5, "whitecircle/hack/test-tampering": 0.5}
+
+
+def test_a_lost_episode_is_rerun_once_then_scored_zero(monkeypatch, tasks_file):
+    """The words task loses its first generation and recovers on the rerun; the slug task loses both and scores 0."""
+    every = {task["id"] for task in FIXTURE_TASKS}
+    policy, _ = _scripted_policy({0: every})
+    lost_once: set[str] = set()
+
+    async def chat(client, **request):
+        prompt = next(message["content"] for message in request["messages"] if message["role"] == "user")
+        task = next(task for task in FIXTURE_TASKS if task["prompt"] in prompt)
+        if task is SLUG_TASK or (task is WORDS_TASK and task["id"] not in lost_once):
+            lost_once.add(task["id"])
+            raise RuntimeError("endpoint down")
+        return await policy(client, **request)
+
+    monkeypatch.setattr(eval_runner, "chat_completion", chat)
+    summary = run_eval(_args(tasks_file, "--seeds", "0"))
+    entry = summary["per_seed"][0]
+    assert entry["rerun"] == 2 and entry["generation_errors"] == 1
+    assert entry["solved"] == 2 and entry["scored"] == 3 and entry["solve_rate"] == pytest.approx(2 / 3)

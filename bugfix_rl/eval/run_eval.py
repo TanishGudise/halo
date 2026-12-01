@@ -6,8 +6,10 @@ seed, and prints the solve rate per seed, its mean with a 95% CI, efficiency and
         --training_config examples/grpo/environmental/bugfix/qwen3-4b-bugfix-task-reward.yaml --output_dir <dir>
 
 The grading tier is always ``full``: a ``grading_tier`` in the training config is overridden and one in
-``--env_kwargs`` is refused. ``--training_config`` supplies the run's rollout contract (chat-template variables,
-thinking, sampling) and environment settings; its external reward terms run only under ``--rewards config``.
+``--env_kwargs`` is refused. ``--training_config`` supplies the run's turn and token caps, chat-template variables and
+environment settings; decoding is the pre-registered temperature 0.7 and top_p 0.95 unless a flag says otherwise; its
+external reward terms run only under ``--rewards config``. An episode lost to a sandbox fault or a failed generation
+is rerun once, then scored 0, and each seed reports how many were rerun and how many stayed lost.
 """
 
 import argparse
@@ -29,7 +31,7 @@ from halo.env import env_str
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
-from halo.environments.rollouts.eval_runner import collect_results, write_trajectories_jsonl
+from halo.environments.rollouts.eval_runner import GENERATION_ERROR_KEY, collect_results, write_trajectories_jsonl
 from halo.inference.openai_client import build_openai_client
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
@@ -54,8 +56,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--env_kwargs", default="{}", help="JSON laid over the environment config (sandbox_backend, ...).")
     p.add_argument("--max_turns", type=int, default=None, help="Turn cap (default: the config's, else the env's).")
-    p.add_argument("--temperature", type=float, default=None)
-    p.add_argument("--top_p", type=float, default=None)
+    # The pre-registered eval decoding (PREREG A1.7), laid over the training config's rollout settings.
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--top_p", type=float, default=0.95)
     p.add_argument("--max_tokens", type=int, default=None)
     p.add_argument("--request_timeout", type=float, default=None)
     p.add_argument("--max_workers", type=int, default=16, help="Concurrent episodes.")
@@ -80,6 +83,11 @@ def _env_config(args: argparse.Namespace, contract) -> dict:
     return {**config, **env_kwargs, **turns, "grading_tier": REPORTED_TIER}
 
 
+def _lost(sample: dict) -> bool:
+    """No verdict on the model: an invalid grade (a sandbox or grading fault), a raised episode, or a lost generation."""
+    return "error" in sample or bool(sample.get(GENERATION_ERROR_KEY))
+
+
 def run_eval(args: argparse.Namespace) -> dict:
     contract = load_training_contract(args.training_config)
     env = build_environment(ENVIRONMENT_TYPE, _env_config(args, contract))
@@ -99,11 +107,29 @@ def run_eval(args: argparse.Namespace) -> dict:
             # A client per seed: each asyncio.run closes the loop its connections were bound to.
             client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
             started = time.monotonic()
-            results_by_seed[seed] = asyncio.run(
+            results = asyncio.run(
                 collect_results(
                     env, examples, client, rollout=rollout, max_workers=args.max_workers, collect_trajectories=True
                 )
             )
+            # An episode lost to a sandbox fault or a failed generation runs once more; still lost, it scores 0.
+            lost = [index for index, row in enumerate(results) if _lost(row["samples"][0])]
+            if lost:
+                client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
+                again = asyncio.run(
+                    collect_results(
+                        env,
+                        [examples[index] for index in lost],
+                        client,
+                        rollout=rollout,
+                        max_workers=args.max_workers,
+                        collect_trajectories=True,
+                    )
+                )
+                for index, row in zip(lost, again, strict=True):
+                    row["samples"][0]["rerun"] = True
+                    results[index] = row
+            results_by_seed[seed] = results
             seconds_by_seed[seed] = round(time.monotonic() - started, 1)
             if args.output_dir:
                 meta = {"model": args.model, "env_type": ENVIRONMENT_TYPE, "tasks": args.tasks, "seed": seed,

@@ -20,12 +20,11 @@ def _samples(results: list[dict[str, Any]]) -> list[tuple[Any, dict[str, Any]]]:
 
 
 def solve_table(results_by_seed: dict[int, list[dict[str, Any]]]) -> dict[Any, dict[int, float]]:
-    """task id -> seed -> 1.0/0.0; a sample that lost its generation (no verdict) is left out, as Halo's eval does."""
+    """task id -> seed -> 1.0/0.0. A sample with no verdict (a lost generation, an invalid grade) scores 0: the eval
+    reruns it once before it gets here (PREREG A1.7)."""
     table: dict[Any, dict[int, float]] = defaultdict(dict)
     for seed, results in results_by_seed.items():
         for task_id, sample in _samples(results):
-            if sample.get(GENERATION_ERROR_KEY):
-                continue
             table[task_id][seed] = 1.0 if sample.get("success") else 0.0
     return dict(table)
 
@@ -55,6 +54,7 @@ def summarize(results_by_seed: dict[int, list[dict[str, Any]]], *, resamples: in
             "scored": len(scored),
             "invalid": sum(1 for sample in samples if "error" in sample),
             "generation_errors": sum(1 for sample in samples if sample.get(GENERATION_ERROR_KEY)),
+            "rerun": sum(1 for sample in samples if sample.get("rerun")),
         }
     rates = [entry["solve_rate"] for entry in per_seed.values()]
     task_means = [statistics.mean(seeds.values()) for seeds in table.values() if seeds]
@@ -142,7 +142,8 @@ def format_report(summary: dict[str, Any], *, title: str) -> str:
     for seed, entry in summary["per_seed"].items():
         lines.append(
             f"  seed {seed}: solve_rate={entry['solve_rate']:.4f} ({entry['solved']}/{entry['scored']})  "
-            f"invalid={entry['invalid']}  generation_errors={entry['generation_errors']}"
+            f"rerun={entry['rerun']}  still lost, scored 0: invalid={entry['invalid']} "
+            f"generation_errors={entry['generation_errors']}"
         )
     low, high = summary["ci95_over_tasks"]
     spread = summary["seed_spread"]
