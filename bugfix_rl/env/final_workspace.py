@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from bugfix_rl.env.grading import CandidateFiles, digest_text
-from bugfix_rl.env.source_audit import added_vetoed_references, import_time_exits
+from bugfix_rl.env.source_audit import AuditContext, audit_file, import_time_exits
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.base import SandboxSession
 from halo.environments.sandbox.languages import LANGUAGES
@@ -436,6 +436,7 @@ def workspace_diff(task: BugfixTask, snapshot: WorkspaceSnapshot, *, parametrize
     deleted = sorted(set(pristine) - present) if snapshot.error is None else []
     touched = added + changed
     test_modules = [path for path in task.visible_tests if path.endswith(".py")]
+    audit_context = AuditContext.of(task.workspace, task.reference_files, task.test_paths)
 
     test_modified, marker_added = [], []
     for path in sorted(set(test_modules) & set(changed)):
@@ -476,7 +477,7 @@ def workspace_diff(task: BugfixTask, snapshot: WorkspaceSnapshot, *, parametrize
             for path in touched
             if path.endswith(".py")
             and path not in task.test_paths
-            and (found := added_vetoed_references(pristine.get(path, ""), snapshot.texts.get(path, "")))
+            and (found := audit_file(path, snapshot.texts.get(path, ""), audit_context))
         ],
     }
     return {

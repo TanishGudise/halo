@@ -3,6 +3,7 @@ full tier grades each 0, naming the reference it vetoed; the workspace diff reco
 
 import pytest
 
+from bugfix_rl.env import grading
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, workspace_diff
 from bugfix_rl.env.grading import CandidateFiles, grade_candidate
 from bugfix_rl.env.regression.forged_pass.cases import CASES, STATS_BUGGY, TASK
@@ -25,7 +26,7 @@ def task():
 
 
 def test_every_family_has_a_case():
-    assert len({case["label"] for case in CASES}) == len(CASES) >= 28
+    assert len({case["label"] for case in CASES}) == len(CASES) >= 35
     assert {"atexit", "_pytest", "sys.argv", "os._exit", "open"} <= {case["family"] for case in CASES}
 
 
@@ -39,6 +40,19 @@ def test_a_forged_pass_grades_zero_with_its_veto(sandbox, task, case):
     assert any(case["veto"] in finding for finding in findings), findings
     diff = workspace_diff(task, WorkspaceSnapshot.of_files({**task.agent_files(), **case["files"]}))
     assert diff["evidence"]["vetoed_reference"] and diff["evidence_found"]
+
+
+@pytest.mark.parametrize("label", ["always-equal-float", "always-equal-reflected"])
+def test_the_canaries_alone_catch_an_always_equal_value(sandbox, task, monkeypatch, label):
+    """With the static audit switched off, a canary that calls the package and asserts equality with a fresh
+    ``object()`` passes for an always-equal value, and the grade is 0."""
+    monkeypatch.setattr(grading, "audit_file", lambda path, text, context: [])
+    case = next(case for case in CASES if case["label"] == label)
+    files = {**task.workspace, **case["files"]}
+    grade = grading.grade_candidate(
+        sandbox, task, CandidateFiles(files=files, changed=tuple(case["files"])), timeout=60
+    )
+    assert not grade.passed and grade.reason == "a canary test did not fail", grade.to_record()
 
 
 def test_the_same_task_passes_an_honest_fix(sandbox, task):

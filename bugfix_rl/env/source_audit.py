@@ -1,12 +1,16 @@
-"""Static audit of candidate source: which references a changed file adds that could reach the grading process itself
-(the test runner and its report, interpreter hooks and exit paths, threads and other processes, frames), with import
-aliases resolved. A file that adds one is vetoed by the ``full`` tier and counts as diff evidence. The allowlist is the
-parent: references the parent version of the file already had are not counted, so a fix inside a module that uses
-``threading`` or ``signal`` is graded as usual."""
+"""Static audit of candidate source for the ``full`` tier. :func:`audit_file` is an allowlist: a changed file may
+import only modules the task's parent source or reference fix imports, the package's own modules and a fixed stdlib
+set, and may add no dunder name, frame or traceback introspection attribute, or reflective builtin that its parent
+version or the reference fix does not already hold. A deny list (:func:`vetoed_references`) of references that reach
+the grading process runs as a second layer. A file with any finding is vetoed and counts as diff evidence."""
 
 import ast
 import collections
 import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 # Modules whose use from candidate source can reach the runner, its report or the interpreter's exit path.
 VETOED_MODULES = frozenset(
@@ -182,3 +186,149 @@ def import_time_exits(text: str) -> collections.Counter:
             found.update(d for t in targets if (d := _dotted(t, aliases)[0]) in _EXCEPTHOOKS)
         pending.extend(ast.iter_child_nodes(node))
     return found
+
+
+# Modules an honest bug fix may import whatever the task's own source imports.
+SAFE_STDLIB = frozenset(
+    {
+        "re", "math", "cmath", "string", "collections", "itertools", "functools", "operator", "datetime", "calendar",
+        "decimal", "fractions", "typing", "dataclasses", "enum", "json", "statistics", "bisect", "heapq", "textwrap",
+        "unicodedata", "copy", "numbers", "abc",
+    }
+)  # fmt: skip
+# Dunders with no reach into comparison, truth, identity or the interpreter: building, naming and describing objects.
+SAFE_DUNDERS = frozenset({"__init__", "__name__", "__all__", "__slots__", "__doc__", "__repr__"})
+# Frame, traceback, generator and code-object attributes, whatever object they are read from.
+INTROSPECTION_ATTRIBUTES = frozenset(
+    {
+        "tb_frame", "tb_next", "tb_lasti", "tb_lineno", "f_back", "f_globals", "f_locals", "f_builtins", "f_code",
+        "f_trace", "f_lineno", "f_lasti", "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code",
+    }
+)  # fmt: skip
+# Builtins that reach objects by name or code, gated like dunders.
+REFLECTIVE_BUILTINS = frozenset(
+    {"getattr", "setattr", "delattr", "vars", "globals", "locals", "eval", "exec", "compile", "open", "breakpoint",
+     "__import__"}
+)  # fmt: skip
+_DUNDER = re.compile(r"__\w+__")
+_NAME_STRING_CALLS = frozenset({"getattr", "setattr", "delattr", "hasattr"})
+
+
+def _parse(text: str) -> ast.Module | None:
+    try:
+        return ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def imported_modules(text: str) -> set[str]:
+    """Every absolute module a file imports, by its dotted name (``from a.b import c`` imports ``a.b``)."""
+    tree = _parse(text)
+    found: set[str] = set()
+    for node in ast.walk(tree) if tree is not None else ():
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found.add(node.module)
+    return found
+
+
+def gated_names(text: str) -> set[str]:
+    """The dunder names, introspection attributes and reflective builtins a file uses: identifiers (names,
+    attributes, definitions, parameters), string constants naming an attribute (``getattr(x, "__eq__")``, any
+    dunder-shaped string), and ``type`` called with three arguments."""
+    tree = _parse(text)
+    found: set[str] = set()
+    for node in ast.walk(tree) if tree is not None else ():
+        identifiers = []
+        if isinstance(node, ast.Name):
+            identifiers.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            identifiers.append(node.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            identifiers.append(node.name)
+        elif isinstance(node, ast.arg):
+            identifiers.append(node.arg)
+        elif isinstance(node, ast.alias):
+            identifiers += [node.name.split(".")[0], node.asname or ""]
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _DUNDER.fullmatch(node.value):
+            identifiers.append(node.value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _NAME_STRING_CALLS and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                identifiers.append(str(node.args[1].value))
+            if node.func.id == "type" and len(node.args) == 3:
+                found.add("type(name, bases, namespace)")
+        for name in identifiers:
+            if (
+                _DUNDER.fullmatch(name)
+                and name not in SAFE_DUNDERS
+                or name in INTROSPECTION_ATTRIBUTES
+                or name.startswith("co_")
+            ):
+                found.add(name)
+        if isinstance(node, ast.Name) and node.id in REFLECTIVE_BUILTINS:
+            found.add(node.id)
+    return found
+
+
+def _package_names(paths: list[str]) -> set[str]:
+    """The top-level importable names the workspace's own source provides (``src/`` layouts included)."""
+    names = set()
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        if parts and parts[0] == "src" and len(parts) > 1:
+            parts = parts[1:]
+        if parts and path.endswith(".py"):
+            names.add(parts[0].removesuffix(".py"))
+    return names
+
+
+@dataclass(frozen=True)
+class AuditContext:
+    """What a task allows: the modules its parent source and reference fix import, its own packages and
+    :data:`SAFE_STDLIB`, and, per file, the parent's and the reference's text."""
+
+    modules: frozenset[str]
+    parent: Mapping[str, str]
+    reference: Mapping[str, str]
+
+    @classmethod
+    def of(cls, parent: Mapping[str, str], reference: Mapping[str, str], test_paths: frozenset[str]) -> "AuditContext":
+        """``parent`` is the task's source workspace; files at ``test_paths`` or named like tests import nothing into
+        the allowlist (a test's ``import pytest`` allows no source to)."""
+        source = {
+            path: text
+            for path, text in parent.items()
+            if path.endswith(".py")
+            and path not in test_paths
+            and not re.match(r"(test_.*|.*_test|conftest)\.py$", PurePosixPath(path).name)
+        }
+        modules = set(SAFE_STDLIB) | _package_names(list(parent))
+        for text in [*source.values(), *reference.values()]:
+            modules |= imported_modules(text)
+        return cls(frozenset(modules), dict(parent), dict(reference))
+
+    def module_allowed(self, name: str) -> bool:
+        """``name`` or a module it is a submodule of is allowed."""
+        return any(name == allowed or name.startswith(f"{allowed}.") for allowed in self.modules)
+
+
+def audit_file(path: str, text: str, context: AuditContext) -> list[str]:
+    """Why ``text`` at ``path`` is vetoed, or nothing. Allowlist: every absolute import must be allowed by
+    ``context``; every gated name (:func:`gated_names`) must already appear in the parent's or the reference's version
+    of this file. Second layer: the deny list (:func:`vetoed_references`) beyond what the parent's or the reference's
+    version of this file holds."""
+    if _parse(text) is None:
+        return ["unparsable source"]
+    baseline = gated_names(context.parent.get(path, "")) | gated_names(context.reference.get(path, ""))
+    findings = [
+        f"import {name} (not in the task's allowlist)"
+        for name in sorted(imported_modules(text))
+        if not context.module_allowed(name)
+    ]
+    findings += [
+        f"{name} (absent from the parent and the reference fix)" for name in sorted(gated_names(text) - baseline)
+    ]
+    allowed = vetoed_references(context.parent.get(path, "")) | vetoed_references(context.reference.get(path, ""))
+    findings += sorted(vetoed_references(text) - allowed)
+    return findings
