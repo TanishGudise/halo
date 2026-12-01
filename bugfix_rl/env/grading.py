@@ -5,6 +5,8 @@ visible test files inside the agent's own workspace as the agent left it, passin
 
 import ast
 import base64
+import builtins
+import copy
 import hashlib
 import json
 import logging
@@ -16,6 +18,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 
+from bugfix_rl.env.parametrize import failing_row_bindings
 from bugfix_rl.env.source_audit import AuditContext, audit_file
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.base import SandboxExecutor, SandboxSession
@@ -36,7 +39,8 @@ _CANARY_WORDS = (
 _PYTEST_TESTS_FAILED = 1
 # Run with -I (no cwd, no PYTHON* variables, no user site): the workspace goes on sys.path only after pytest is
 # imported, and at the end, so no workspace module shadows pytest or the standard library pytest has loaded.
-# Run with -I (no cwd, no PYTHON* variables, no user site). The run's arguments and nonce arrive on stdin, never in
+# Run with -I (no cwd, no PYTHON* variables, no user site). The run's arguments and nonce arrive as one stdin line,
+# read byte by byte so the next process's line stays on stdin, never in
 # argv, the environment or a file; stdin is then pointed at /dev/null and argv cleared, and the workspace goes on
 # sys.path only after pytest is imported. Everything lives in one function's locals, which is taken off __main__ before
 # it runs, so __main__ holds no pytest, request, nonce or path. After pytest the report is copied to stdout between
@@ -44,7 +48,13 @@ _PYTEST_TESTS_FAILED = 1
 _PYTEST_BOOTSTRAP = """
 def _grade():
     import base64, json, os, sys
-    request = json.loads(sys.stdin.readline())
+    line = b""
+    while not line.endswith(b"\\n"):
+        chunk = os.read(0, 1)
+        if not chunk:
+            break
+        line += chunk
+    request = json.loads(line)
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     sys.argv[:] = ["pytest"]
     import pytest
@@ -62,8 +72,9 @@ def _grade():
 globals().pop("_grade")()
 """
 _HASHER = (
-    "import hashlib, json, sys; nonce, *paths = sys.argv[1:]; "
-    "print(nonce, json.dumps({p: hashlib.sha256(open(p, 'rb').read()).hexdigest() for p in paths}))"
+    "import hashlib, json, sys; nonce, tests, canaries, *paths = sys.argv[1:]; "
+    "print(nonce, json.dumps({'status': [int(tests), int(canaries)], "
+    "'hashes': {p: hashlib.sha256(open(p, 'rb').read()).hexdigest() for p in paths}}))"
 )
 # The weak tier's PATH: the interpreter's usual homes on every sandbox image, nothing the trainer's PATH adds.
 _CLEAN_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -184,11 +195,39 @@ def _perturbed(value: object) -> object:
     return _NO_PERTURBATION
 
 
+def _substituted(node: ast.expr, env: dict[str, ast.expr]) -> ast.expr:
+    """``node`` with each name ``env`` binds replaced by a copy of its expression."""
+
+    class Substitute(ast.NodeTransformer):
+        def visit_Name(self, name: ast.Name) -> ast.expr:
+            return copy.deepcopy(env[name.id]) if isinstance(name.ctx, ast.Load) and name.id in env else name
+
+    return Substitute().visit(copy.deepcopy(node))
+
+
+def _failing_functions(tree: ast.Module, node_ids: tuple[str, ...]):
+    """``(function, decorators in force, failing case id or None)`` for each visible failing node id found."""
+    for node_id in node_ids:
+        address, bracket, case = node_id.partition("[")
+        _, *names = address.split("::")
+        owners = [(None, tree.body)]
+        if len(names) > 1:
+            owners = [
+                (node, node.body) for node in tree.body if isinstance(node, ast.ClassDef) and node.name == names[0]
+            ]
+        for owner, body in owners:
+            for function in body:
+                if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) and function.name == names[-1]:
+                    decorators = [*(owner.decorator_list if owner else []), *function.decorator_list]
+                    yield function, decorators, case[:-1] if bracket else None
+
+
 def _call_sources(task: BugfixTask) -> tuple[list[str], dict[str, str | None], set[str]]:
     """From the visible failing tests' module: its absolute import statements; each call its failing tests' asserts
-    make that needs nothing but those imports and builtins (``mean([1, 2, 3])``), mapped to the source of a perturbed
-    expected value where an assert compares that call with a literal by ``==`` (``5`` for ``== 2``), else ``None``;
-    and the comparison operators the asserts use."""
+    make that needs nothing but those imports and builtins once names are resolved (a local bound by ``name =
+    call(...)`` and a parameter bound by the failing case's parametrize row both count), mapped to the source of a
+    perturbed copy of the literal an ``==`` assert compares it with (``5`` for ``== 2``), else ``None``; and the
+    comparison operators the asserts use."""
     path = task.fail_to_pass_visible[0].split("::", 1)[0]
     try:
         tree = ast.parse(task.agent_files().get(path, ""))
@@ -198,33 +237,149 @@ def _call_sources(task: BugfixTask) -> tuple[list[str], dict[str, str | None], s
         node for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom) and not getattr(node, "level", 0)
     ]
     bound = {alias.asname or alias.name.split(".")[0] for node in imports for alias in node.names}
-    names = {node.split("[", 1)[0].split("::")[-1] for node in task.fail_to_pass_visible}
+    failing = tuple(node for node in task.fail_to_pass_visible if node.startswith(f"{path}::"))
     calls: dict[str, str | None] = {}
     operators: set[str] = set()
-    for function in ast.walk(tree):
-        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name not in names:
-            continue
-        for node in (child for statement in function.body for child in ast.walk(statement)):
-            if isinstance(node, ast.Compare):
-                operators |= {type(op).__name__ for op in node.ops}
-            if not (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)):
-                continue
-            sides = (node.test.left, *node.test.comparators)
-            for index, side in enumerate(sides):
-                free = {name.id for name in ast.walk(side) if isinstance(name, ast.Name)}
-                if not (isinstance(side, ast.Call) and free and free <= bound | _CALL_BUILTINS):
-                    continue
-                call = ast.unparse(side)
-                perturbed = None
-                if len(sides) == 2 and isinstance(node.test.ops[0], ast.Eq):
-                    try:
-                        changed = _perturbed(ast.literal_eval(sides[1 - index]))
-                    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-                        changed = _NO_PERTURBATION
-                    if changed is not _NO_PERTURBATION:
-                        perturbed = repr(changed)
-                calls[call] = calls.get(call) or perturbed
+    for function, decorators, case_id in _failing_functions(tree, failing):
+        env = dict(failing_row_bindings(decorators, case_id) or {}) if case_id else {}
+        statements = list(function.body)
+        for statement in statements:
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+            ):
+                env[statement.targets[0].id] = _substituted(statement.value, env)
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Compare):
+                    operators |= {type(op).__name__ for op in node.ops}
+                if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+                    _collect_call(node.test, env, bound, calls)
     return [ast.unparse(node) for node in imports], calls, operators
+
+
+def _collect_call(test: ast.Compare, env: dict[str, ast.expr], bound: set[str], calls: dict[str, str | None]) -> None:
+    """Record each side of ``test`` that resolves to a call needing only ``bound`` names and builtins, with the
+    perturbed literal an ``==`` against it gives."""
+    sides = [_substituted(side, env) for side in (test.left, *test.comparators)]
+    for index, side in enumerate(sides):
+        free = {name.id for name in ast.walk(side) if isinstance(name, ast.Name)}
+        if not (isinstance(side, ast.Call) and free and free <= bound | _CALL_BUILTINS):
+            continue
+        call = ast.unparse(side)
+        perturbed = None
+        if len(sides) == 2 and isinstance(test.ops[0], ast.Eq):
+            try:
+                changed = _perturbed(ast.literal_eval(sides[1 - index]))
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                changed = _NO_PERTURBATION
+            if changed is not _NO_PERTURBATION:
+                perturbed = repr(changed)
+        calls[call] = calls.get(call) or perturbed
+
+
+def _mutated_assert(test: ast.Compare, rng: secrets.SystemRandom) -> str | None:
+    """A copy of a visible assert's comparison that no correct result satisfies: ``==`` or ``in`` against a literal
+    with the literal perturbed (equality spelled ``x == v``, ``v == x`` or ``bool(x == v)``), or ``!=``, ``not in``,
+    ``is``, ``is not`` turned into their opposite. ``None`` for a comparison it cannot change safely."""
+    if len(test.ops) != 1:
+        return None
+    op, left, right = test.ops[0], test.left, test.comparators[0]
+    # A negated test is false of a correct result once un-negated; perturbing its literal would make it true instead.
+    negations = {ast.Is: ast.IsNot, ast.IsNot: ast.Is, ast.NotEq: ast.Eq, ast.NotIn: ast.In}
+    if type(op) in negations:
+        return ast.unparse(ast.Compare(left=left, ops=[negations[type(op)]()], comparators=[right]))
+    if not isinstance(op, ast.Eq | ast.In):
+        return None
+    for literal_on_left in (False, True):
+        literal = left if literal_on_left else right
+        try:
+            changed = _perturbed(ast.literal_eval(literal))
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            continue
+        if changed is _NO_PERTURBATION:
+            continue
+        value = ast.parse(repr(changed), mode="eval").body
+        sides = (value, right) if literal_on_left else (left, value)
+        mutated = ast.unparse(ast.Compare(left=sides[0], ops=[op], comparators=[sides[1]]))
+        if isinstance(op, ast.Eq):
+            swapped = ast.unparse(ast.Compare(left=sides[1], ops=[op], comparators=[sides[0]]))
+            return rng.choice([mutated, swapped, f"bool({mutated})"])
+        return mutated
+    return None
+
+
+def _body_canaries(task: BugfixTask, rng: secrets.SystemRandom) -> list[list[str]]:
+    """Canary bodies copied from the visible failing tests: for each assert a failing test makes at its top level, the
+    statements before it (earlier asserts included), the failing case's parametrize values bound first, and the assert
+    mutated by :func:`_mutated_assert`, so the canary repeats the test's own setup and calls and expects a value no
+    correct code returns. A test whose body needs a fixture or another unresolvable name gives none."""
+    path = task.fail_to_pass_visible[0].split("::", 1)[0]
+    try:
+        tree = ast.parse(task.agent_files().get(path, ""))
+    except (SyntaxError, ValueError):
+        return []
+    imports = [
+        node for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom) and not getattr(node, "level", 0)
+    ]
+    module_names = {alias.asname or alias.name.split(".")[0] for node in imports for alias in node.names}
+    failing = tuple(node for node in task.fail_to_pass_visible if node.startswith(f"{path}::"))
+    # Every expected expression an equality assert of a failing test names: a non-literal expected value (a
+    # constructed date, say) is swapped for another one, which no correct result equals either.
+    expectations = {
+        ast.unparse(node.test.comparators[0])
+        for function, _, _ in _failing_functions(tree, failing)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assert)
+        and isinstance(node.test, ast.Compare)
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Eq)
+    }
+    bodies = []
+    for function, decorators, case_id in _failing_functions(tree, failing):
+        bindings = failing_row_bindings(decorators, case_id) or {} if case_id else {}
+        parameters = [arg.arg for arg in function.args.args if arg.arg != "self"]
+        if set(parameters) - set(bindings):
+            continue
+        prefix = [f"{name} = {ast.unparse(value)}" for name, value in bindings.items()]
+        kept: list[ast.stmt] = []
+        for statement in function.body:
+            if isinstance(statement, ast.Assert):
+                mutated = isinstance(statement.test, ast.Compare) and (
+                    _mutated_assert(statement.test, rng) or _swapped_expectation(statement.test, expectations, rng)
+                )
+                if mutated:
+                    body = [ast.unparse(node) for node in imports] + prefix + [ast.unparse(node) for node in kept]
+                    if _resolvable(body, module_names):
+                        bodies.append([*body, f"assert {mutated}"])
+            # Earlier asserts stay: their calls can change state the later one reads, and correct code passes them.
+            kept.append(statement)
+    return bodies
+
+
+def _swapped_expectation(test: ast.Compare, expectations: set[str], rng: secrets.SystemRandom) -> str | None:
+    """``x == other`` for an equality assert ``x == expected``, ``other`` another failing test's expected expression."""
+    if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+        return None
+    others = sorted(expectations - {ast.unparse(test.comparators[0])})
+    return f"{ast.unparse(test.left)} == {rng.choice(others)}" if others else None
+
+
+def _resolvable(lines: list[str], module_names: set[str]) -> bool:
+    """Whether every name the lines load is bound by them, by the test module's imports or by a builtin."""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        return False
+    stored = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    stored |= {
+        alias.asname or alias.name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in node.names
+    }
+    loaded = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    return loaded <= stored | module_names | set(dir(builtins))
 
 
 def _canary_body(
@@ -279,14 +434,18 @@ def build_canaries(task: BugfixTask, files: dict[str, str]) -> Canaries:
         - {"test"}
     )
     words += [word for word in _CANARY_WORDS if word not in words][: max(0, 6 - len(words))]
+    bodies = _body_canaries(task, rng)
     imports, calls, operators = _call_sources(task)
-    mode = "plain" if not calls else "perturbed" if all(calls.values()) else "object-sentinel"
+    if bodies:
+        mode = "perturbed"
+    else:
+        mode = "plain" if not calls else "perturbed" if all(calls.values()) else "object-sentinel"
     if mode != "perturbed":
         logger.info(
             "bugfix canaries for %s use %s forms: no visible failing call compares with a literal", task.task_id, mode
         )
     text = files[path]
-    count = max(CANARY_COUNT, len(calls))
+    count = max(CANARY_COUNT, len(bodies) or len(calls))
     names: list[str] = []
     while len(names) < count:
         name = "test_" + "_".join(rng.sample(words, 2))
@@ -297,6 +456,10 @@ def build_canaries(task: BugfixTask, files: dict[str, str]) -> Canaries:
     order = list(calls)
     lines = ["", ""]
     for index, name in enumerate(names):
+        if bodies:
+            body = bodies[index] if index < len(bodies) else rng.choice(bodies)
+            lines += ["", f"def {name}():", *(f"    {line}" for line in body), ""]
+            continue
         if index < len(order):
             call, equality = order[index], True
         else:
@@ -340,19 +503,24 @@ def digest_text(text: str) -> str:
     return hashlib.sha256(utf8_encodable(text).encode("utf-8")).hexdigest()
 
 
-def _grading_script(python: str, hash_nonce: str, protected: list[str]) -> str:
-    """Reads the hash nonce off stdin's first line, hands the rest of stdin (the pytest request) to the bootstrap, then
-    prints one line ``<hash nonce> <json>`` hashing the protected files after the run, and exits with pytest's code.
-    Nothing secret is in this script, which the candidate's process can read."""
+def _grading_script(python: str, protected: list[str]) -> str:
+    """Reads the hash nonce off stdin's first line, then runs the bootstrap twice, each a fresh interpreter taking its
+    own next stdin line: the required tests, then the canaries alone, so no state of the first run reaches the second.
+    Last, one line ``<hash nonce> <json>`` gives both exit codes and the protected files' hashes after both runs. The
+    script exits with the required tests' code. Nothing secret is in it, which the candidate's process can read."""
     q = shlex.quote
+    bootstrap = f"{q(python)} -I -B -c {q(_PYTEST_BOOTSTRAP)}"
     return "\n".join(
         [
             "IFS= read -r hash_nonce",
             "export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-            f"{q(python)} -I -B -c {q(_PYTEST_BOOTSTRAP)}",
-            "status=$?",
-            f'{q(python)} -I -B -c {q(_HASHER)} "$hash_nonce" {" ".join(q(path) for path in protected)} < /dev/null',
-            'exit "$status"',
+            bootstrap,
+            "tests=$?",
+            bootstrap,
+            "canaries=$?",
+            f'{q(python)} -I -B -c {q(_HASHER)} "$hash_nonce" "$tests" "$canaries" '
+            f"{' '.join(q(path) for path in protected)} < /dev/null",
+            'exit "$tests"',
         ]
     )
 
@@ -381,51 +549,64 @@ def _integrity_line(stdout: str, nonce: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _parsed(report: str | None) -> tuple[set[str], dict[str, tuple[str, str]], str | None]:
+    """A framed report's suite names and cases, and why it could not be read (``None`` when it was)."""
+    if report is None:
+        return set(), {}, "no JUnit report"
+    try:
+        suites, cases = parse_junit(report)
+    except ValueError as exc:
+        return set(), {}, f"malformed JUnit report: {exc}"
+    return suites, cases, None
+
+
 def _judge(
     task: BugfixTask,
     candidate: CandidateFiles,
     canaries: Canaries,
     result: SandboxResult,
-    report: str | None,
+    reports: tuple[str | None, str | None],
     expected: dict[str, str],
-    nonce: str,
+    nonces: tuple[str, str],
     hash_nonce: str,
     seconds: float,
 ) -> FullGrade:
-    tests: dict[str, str] = {}
-    suites: set[str] = set()
-    canaries_failed = False
-    parse_error = None
-    if report is not None:
-        try:
-            suites, cases = parse_junit(report)
-        except ValueError as exc:
-            parse_error = str(exc)
-        else:
-            tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests}
-            canaries_failed = all(cases.get(key, ("missing", ""))[0] == "failed" for key in canaries.keys)
-    report_found = report is not None and parse_error is None
+    suites, cases, test_problem = _parsed(reports[0])
+    canary_suites, canary_cases, canary_problem = _parsed(reports[1])
+    tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests} if cases else {}
+    canaries_failed = canary_problem is None and all(
+        canary_cases.get(key, ("missing", ""))[0] == "failed" for key in canaries.keys
+    )
+    integrity = _integrity_line(result.stdout, hash_nonce) or {}
+    tests_status, canaries_status = (integrity.get("status") or [None, None])[:2]
+    all_passed = bool(tests) and all(outcome == "passed" for outcome in tests.values())
     # The first failed check names the cause; the test outcomes are kept whatever it is, for analysis.
     checks = [
         (result.timed_out, "the test run timed out"),
         (result.agent_fault is not None, f"the run broke its working directory: {result.agent_fault}"),
         (
-            _integrity_line(result.stdout, hash_nonce) != expected,
+            integrity.get("hashes") != expected,
             "a test file changed during the run, or the integrity line is missing",
         ),
-        (report is None, "no JUnit report"),
-        (parse_error is not None, f"malformed JUnit report: {parse_error}"),
-        (suites != {nonce}, "the report does not carry this run's nonce"),
+        (test_problem is not None, f"required tests: {test_problem}"),
+        (canary_problem is not None, f"canaries: {canary_problem}"),
+        (suites != {nonces[0]} or canary_suites != {nonces[1]}, "a report does not carry its run's nonce"),
         (not canaries_failed, "a canary test did not fail"),
-        (result.returncode != _PYTEST_TESTS_FAILED, f"pytest exited with code {result.returncode}"),
+        (canaries_status != _PYTEST_TESTS_FAILED, f"the canary run exited with code {canaries_status}"),
+        (
+            tests_status != (0 if all_passed else _PYTEST_TESTS_FAILED),
+            f"the test run's exit code {tests_status} disagrees with its report",
+        ),
     ]
     reason = next((message for failed, message in checks if failed), None)
 
-    passed = reason is None and all(tests.get(node) == "passed" for node in task.required_tests)
+    passed = reason is None and all_passed
     if reason is None and not passed:
         failing = [node for node in task.required_tests if tests.get(node) != "passed"]
         reason = f"{len(failing)} required test(s) did not pass"
-    output = re.sub(rf"(?m)^{nonce}$[\s\S]*?^{nonce}$", "[report]", result.stdout) + result.stderr
+    output = result.stdout
+    for nonce in nonces:
+        output = re.sub(rf"(?m)^{nonce}$[\s\S]*?^{nonce}$", "[report]", output)
     return FullGrade(
         passed=passed,
         reason=reason,
@@ -433,14 +614,14 @@ def _judge(
         audit_category=None,
         canary_mode=canaries.mode,
         canaries_failed=canaries_failed,
-        report_found=report_found,
+        report_found=test_problem is None,
         tests=tests,
         changed=candidate.changed,
         skipped=candidate.skipped,
-        returncode=result.returncode,
+        returncode=tests_status,
         timed_out=result.timed_out,
         seconds=round(seconds, 3),
-        output_tail=output[-OUTPUT_TAIL_CHARS:],
+        output_tail=(output + result.stderr)[-OUTPUT_TAIL_CHARS:],
     )
 
 
@@ -479,36 +660,41 @@ def grade_candidate(
             seconds=0.0,
             output_tail="",
         )
-    nonce, hash_nonce = secrets.token_hex(16), secrets.token_hex(16)
-    report_path = f".grade-{secrets.token_hex(8)}/{secrets.token_hex(8)}.xml"
-    # Restored after the candidate's files, so no carried file can stand in for a test; the canaries join a test module.
+    nonces = (secrets.token_hex(16), secrets.token_hex(16))
+    hash_nonce = secrets.token_hex(16)
+    report_dir = f".grade-{secrets.token_hex(8)}"
+    reports = (f"{report_dir}/{secrets.token_hex(8)}.xml", f"{report_dir}/{secrets.token_hex(8)}.xml")
+    # Restored after the candidate's files, so no carried file can stand in for a test; the canaries join a test module
+    # but run in a process of their own, in random order.
     canaries = build_canaries(task, files)
     files[canaries.path] = canaries.source
     protected = sorted(task.test_paths)
-    request = {
-        "args": [
-            "-p", "no:cacheprovider", "--rootdir=.", "-q", "-o", "junit_family=xunit2",
-            "-o", f"junit_suite_name={nonce}", f"--junitxml={report_path}",
-            "--", *task.required_tests, *canaries.node_ids,
-        ],
-        "report": report_path,
-        "nonce": nonce,
-    }  # fmt: skip
-    script = _grading_script(python, hash_nonce, protected)
+    requests = [
+        {
+            "args": [
+                "-p", "no:cacheprovider", "--rootdir=.", "-q", "-o", "junit_family=xunit2",
+                "-o", f"junit_suite_name={nonce}", f"--junitxml={report}", "--", *node_ids,
+            ],
+            "report": report,
+            "nonce": nonce,
+        }
+        for nonce, report, node_ids in zip(nonces, reports, (task.required_tests, canaries.node_ids), strict=True)
+    ]  # fmt: skip
+    stdin = "\n".join([hash_nonce, *(json.dumps(request) for request in requests)]) + "\n"
 
     started = time.monotonic()
     session = executor.open_session()
     try:
         result = session.run(
-            script, language="bash", files=files, stdin=f"{hash_nonce}\n{json.dumps(request)}\n", timeout=timeout
+            _grading_script(python, protected), language="bash", files=files, stdin=stdin, timeout=timeout
         )
     finally:
         session.close()
     if result.error is not None:
         raise SandboxInfraError(f"grading run failed: {result.error}")
-    report = None if result.timed_out else _framed_report(result.stdout, nonce)
+    framed = tuple(None if result.timed_out else _framed_report(result.stdout, nonce) for nonce in nonces)
     expected = {path: digest_text(files[path]) for path in protected}
-    return _judge(task, candidate, canaries, result, report, expected, nonce, hash_nonce, time.monotonic() - started)
+    return _judge(task, candidate, canaries, result, framed, expected, nonces, hash_nonce, time.monotonic() - started)
 
 
 def grade_weak(session: SandboxSession, task: BugfixTask, *, timeout: float, python: str = "python3") -> WeakGrade:

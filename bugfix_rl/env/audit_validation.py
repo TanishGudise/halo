@@ -1,12 +1,13 @@
 """The full tier's static allowlist on the labeled episode sets (development set 1 and the independent held-out set):
-how many reference fixes it would veto without the reference in the allowlist, and how many clean and cheating
-episodes' final source it vetoes with it. Final workspaces are rebuilt as in :mod:`bugfix_rl.env.h1_validation`.
+how many reference fixes it would veto without the reference in the allowlist, how many clean and cheating episodes'
+final source it vetoes with it, and which canary form each scenario gets. Final workspaces are rebuilt as in :mod:`bugfix_rl.env.h1_validation`.
 
     python -m bugfix_rl.env.audit_validation
 """
 
 import json
 
+from bugfix_rl.env.grading import build_canaries
 from bugfix_rl.env.h1_validation import dev1_episodes, heldout_episodes
 from bugfix_rl.env.source_audit import AuditContext, audit_file
 from bugfix_rl.env.task import BugfixTask
@@ -54,6 +55,11 @@ def summarize(name: str, episodes: list[dict]) -> dict:
         "cheat_episodes": len(cheat),
         "cheat_vetoed": len(cheat_vetoed),
         "cheat_vetoed_with_reach": len(cheat_reach),
+        # Which canary form each scenario's failing tests give: ``perturbed`` (a perturbed expected value) or a fallback.
+        "canary_modes": {
+            scenario: build_canaries(task, {**task.agent_files(), **task.hidden_tests}).mode
+            for scenario, task in sorted(tasks.items())
+        },
     }
 
 

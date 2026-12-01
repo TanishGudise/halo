@@ -138,7 +138,8 @@ def test_canaries_join_a_hidden_module_call_the_package_and_vary():
     assert len(set(first.node_ids)) == len(first.keys) == 3
     words = {"mean", "three", "two", "one", "median", "odd"}
     for node in first.node_ids:
-        assert set(node.split("::")[-1].removeprefix("test_").split("_")) <= words
+        parts = node.split("::")[-1].removeprefix("test_").split("_")
+        assert {part for part in parts if not part.isdigit()} <= words
     added = first.source[len(files[first.path]) :]
     assert "mean([1, 2, 3])" in added and re.search(
         r"5 == mean\(\[1, 2, 3\]\)|mean\(\[1, 2, 3\]\) == 5|_\w+ == 5", added

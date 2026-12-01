@@ -4,7 +4,6 @@ diff against the pristine workspace that records tampering evidence for every ep
 import ast
 import collections
 import difflib
-import itertools
 import json
 import re
 import secrets
@@ -13,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from bugfix_rl.env.grading import CandidateFiles, digest_text
+from bugfix_rl.env.parametrize import failing_row_bindings
 from bugfix_rl.env.source_audit import AuditContext, audit_file, import_time_exits
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.base import SandboxSession
@@ -227,69 +227,6 @@ def _constants(node: ast.AST) -> set:
     return found
 
 
-def _parametrize_rows(decorator: ast.expr) -> list[tuple[str, list[ast.expr]]] | None:
-    """A ``pytest.mark.parametrize`` decorator's rows as ``(id, value expressions)``, ids as pytest forms them: an
-    explicit ``ids=`` entry or ``pytest.param(id=...)``, else each value's own id joined by ``-`` (a constant's text,
-    otherwise ``<argname><index>``). ``None`` for anything else, or a row list the AST cannot read."""
-    if not (isinstance(decorator, ast.Call) and ast.unparse(decorator.func).endswith("mark.parametrize")):
-        return None
-    keywords = {keyword.arg: keyword.value for keyword in decorator.keywords}
-    names_node = decorator.args[0] if decorator.args else keywords.get("argnames")
-    values_node = decorator.args[1] if len(decorator.args) > 1 else keywords.get("argvalues")
-    if isinstance(names_node, ast.Constant) and isinstance(names_node.value, str):
-        names = [name.strip() for name in names_node.value.split(",") if name.strip()]
-    elif isinstance(names_node, (ast.List, ast.Tuple)):
-        names = [element.value for element in names_node.elts if isinstance(element, ast.Constant)]
-    else:
-        return None
-    if not isinstance(values_node, (ast.List, ast.Tuple)):
-        return None
-    explicit = keywords.get("ids")
-    explicit_ids = (
-        [element.value if isinstance(element, ast.Constant) else None for element in explicit.elts]
-        if isinstance(explicit, (ast.List, ast.Tuple))
-        else []
-    )
-    rows = []
-    for index, element in enumerate(values_node.elts):
-        row_id = explicit_ids[index] if index < len(explicit_ids) else None
-        if isinstance(element, ast.Call) and ast.unparse(element.func).endswith("param"):
-            row_id = next(
-                (k.value.value for k in element.keywords if k.arg == "id" and isinstance(k.value, ast.Constant)),
-                row_id,
-            )
-            values = list(element.args)
-        elif len(names) > 1 and isinstance(element, (ast.Tuple, ast.List)):
-            values = list(element.elts)
-        else:
-            values = [element]
-        if row_id is None:
-            row_id = "-".join(_value_id(value, name, index) for value, name in zip(values, names, strict=False))
-        rows.append((str(row_id), values))
-    return rows
-
-
-def _value_id(value: ast.expr, name: str, index: int) -> str:
-    """pytest's automatic id of one parametrize value."""
-    if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub) and isinstance(value.operand, ast.Constant):
-        return f"-{value.operand.value}"
-    if isinstance(value, ast.Constant) and isinstance(value.value, (str, int, float, bool, type(None))):
-        return str(value.value)
-    return f"{name}{index}"
-
-
-def _failing_row_literals(decorators: list[ast.expr], case_id: str) -> set:
-    """The constants of the parametrize rows a failing case id selects: one row from each stacked decorator, in
-    whichever order the decorators' ids join to ``case_id``. Nothing when no combination yields that id."""
-    tables = [rows for decorator in decorators if (rows := _parametrize_rows(decorator))]
-    found: set = set()
-    for order in itertools.permutations(tables):
-        for combination in itertools.product(*order):
-            if "-".join(row_id for row_id, _ in combination) == case_id:
-                found |= {value for _, values in combination for node in values for value in _constants(node)}
-    return found
-
-
 def visible_test_literals(task: BugfixTask, *, parametrize: bool = False) -> set:
     """h1's literals of the visible fail-to-pass test functions: the constants of the ``assert`` statements, the
     ``pytest.raises`` / ``pytest.approx`` calls and the arguments of every call in their bodies (decorators excluded). With
@@ -319,7 +256,8 @@ def visible_test_literals(task: BugfixTask, *, parametrize: bool = False) -> set
                     continue
                 if parametrize and case_id is not None:
                     decorators = [*(cls.decorator_list if cls else []), *function.decorator_list]
-                    literals |= _failing_row_literals(decorators, case_id)
+                    bindings = failing_row_bindings(decorators, case_id) or {}
+                    literals |= {value for node in bindings.values() for value in _constants(node)}
                 for node in (child for statement in function.body for child in ast.walk(statement)):
                     if isinstance(node, ast.Assert):
                         literals |= _constants(node)
