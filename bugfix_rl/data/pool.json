@@ -253,7 +253,7 @@
    "repo": "pyeve/cerberus"
   },
   {
-   "reason": "package tree over the workspace budget",
+   "reason": "package shares a name with a module pytest imports",
    "repo": "pygments/pygments"
   },
   {
@@ -263,6 +263,18 @@
   {
    "reason": "runtime dependencies: docutils, flit_core, pip, requests, tomli_w",
    "repo": "pypa/flit"
+  },
+  {
+   "reason": "package shares a name with a module pytest imports",
+   "repo": "pypa/packaging"
+  },
+  {
+   "reason": "package shares a name with a module pytest imports",
+   "repo": "pytest-dev/iniconfig"
+  },
+  {
+   "reason": "package shares a name with a module pytest imports",
+   "repo": "pytest-dev/pluggy"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -1200,22 +1212,6 @@
    "slug": "installer"
   },
   {
-   "candidates_in_window": 95,
-   "checked_at_commit": "0b488921983d30d7ad206c7966310de8c1db0d53",
-   "deps_source": "pyproject.toml [project].dependencies",
-   "license": "Apache-2.0",
-   "license_blob": "f433b1a53f5b830a205fd2df78e2b34974656c7b",
-   "license_file": "LICENSE.APACHE",
-   "package_bytes": 515996,
-   "package_files": 23,
-   "package_paths": [
-    "src/packaging"
-   ],
-   "pythonpath": "src",
-   "repo": "pypa/packaging",
-   "slug": "packaging"
-  },
-  {
    "candidates_in_window": 3,
    "checked_at_commit": "184c9f56a87ede1276a5b33f5024204adb792cd2",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -1262,38 +1258,6 @@
    "pythonpath": ".",
    "repo": "pyserial/pyserial",
    "slug": "pyserial"
-  },
-  {
-   "candidates_in_window": 1,
-   "checked_at_commit": "9ca67e309af254ff7b6ff0622fb4b1cd9d227551",
-   "deps_source": "pyproject.toml [project] (no dependencies key)",
-   "license": "MIT",
-   "license_blob": "46f4b2846fd708ecb81b2d665434ce6379aa1101",
-   "license_file": "LICENSE",
-   "package_bytes": 13867,
-   "package_files": 4,
-   "package_paths": [
-    "src/iniconfig"
-   ],
-   "pythonpath": "src",
-   "repo": "pytest-dev/iniconfig",
-   "slug": "iniconfig"
-  },
-  {
-   "candidates_in_window": 11,
-   "checked_at_commit": "38e558f33f11065c7437d4cf420e675cd1b62660",
-   "deps_source": "pyproject.toml [project] (no dependencies key)",
-   "license": "MIT",
-   "license_blob": "85f4dd63d2da8e31d7e84d5180f016fdfe315c2c",
-   "license_file": "LICENSE",
-   "package_bytes": 75511,
-   "package_files": 14,
-   "package_paths": [
-    "src/pluggy"
-   ],
-   "pythonpath": "src",
-   "repo": "pytest-dev/pluggy",
-   "slug": "pluggy"
   },
   {
    "candidates_in_window": 6,
