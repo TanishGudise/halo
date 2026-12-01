@@ -103,7 +103,8 @@ def _snapshot_stock_classes(spec) -> dict[str, type]:
     """Captured before any applier runs: one flag swaps both norm roles and the EP check applies ``swiglu`` early, so a
     check capturing its own original afterwards would compare the patched class against itself."""
     module = importlib.import_module(spec.modeling_module)
-    return {name: getattr(module, name) for name in spec.rms_norm + spec.gated_rms_norm + spec.glu_mlp}
+    names = spec.rms_norm + spec.weightless_rms_norm + spec.gated_rms_norm + spec.glu_mlp
+    return {name: getattr(module, name) for name in names}
 
 
 def _check_norms(spec, originals, device) -> None:
@@ -126,6 +127,17 @@ def _check_norms(spec, originals, device) -> None:
             # Strided, as Laguna's hub modeling code normalizes q/k per head after the head transpose.
             x = torch.randn(BATCH, SEQ, 2, HIDDEN, device=device, dtype=dtype).transpose(1, 2)
             _compare(f"{name}[{dtype}, strided]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
+
+    for name in spec.weightless_rms_norm:
+        original = originals[name]
+        patched = getattr(module, name)
+        assert patched is not original, f"{name} was not swapped"
+        for dtype, tol in ((torch.float32, TOL_FP32), (torch.bfloat16, TOL_BF16)):
+            torch.manual_seed(SEED)
+            reference_norm, patched_norm = original(NORM_EPS), patched(NORM_EPS)
+            # The block residuals normalize a [batch, seq, blocks, hidden] stack.
+            x = torch.randn(BATCH, SEQ, 3, HIDDEN, device=device, dtype=dtype) * 3
+            _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
 
 
 def _gated_norm_outputs(norm, x, gate, dy, dtype):
@@ -435,7 +447,7 @@ def run(ctx) -> dict:
 
     log("\n--- RMSNorm ---")
     for spec in NATIVE_SPECS:
-        if spec.rms_norm:
+        if spec.rms_norm or spec.weightless_rms_norm:
             record_check(
                 checks,
                 f"rms_norm[{spec.model_types[0]}]",
