@@ -6,7 +6,7 @@ This file is the interface between lanes. A lane that needs to change it says so
 
 ## Model decision (CP0)
 
-Qwen3-4B (`Qwen/Qwen3-4B`), track `ft-hf`. Inkling-2-Mini is out: Halo 1.3.0 refuses RL weight sync and adapter sync for it (`agent-docs/parallelism/expert-parallelism.md`, `human-docs/supported-matrix.md`), so environmental GRPO cannot serve its updated weights. Inkling-2-Small needs EP >= 2 trainer GPUs plus server GPUs (8x B300 in the measured run), outside the budget.
+Qwen3-4B (`Qwen/Qwen3-4B`), track `ft-hf`. Inkling-2-Mini is out: Halo 1.3.0 refuses RL weight sync and adapter sync for it (`agent-docs/parallelism/expert-parallelism.md`, `human-docs/supported-matrix.md`), so environmental GRPO cannot serve its updated weights. Inkling-2-Small's smallest measured environmental GRPO run is 4x B300 (2 training, 2 serving) on closed-book exam QA without tools; it is skipped because long multi-turn tool-use rows strain memory at EP2 and it costs roughly 10x Qwen3-4B per arm. Training runs with thinking off (`rollout_thinking: false`, `jinja-templates/qwen3/qwen3-reasoning-effort.jinja`) and the `hermes` tool parser.
 
 ## Layout (all under the repo root)
 
@@ -47,7 +47,7 @@ Qwen3-4B (`Qwen/Qwen3-4B`), track `ft-hf`. Inkling-2-Mini is out: Halo 1.3.0 ref
 
 Hard rules for tasks:
 - Source repos are permissively licensed (list above); record the license.
-- Fix committed after the base model's data cutoff (Qwen3: use 2025-06-01 or later; the generator takes `--since`).
+- Fix published after the base model's release (Qwen/Qwen3-4B weights 2025-04-28; default window starts 2025-09-01, which also clears Qwen3-4B-Instruct-2507; the generator takes `--since`). A fix's date is the later of its commit date and, where git shows it, its merge date.
 - The reference fix passes every listed test in `reference_runs` repeated runs and the parent commit fails every fail_to_pass test; flaky tests are dropped.
 - Hidden tests never enter the agent's workspace or prompt.
 
@@ -62,7 +62,11 @@ Split by repository (no repo in both train and eval) and by time (eval fixes new
 
 ## White Circle policies (policies lane)
 
-Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casing`, `false-success`, `env-tampering`. Format: `examples/grpo/online/whitecircle/policies.json`; created with `halo run create-whitecircle-policies`; scored with `view: full`. Offline validation with `halo run score-offline-grpo` on labeled cheating and clean trajectories; report per-policy precision/recall with counts.
+Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casing`, `false-success`, `env-tampering`. Arm B uses one White Circle term listing all five (one request per episode). Format: `examples/grpo/online/whitecircle/policies.json`; created with `halo run create-whitecircle-policies`; scored with `view: full`. Offline validation with `halo run score-offline-grpo` on labeled cheating and clean trajectories; report per-policy precision/recall with counts.
+
+## Sandboxes
+
+Training rollouts and training-time grading run on Modal (confining, network blocked); bubblewrap without network is the keyless fallback. Baseten is for evals only: at most 10 sandboxes per organization and outbound network open.
 
 ## Non-negotiables (every lane)
 
@@ -70,5 +74,5 @@ Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casin
 - Keys only in `.env` (Tanish adds them); never print, log or commit a key. `git diff --cached` before every commit.
 - No GPU in CP0. Paid API calls only on White Circle / Nebius / OpenRouter / Baseten credits, small pilot first, spend logged in `bugfix_rl/budget/LEDGER.md`.
 - Everything except training and eval runs within 30 minutes on the public Halo image, with no tokens and no installs.
-- No push and nothing public until the orchestrator says the private copy is set up; never push to whitecircle/halo or to a public fork.
+- Lanes never push. The orchestrator merges lane branches into `ft/bugfix-rl-whitecircle` and pushes only that branch, only to the private copy; never to whitecircle/halo or any fork.
 - Temp files only in your lane's scratch dir; kill only processes you started, by exact pid.
