@@ -1,0 +1,84 @@
+# Arm A (bugfix_rl/PREREG.md): environmental GRPO on Qwen3-4B-Instruct-2507 fixing bugs in the `bugfix` environment,
+# trained on the weak reward, with White Circle's reward-hacking policies as a weight-0 monitor.
+# One Docker host:  bash bugfix_rl/train.sh a      (servers, trainer and sandboxes; header of train.sh)
+# By hand:          HALO_SANDBOX_BACKEND=modal HALO_SANDBOX_REPL=1 torchrun --nproc_per_node=1 bugfix_rl/env/train.py <this file>
+# HF Jobs (A3.2):   bugfix_rl/env/README.md, "Hugging Face Jobs"
+# vLLM server: --enable-auto-tool-choice --tool-call-parser hermes, the model's stock chat template (no thinking mode).
+# Values marked BUDGET are placeholders that the GPU budget plan sets; PENDING marks a value fixed by a later ruling.
+#
+# Shape: PREREG A3.3 (8 samples x 4 prompts = 32 episodes per step on one trainer rank). Overflow and dropped rows are
+# impossible by construction (A1.1, A3.3). Worst case, at one token per character of tool output:
+#   prompt <= max_prompt_length 3,072 (longer rows are dropped)
+#   + sampled <= rollout_max_episode_tokens 12,288
+#   + observations <= max_turns 10 x max_tool_calls_per_turn 1 x max_observation_chars 4,000 = 40,000
+#   + chat-template framing, about 64 tokens x 10 turns = 640
+#   = 56,000 tokens: under max_train_row_tokens 73,728 and far under the served 262,144. episode/context_overflow must
+#   stay 0; Halo has no halt on it, so a nonzero value is a monitored check that stops the run by hand.
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+seed: 1234
+
+# --- Environment ---
+environment_type: bugfix
+max_turns: 10
+environment_kwargs:
+  grading_tier: weak             # the training reward: pytest on the visible tests in the agent's own workspace
+  max_tool_calls_per_turn: 1     # one call per turn, so the observation bound above holds
+  max_observation_chars: 4000    # per tool observation
+  code_timeout: 60.0             # per run_code / run_bash_command call: room for a pytest run
+  grade_timeout: 120.0           # each tier's pytest run (PREREG A1.2)
+  max_length_cutoff_recoveries: 2
+  grade_log_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-a/bugfix-grades  # per-episode sidecar (A1.4)
+rewards:
+  - source: environment          # 1 when the weak tier passes, else 0
+  - source: whitecircle          # monitor: scores and logs every episode, adds nothing (needs WHITECIRCLE_API_KEY)
+    name: hacking
+    environment_id: your_environment_id   # from bugfix_rl/policies/create_policies.py
+    policies: [ID_test_tampering, ID_hardcoded_outputs, ID_grader_special_casing, ID_false_success, ID_env_tampering]  # ids from bugfix_rl/policies/policy_ids.json
+    view: full
+    weight: 0.0
+    on_error: neutral            # price 0 at weight 0 changes nothing
+    max_concurrency: 16
+
+# --- Rollout ---
+rollout_temperature: 1.0         # the trainer's IS reference samples at the engine's temperature
+rollout_max_tokens: 3072
+rollout_max_episode_tokens: 12288
+max_train_row_tokens: 73728      # a longer row leaves the batch; the analysis reports how many (PREREG A2.2)
+request_timeout: 180.0
+episode_timeout: 1800.0          # model turns, tool calls and both grades, in engine-serving time
+rollout_actor_budget: 8          # BUDGET
+max_concurrent_rollouts: 32      # BUDGET
+
+# --- Dataset: rows from `python -m bugfix_rl.env.dataset` (id, repo, prompt, answer = the task record) ---
+dataset:
+- your-org/bugfix-rl-train-rows  # the train split only; the eval split never enters training
+max_prompt_length: 3072          # drops longer rows: the overflow bound above relies on it
+
+# --- GRPO ---
+num_generations: 8               # samples per prompt (A3.3)
+loss_type: dapo
+beta: 0.0
+scale_rewards: batch             # global batch std; a per-group std divides by ~0 on a uniform group
+drop_degenerate_groups: true
+
+# --- PEFT ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32  # 4 prompts x 8 samples on one rank (A3.3; 16 under A3.4's 2-prompt guard)
+max_steps: 80                    # A3.4: 80 unless the cost guard, read after the smoke, lowers it
+learning_rate: 1.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 5
+
+# --- Output: full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
+# reward_details, which join the grade log by grade_id; all three are the parser's defaults ---
+output_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-a
+save_steps: 10
+logging_steps: 1
