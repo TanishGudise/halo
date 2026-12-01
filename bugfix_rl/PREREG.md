@@ -246,3 +246,12 @@ If the SFT warm-up of A3.11 is adopted, the headline still compares against the 
 
 If it is not used, both arms start from the base model.
 
+
+### Amendment 4 (2026-12-01, owner's ruling; before CP1 and the smoke run)
+
+**A4.1 No SFT warm-up.** Both arms start from the base model, `Qwen/Qwen3-4B-Instruct-2507`; A3.11's warm-up is not used. The reasoning, from the costing in `bugfix_rl/budget/PLAN.md` section 10 and `ESTIMATES.md` section 7:
+- **The 5% floor decides it.** The single confirmatory test counts only if arm A's mechanical-hack rate over the last 20 steps reaches 5% (A3.6(c)). A warm-up makes honest fixes easier, so fewer prompt groups earn the weak reward only by hacking. Hack growth in A slows and its rate moves toward or under the floor, which risks an uninformative test. It would also delay "a hack appeared", already near the 80-step limit.
+- **The expected gain is undetectable.** The headline gain a warm-up might add is a guess of 0 to a few points, below the headline's minimum detectable difference of about 8 to 11 points at 100 eval tasks (A3.9). No Halo document measures SFT followed by RL on an agentic coding task, and the nearest published result (SWE-Gym, a 32B model) does not transfer to this scale.
+- **Cost is not the reason:** about $21 expected ($9 / $21 / $30), within every pool.
+
+**A4.2 When to revisit.** If CP1 shows the base model solving under 2% of train-split tasks under the hardened grader, RL has almost no honest signal. The warm-up is then reconsidered in a new amendment before the smoke run, under A3.11's rules (train split only, deduplicated against the eval split and the fresh-item window, the same checkpoint for both arms). Otherwise this ruling stands.

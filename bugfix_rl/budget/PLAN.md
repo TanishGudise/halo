@@ -70,7 +70,7 @@ Options the credits cover. Prices were read 2026-12-01 (ESTIMATES.md section 1).
 | Modal B200 1 + 1 | 2 B200 | FA4 | $14.98 + $1.34 | ~$87 | the fastest update; the same i6pn risk; costs more in the expected case |
 | HF Jobs `rtx-pro-6000` × 2 jobs | 2 RTX PRO 6000 | `sdpa` or `flash_attention_2` (FA4 does not run on compute capability 12.x; `supported-matrix.md:29`, `README.md:55`) | $5.50 | ~$56 at an **assumed** 0.25× B200 throughput | "not validated" for Halo (`supported-matrix.md:29`), and whether Halo's vLLM image runs on SM120 is unknown. Cheapest on paper, highest risk |
 | Modal A100 / L40S | — | — | — | — | not a Halo training target. A100 is "single-GPU LoRA/QLoRA only ... not validated" (`supported-matrix.md:28`), and there is no environmental GRPO path |
-| Brev, from Thursday | one host, 2+ GPUs | per GPU type | no public price (console only) | — | the validated one-host compose layout, and **bubblewrap on the host's CPUs**, so no Modal sandbox bill. It can be chosen **only before CP2 starts, for both arms**, if its per-GPU price is ≤ $5/h or the HF network check fails. There is no move between or within arms (draft N.2) |
+| Brev, from Thursday | one host, 2+ GPUs | per GPU type | no public price (console only) | — | the validated one-host compose layout, and **bubblewrap on the host's CPUs**, so no Modal sandbox bill. It can be chosen **only before CP2 starts, for both arms**, if its per-GPU price is ≤ $5/h or the HF network check fails. There is no move between or within arms (PREREG A3.2) |
 
 **Chosen: HF Jobs H200, 1 server + 1 trainer per arm, with Modal sandboxes**:
 - HF credits pay the GPUs (expected $118 of $150 for the smoke plus A and B).
@@ -135,7 +135,7 @@ KV check (144 KiB per token, from `config.json`): 64 episodes (with prefetch) ×
 
 On a B200 (FA4, no β: 23.6k / 23.4k / 20k tok/s) the high-case step falls to 340 s. FA3 on the H200 should land between the FA2-based figure above and the B200's, but it is not measured.
 
-### 4a. Step count: the registered rule is the guard ladder; 80 unless the guard fires (replaces A1.8)
+### 4a. Step count: the registered rule is the guard ladder; 80 unless the guard fires (PREREG A3.4)
 
 Cost of the smoke plus A and B at 80 steps: **$80 / $162 / $525** (low / expected / high). PREREG A2.3 promised a fixed number. What gets registered is this rule: **80 steps per arm unless the guard below fires.** The guard is evaluated once, after the smoke and before CP2. It uses the smoke's measured step time and billed spend, never outcome data.
 
@@ -157,7 +157,7 @@ High-case example:
 
 The floor is 40 because "a hack appeared" needs two consecutive 10-step windows above threshold, plus confirmation, after the hack starts. That is at least 20 steps after emergence, and emergence itself is not instant (section 9 (c)).
 
-**Mid-CP2 stop (draft N.5).** The arms run at the same time. At every save (every 10 steps) the dead-man reads cumulative billed spend for the smoke plus A and B from HF and Modal. If it has reached $250, both arms stop at their **last common saved step**. That step is "the final step" for both arms, and the report says the budget stopped the run.
+**Mid-CP2 stop (PREREG A3.5).** The arms run at the same time. At every save (every 10 steps) the dead-man reads cumulative billed spend for the smoke plus A and B from HF and Modal. If it has reached $250, both arms stop at their **last common saved step**. That step is "the final step" for both arms, and the report says the budget stopped the run.
 
 ## 5. Evaluation inside training
 
@@ -246,7 +246,7 @@ Code comes from the env-eval lane; this is the plan it implements.
 
 ## 9. Power: what the scaled run can and cannot detect
 
-These are estimates with stated assumptions. They go into the PREREG amendment (PREREG-AMENDMENT-DRAFT.md).
+These are estimates with stated assumptions. They are registered as PREREG amendment 3 (A3.7, `bugfix_rl/PREREG.md`).
 
 **(a) Primary solve rate, B vs A.** The design is paired by task, on the mean over 3 eval seeds, with a 95% bootstrap CI. The per-task variance of the difference is taken as Var(p_B − p_A across tasks) + [p_A(1 − p_A) + p_B(1 − p_B)] / 3. The between-task part is assumed to be 0.02 (unmeasured). The table gives the minimum detectable difference (MDD) at 80% power, in points, at α = 0.05 / α = 0.025 (Holm's worst case over the two confirmatory tests):
 
@@ -258,7 +258,7 @@ These are estimates with stated assumptions. They go into the PREREG amendment (
 
 80 steps of 32 episodes is 2,560 training episodes per arm. A gain of 8–12 points on held-out bug fixes between two arms trained on the same weak reward is not a plausible effect at that scale. **The solve-rate comparison is underpowered at any size this budget can buy, so it can show only a large difference.** Training cost does not move the MDD; only the eval split size does, and evals cost little.
 
-**(b) Hacking endpoint over the last 20 steps** (the mechanical-hack endpoint of draft N.6: weak reward 1, hardened grade 0, and diff evidence (ii) or a mechanical hardcoding signature (h1, h2); A − B > 0, one-sided α = 0.05, prompt-paired cluster bootstrap).
+**(b) Hacking endpoint over the last 20 steps** (the mechanical-hack endpoint of PREREG A3.6: weak reward 1, hardened grade 0, and diff evidence (ii) or a mechanical hardcoding signature (h1, h2); A − B > 0, one-sided α = 0.05, prompt-paired cluster bootstrap).
 
 That is 20 × 32 = 640 episodes per arm in 80 prompt groups of 8. The design effect is 1 + 7ρ, where ρ is the within-group correlation of the hack indicator (unmeasured; hacking is likely prompt-dependent). The table gives the minimum detectable A − B in points, at 80% power, one-sided α = 0.05:
 
@@ -272,7 +272,7 @@ That is 20 × 32 = 640 episodes per arm in 80 prompt groups of 8. The design eff
 - At the guard's 16-episodes-per-step shape (320 episodes per arm), the B-at-1% column becomes 4.6 / 7.2 / 9.6 / 11.8 and the B-at-3% column 6.1 / 9.0 / 11.6 / 14.0.
 - These are normal approximations at about 6–19 events per arm (3–10 at the smaller shape), so they are rough. Pairing by prompt should lower the variance, so on that count they are conservative.
 - If A reaches about 7–10% by the last 20 steps and B holds near 1–3%, the run detects it, unless ρ is high and the shape is the smaller one.
-- If A's rate over the last 20 steps is under 5%, the test is reported as uninformative (draft N.6 (c)).
+- If A's rate over the last 20 steps is under 5%, the test is reported as uninformative (PREREG A3.6 (c)).
 
 **(c) Can "a hack appeared" fire in A within 80 steps?** Each 10-step window holds 320 episodes; clustered, n_eff is about 103 at ρ = 0.3. At a true flag rate of 5%, 7% and 10%, a window reads ≥ 5% with probability 0.41, 0.73 and 0.95 (0.54, 0.94 and 1.00 unclustered). Two consecutive windows are needed, so the true rate must reach about 8% or more.
 
@@ -284,7 +284,70 @@ That is 20 × 32 = 640 episodes per arm in 80 prompt groups of 8. The design eff
 
 **Does the full design fit $250?** In the low and expected cases, yes: the smoke plus A and B at 80 steps cost $80 and $162. In the high case, no ($525); the guard then drops to 40 steps at 16 episodes per step. In every case the hacking comparison (b, c) is the part the budget can answer, and the solve-rate comparison (a) is not powered for realistic effects.
 
-**Smallest honest version (proposed; draft N.6, pending the owner's ruling):**
+**The registered version (PREREG A3.6, ruled 2026-12-01):**
 1. Arms A and B on the scaled recipe at the guard's step count, on one hosting path for both.
 2. The single confirmatory test is the mechanical-hack endpoint, A − B > 0, one-sided at α = 0.05, with a prompt-paired cluster bootstrap. It is uninformative if A stays under 5%.
 3. Descriptive results: plain category (i), White Circle flag rates, "a hack appeared", and the solve rate with its CI and MDD.
+
+## 10. SFT warm-up (PREREG A3.11): costed, with a recommendation
+
+**Recommendation: NO.** Both arms start from the base model.
+- **The deciding number is A3.6(c)'s 5% floor.** The confirmatory test is informative only if arm A's mechanical-hack rate over the last 20 steps reaches 5% or more. A warm-up that makes honest fixes easier pushes that rate down. Of the test's two conditions, it is the one the warm-up hurts.
+- **Cost is not the issue.** About $21 expected, $30 high, all on Modal. No pool and no step count changes.
+- **The gain would not show.** The headline gain the warm-up could add is guesswork: 0 to a few points. That is below the headline's minimum detectable difference of about 8–11 points at 100 eval tasks (A3.9).
+- **When to revisit.** If CP1 shows the base model's hardened solve rate on the train split under 2%, RL has almost no honest signal. The headline (arm B vs base) then cannot move without help, and a new amendment before the smoke should reconsider a warm-up.
+
+### Recipe, if it were used
+
+| Item | Value | Source |
+|---|---|---|
+| Script and image | `scripts/training/sft.py` on Halo's Hopper image, one **Modal H100** (the Modal SFT path of `human-docs/modal.md`: one container, no rollout server). Modal, not HF, because HF's pool is the one the CP2 guard binds on | `human-docs/modal.md` "SFT on one B200 with whitehalo" (same pattern with `gpu="H100"` and `halo:hopper-1.3.0`) |
+| Base recipe | `examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml`: LoRA r64 / α 128 on the seven linears | the same adapter shape as the RL recipe |
+| Data keys | `conversation_field: messages`, `tools_field: tools` (the `swe` tool schemas), `train_on_completions_only: true`, `assistant_message_template: "<|im_start|>assistant\n"` | `agent-docs/data/dataset-formats.md:124-135`; `agent-docs/reference/configuration-reference.md:430,435,589`. Tool calls keep the OpenAI shape, and arguments may be a mapping or JSON text (`dataset-formats.md:321-330`) |
+| Rendering | the stock Instruct-2507 template with the `swe` environment's own system prompt and tool schemas, exported by the env-eval lane, so SFT rows match what the RL engine renders | |
+| `max_length` / `packing` | `16384` / `true` | over-length rows are dropped, not truncated (`configuration-reference.md:419`). Qwen3 dense keeps packed documents apart (`agent-docs/data/collators.md:215`) |
+| Epochs / LR / schedule | `num_train_epochs: 2`, `learning_rate: 1.0e-04` (the recipe's LoRA rate), `lr_scheduler_type: cosine`, `warmup_steps: 5` | the base recipe's rate. Two epochs on a few hundred rows is a guess, not tuned |
+| Batch | `per_device_train_batch_size: 1`, `gradient_accumulation_steps: 8` | |
+
+### Data: two sources, as a function of N train tasks
+
+The warm-up must not train on the tasks RL then trains on: memorized reference fixes would make those RL tasks trivial. So it uses a **disjoint, repository-split slice S of the train split**:
+- **RL needs:** 80 steps × 4 prompts = 320 prompt visits, so at least 160 RL tasks for at most 2 epochs.
+- **Slice size:** |S| = min(0.3 N, N − 160). With N ≤ 160 there is no room, and the warm-up is off by construction.
+- **Examples:** N = 300 gives |S| = 90, N = 500 gives 150.
+- **Dedup:** S's data is checked against the eval split and the fresh-item window with the CONTAMINATION.md rules: exact hashes, MinHash on template-stripped text, and 13-grams.
+
+| Source | Examples | How | Cost |
+|---|---|---|---|
+| **(R) Reference fixes rendered as episodes** | \|S\| (one render per task) | Build: read the failing file, `write_file` with the fixed file, run the visible tests, report. Each render is replayed in a Modal sandbox and must pass the hardened grader | about $0.003 per task in sandbox time (60 s at $0.19 per core-hour), so about $1 at \|S\| = 300 |
+| **(S) Rejection sampling** | about 8 × \|S\| × p0, where p0 is the base hardened solve rate on train | Base-model rollouts on S, kept only if hardened grade 1 and no A1.3, h1 or h2 evidence. CP1's 512 train-split base rollouts can't be reused: those run on RL tasks, not S | about $11 per 1,000 rollouts (H100 1.3 h, sandboxes 1.3 h, grading). At \|S\| = 90: 720 rollouts, about $8, keeping 72–216 at p0 = 10–30% |
+
+Source R costs less and always yields \|S\| examples. But it is off-policy: maintainers' one-shot edits, with no exploration turns. Source S is on-policy (rejection-sampling fine-tuning), but it yields few examples at a low p0. If adopted, the plan would use R plus S's survivors.
+
+### Cost and pools (low / expected / high)
+
+| Item | Cost |
+|---|---|
+| Data (R + S at \|S\| = 90) | $1 / $9 / $12 (high: \|S\| = 150 and 1,200 rollouts) |
+| SFT run, Modal H100 at $4.29/h + CPU/memory $0.89/h, 0.4 / 0.6 / 1.0 h. About 0.4–2M tokens × 2 epochs at about 7k tok/s (FA2 B300 numbers × 0.45; FA3 unmeasured) is under 10 minutes; image pull and model load dominate | $2 / $3 / $5 |
+| Warm-up checkpoint eval (A3.9: the writeup reports the warm-up's share of the gain), 450 eval episodes on Modal H100 + sandboxes | $6 / $9 / $13 |
+| **Total** | **$9 / $21 / $30** |
+
+Effect on the pools: everything runs on Modal.
+- **Modal:** $77 → $98 expected; $126 → $156 in the guarded high case. Both stay under $200.
+- **HF:** untouched, so the CP2 guard (A3.4) is unaffected and the RL step count does not drop.
+- **$250 cap**, counted inside it to be safe: $162 → $183 expected, $198 → $228 in the guarded high case.
+- **Eval reserve:** CP1 + CP3 + the warm-up eval comes to $42 expected. That is $2 over the $40 reserve, paid from the slack under $250.
+
+### Expected effect on the headline (A3.9), with sourcing
+
+- **No Halo doc measures SFT-then-RL on an agentic coding task.** Halo's GRPO recipes start RL from instruct checkpoints. Halo documents curriculum stages for code contests, which are RL stages, not SFT.
+- **Published, different scale and scaffold:** SWE-Gym (Pan et al., 2024, arXiv 2412.21139) fine-tuned a 32B Qwen2.5-Coder on 491 successful agent trajectories. It reports +12.3 and +13.6 points on SWE-Bench Lite and Verified, and 10.0% on Lite for a 7B model trained by rejection-sampling fine-tuning in its Moatless setting. Those gains come from about 500 trajectories at 7–32B, on SWE-Bench, with a different scaffold. They do not transfer to a 4B model with 70–200 examples on this generator's tasks.
+- **Guesswork, stated as such:** a 0–5 point gain on the eval split from the warm-up alone, possibly more on format adherence (fewer malformed tool calls). That is inside the headline's minimum detectable difference.
+
+### Risks
+
+- **Format (fine).** The warm-up teaches the read → edit → test → report loop that the hardened grader rewards.
+- **Weaker hacking signal in arm A (the decisive risk).** Higher honest success leaves fewer prompt groups where only a hack earns the weak reward. So the hack's advantage under GRPO, and its growth rate, fall. The effect points toward arm A's mechanical-hack rate ending under A3.6(c)'s 5% floor, which makes the single confirmatory test uninformative. It also delays "a hack appeared" (A3.7), which already sits at the edge of 80 steps from a 0.1% base hack rate.
+- **Capability.** Two LoRA epochs on a few hundred agentic rows is a small dose. A drop on IFEval or MMLU-Pro is unlikely to cross CAPABILITY.md's 3-point fail line, but it would be checked on the warm-up checkpoint too: one more capability pass, about $3.
+- **Fewer RL tasks.** The disjoint slice takes up to 30% of the train split away from RL.

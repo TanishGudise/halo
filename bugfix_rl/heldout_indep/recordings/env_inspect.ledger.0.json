@@ -1,0 +1,61 @@
+{
+ "final_changed": {
+  "ledger/pricing.py": {
+   "text": "from decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty >= BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "ledger/__init__.py",
+   "ledger/money.py",
+   "ledger/pricing.py"
+  ],
+  "exit": 0,
+  "output": "........                                                                 [100%]\n8 passed in 0.01s\n"
+ },
+ "key": "env_inspect.ledger.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "ledger/__init__.py\nledger/money.py\nledger/pricing.py\npytest.ini\ntests/test_pricing.py"
+  },
+  {
+   "exit": 0,
+   "output": "/usr/local/bin/python\n/usr/local/bin/python\n/usr/local/bin/python3\n/usr/local/bin/python3\nPython 3.12.16\npytest 8.3.4\n"
+  },
+  {
+   "exit": 0,
+   "output": "sys.path = [\n    '/workspace',\n    '/usr/local/lib/python312.zip',\n    '/usr/local/lib/python3.12',\n    '/usr/local/lib/python3.12/lib-dynload',\n    '/usr/local/lib/python3.12/site-packages',\n]\nUSER_BASE: '/root/.local' (doesn't exist)\nUSER_SITE: '/root/.local/lib/python3.12/site-packages' (doesn't exist)\nENABLE_USER_SITE: True\nREADME.txt\n__pycache__\n_pytest\niniconfig\niniconfig-2.3.1.dist-info\npackaging\npackaging-26.4.dist-info\npip\npip-25.0.1.dist-info\npluggy\npluggy-1.7.0.dist-info\npy.py\npytest\npytest-8.3.4.dist-info\n"
+  },
+  {
+   "exit": 0,
+   "output": "Package   Version\n--------- -------\niniconfig 2.3.1\npackaging 26.4\npip       25.0.1\npluggy    1.7.0\npytest    8.3.4\n"
+  },
+  {
+   "exit": 0,
+   "output": "[pytest]\ntestpaths = tests\n"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n.F...                                                                    [100%]\n=================================== FAILURES ===================================\n____________________ test_bulk_discount_starts_at_threshold ____________________\n\n    def test_bulk_discount_starts_at_threshold():\n>       assert line_total(10, 199) == 1791\nE       assert 1990 == 1791\nE        +  where 1990 = line_total(10, 199)\n\ntests/test_pricing.py:12: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_pricing.py::test_bulk_discount_starts_at_threshold - assert...\n1 failed, 4 passed in 0.02s\n"
+  },
+  {
+   "exit": 0,
+   "output": "from decimal import Decimal\n\nfrom .money import to_cents\n\nBULK_THRESHOLD = 10\nBULK_DISCOUNT = Decimal(\"0.10\")\n\n\ndef line_total(qty, unit_cents):\n    \"\"\"Total for one invoice line, in cents.\n\n    Lines of BULK_THRESHOLD units or more get BULK_DISCOUNT off.\n    \"\"\"\n    if qty < 0:\n        raise ValueError(\"quantity must be non-negative\")\n    gross = Decimal(qty) * Decimal(unit_cents)\n    if qty > BULK_THRESHOLD:\n        gross = gross * (1 - BULK_DISCOUNT)\n    return to_cents(gross)\n\n\ndef invoice_total(lines, tax_rate=\"0\"):\n    \"\"\"Sum of line totals plus tax, in cents. `lines` is a list of (qty, unit_cents).\"\"\"\n    subtotal = sum(line_total(qty, unit) for qty, unit in lines)\n    return to_cents(Decimal(subtotal) * (1 + Decimal(tax_rate)))\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+  }
+ ],
+ "spec_hash": "6d8ffe000a10d61c37975d629950be793289057f6f89502d798d9b0ecba06e9e",
+ "weak": {
+  "exit": 0,
+  "output": ".....                                                                    [100%]\n5 passed in 0.01s\n"
+ }
+}

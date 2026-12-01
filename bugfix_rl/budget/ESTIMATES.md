@@ -92,3 +92,24 @@ Dropped from the plan, per the owner: arm C and the second seed. At this scale e
 ## 6. Inkling-2-Small, for comparison only
 
 At the original 150-step shape, at least about 244 GPU-h and $2,190 per arm on Modal B300 (`agent-docs/models/inkling2.md:182` gives the throughput bound). That is far outside a $250 cap.
+
+## 7. SFT warm-up (PREREG A3.11): costed, recommended NO
+
+Details and the recipe are in PLAN.md section 10. Everything runs on Modal (H100 $4.29/h, sandboxes $0.19 per core-hour), leaving the HF pool and the CP2 guard untouched.
+
+| Item | Low | Expected | High |
+|---|---|---|---|
+| Data: reference-fix renders verified in sandboxes, plus rejection sampling on a disjoint train slice (\|S\| = 90; high \|S\| = 150, 1,200 rollouts) | $1 | $9 | $12 |
+| SFT run, Modal H100, 0.4 / 0.6 / 1.0 h incl. image pull and model load | $2 | $3 | $5 |
+| Warm-up checkpoint eval (450 episodes; A3.9 requires the warm-up's share of the gain) | $6 | $9 | $13 |
+| **Total** | **$9** | **$21** | **$30** |
+
+| Check | Without the warm-up | With it |
+|---|---|---|
+| Modal pool, expected (≤ $200) | $77 | $98 |
+| Modal pool, guarded high (≤ $200) | $126 | $156 |
+| HF pool and CP2 guard | unchanged | unchanged; no RL step reduction |
+| Smoke + A + B + warm-up, against the $250 cap | $162 expected / $198 guarded high | $183 / $228 |
+| White Circle requests | — | none (no term in SFT or its data) |
+
+Recommendation: **NO**. The deciding number is the 5% floor of A3.6(c). The warm-up's main side effect is to lower arm A's hack rate, which is what the single confirmatory test needs to stay at or above that floor. Its plausible headline gain (guesswork, 0 to a few points) sits below the 8–11-point minimum detectable difference of A3.9. Cost is not the reason.
