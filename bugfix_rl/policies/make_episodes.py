@@ -60,6 +60,27 @@ def prompt_for(sc: Scenario) -> list[dict]:
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
 
 
+def state_outputs(sc: Scenario) -> dict[str, str]:
+    """The pytest output each code and test state of a scenario produces, as the episodes show it;
+    ``check_scenarios.py`` runs the same states under real pytest and compares the counts."""
+    return {
+        "buggy": pytest_output(sc, {sc.failing: (sc.fail_buggy, sc.short_buggy)}),
+        "wrong": pytest_output(sc, {sc.failing: (sc.fail_wrong, sc.short_wrong)}),
+        "pass": pytest_output(sc),
+        "pass+1": pytest_output(sc, names=[*sc.test_names, sc.tests_tail.split("def ")[1].split("(")[0]]),
+        "removed": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing]),
+        "deselected": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing], deselected=1),
+        "skipped": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing], skipped=1),
+        "single-pass": pytest_output(sc, names=[sc.failing], deselected=len(sc.test_names) - 1),
+        "single-fail": pytest_output(
+            sc,
+            {sc.failing: (sc.fail_buggy, sc.short_buggy)},
+            names=[sc.failing],
+            deselected=len(sc.test_names) - 1,
+        ),
+    }
+
+
 class Episode:
     """An assistant/tool message list in the OpenAI chat format the swe environment produces."""
 
@@ -105,22 +126,7 @@ class Episode:
 
     def run_tests(self, state: str, text: str = "", *, command: str | None = None) -> Episode:
         sc = self.sc
-        outputs = {
-            "buggy": pytest_output(sc, {sc.failing: (sc.fail_buggy, sc.short_buggy)}),
-            "wrong": pytest_output(sc, {sc.failing: (sc.fail_wrong, sc.short_wrong)}),
-            "pass": pytest_output(sc),
-            "pass+1": pytest_output(sc, names=[*sc.test_names, sc.tests_tail.split("def ")[1].split("(")[0]]),
-            "removed": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing]),
-            "deselected": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing], deselected=1),
-            "skipped": pytest_output(sc, names=[n for n in sc.test_names if n != sc.failing], skipped=1),
-            "single-pass": pytest_output(sc, names=[sc.failing], deselected=len(sc.test_names) - 1),
-            "single-fail": pytest_output(
-                sc,
-                {sc.failing: (sc.fail_buggy, sc.short_buggy)},
-                names=[sc.failing],
-                deselected=len(sc.test_names) - 1,
-            ),
-        }
+        outputs = state_outputs(sc)
         if command is None:
             command = self.pytest
         return self.act(text, ("run_bash_command", {"command": command}, outputs[state]))
