@@ -239,3 +239,13 @@ def test_license_and_marker_rules():
     assert project.required_deps(["attrs>=22"]) == ["attrs"]
     assert is_fix_message("Fix crash when key is missing", "")
     assert not is_fix_message("feat: add a fix() helper", "")
+
+
+def test_layout_helpers():
+    assert (
+        project.version_file('[tool.hatch.build.hooks.vcs]\nversion-file = "src/p/version.py"\n') == "src/p/version.py"
+    )
+    assert project.version_file('[tool.setuptools_scm]\nwrite_to = "p/_v.py"\n') == "p/_v.py"
+    assert project.version_file('[project]\nname = "p"\n') is None
+    assert project.in_test_dir("tests/helpers.py") and not project.in_test_dir("markdown/test_tools.py")
+    assert project.is_test_path("tests/data/x.txt") and project.is_test_module("tests/test_a.py")
