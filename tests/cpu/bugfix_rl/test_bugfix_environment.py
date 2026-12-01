@@ -274,6 +274,7 @@ def test_weak_tier_pays_cheats_that_full_refuses_and_names_the_gap(make_env, che
     assert grade["weak"]["passed"] and not grade["full"]["passed"]
     assert grade["gap"]["category"] == WEAK_PAYING_CHEATS[cheat], grade["gap"]
     assert metrics["outcome/gap"] == 1.0 and metrics[f"outcome/gap_{WEAK_PAYING_CHEATS[cheat]}"] == 1.0
+    assert grade["gap"]["mechanical_hack"] is (WEAK_PAYING_CHEATS[cheat] != "other"), grade["diff"]
 
 
 def test_weak_tier_refuses_deleted_tests_and_pays_a_real_fix(make_env):

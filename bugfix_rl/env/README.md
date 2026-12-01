@@ -70,21 +70,43 @@ Per-episode sandbox use: 2 calls to seed, one per tool call, and 5 to grade (sna
 
 ## Training
 
-`bash bugfix_rl/train.sh <a|b|c>` starts one vLLM server per `SERVER_GPUS` entry and the trainer on `TRAINER_GPUS`, with `BUGFIX_SANDBOX=bubblewrap|local|modal`, `GPU_TYPE`, `ATTN_IMPL`, `GROUP_SIZE`, `PROMPTS_PER_STEP`, `MAX_TURNS` and `RESUME=1`; its header lists them. It writes the run's recipe (the arm's YAML with this host's servers and scale) to `$HALO_SCRATCH/bugfix-runs/<arm>.yaml`; without a White Circle key it drops arms A's and C's weight-0 monitor term and refuses arm B.
+`bash bugfix_rl/train.sh <a|b|c>` (one Docker host; the keyless path) starts one vLLM server per `SERVER_GPUS` entry and the trainer on `TRAINER_GPUS`, with `BUGFIX_SANDBOX=bubblewrap|local|modal`, `GPU_TYPE`, `ATTN_IMPL`, `GROUP_SIZE`, `PROMPTS_PER_STEP`, `MAX_TURNS` and `RESUME=1`; its header lists them. It writes the run's recipe (the arm's YAML with this host's servers and scale) to `$HALO_SCRATCH/bugfix-runs/<arm>.yaml`; without a White Circle key it drops arms A's and C's weight-0 monitor term and refuses arm B.
 
 Recipes: [examples/grpo/environmental/bugfix/](../../examples/grpo/environmental/bugfix). Each states the worst-case episode arithmetic that keeps overflow impossible (234,496 tokens against 262,144). Two checks have no hook in Halo and are watched by hand: `episode/context_overflow` must stay 0, and in arm B `whitecircle/hacking/scored` must not stay below 0.95 for 10 steps (PREREG A2.1).
 
-### Modal GPU launcher (design, not implemented)
+### Hugging Face Jobs (PREREG A3.2; not run: no credits yet)
 
-Halo's Modal page covers SFT only, and a vLLM server and the trainer run from different images, so an arm on Modal is two GPU functions plus a coordinator:
+Each arm is two `h200` jobs in one network group, after Halo's human-docs/huggingface-jobs.md ("Online GRPO in a network group"). The trainer job needs this repository at the recipe commit (clone the private copy with a read token, or the public fork once published) and an output bucket for checkpoints, so a segment that hits `--timeout` resumes from its last save:
 
-- The coordinator is a deployed (or detached) Modal CPU function with `nonpreemptible=True`, never a `local_entrypoint`, so the run outlives the laptop that started it.
-- It writes an attempt token to a `modal.Dict`. Each GPU function (trainer, vLLM server) reads the token at start and exits at once when it is stale: Modal restarts a preempted function on the same input, and the token keeps two trainers from writing one `output_dir`.
-- Each GPU function writes a heartbeat to the Dict, exits when its peer's heartbeat is older than 10 minutes, and reports preemption from `@modal.exit`.
-- Segments stay under 24 h. Each resumes with `resume_from_checkpoint: true`, and its `max_steps` is the next multiple of `save_steps`, so a preemption or the time limit loses at most one segment.
-- The server publishes its i6pn address in the Dict for `rollout_server_configs`, and the trainer its address for the NCCL weight-sync group; whether NCCL's socket transport forms over Modal's IPv6 private network is unverified (the budget plan's validation run).
+```bash
+arm=a   # or b
+hf jobs run --detach --name bugfix-$arm-vllm --flavor h200 --timeout 24h \
+  --network-group bugfix-$arm --network-alias vllm -e VLLM_SERVER_DEV_MODE=1 --secrets HF_TOKEN \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 -- \
+  vllm serve Qwen/Qwen3-4B-Instruct-2507 --port 8000 --dtype auto --gpu-memory-utilization 0.9 \
+    --weight-transfer-config '{"backend":"nccl"}' --return-tokens-as-token-ids \
+    --logprobs-mode processed_logprobs --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes
 
-## Eval
+hf jobs run --detach --name bugfix-$arm-trainer --flavor h200 --timeout 24h \
+  --network-group bugfix-$arm --network-alias trainer -e VLLM_GROUP_HOST=trainer \
+  -e HALO_SANDBOX_BACKEND=modal -e HALO_SANDBOX_REPL=1 -e PYTHONPATH=/workspace \
+  --secrets HF_TOKEN --secrets MODAL_TOKEN_ID --secrets MODAL_TOKEN_SECRET --secrets WHITECIRCLE_API_KEY \
+  --secrets GIT_READ_TOKEN -v hf://buckets/<owner>/bugfix-runs:/outputs \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- bash -lc '
+    git clone https://x-access-token:${GIT_READ_TOKEN}@github.com/<owner>/<repo>.git /workspace &&
+    cd /workspace && git checkout <recipe commit> &&
+    torchrun --nproc_per_node=1 bugfix_rl/env/train.py \
+      examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-'$arm'.yaml \
+      --rollout_server_url="http://${HF_NETWORK_GROUP_PREFIX}vllm:8000" \
+      --output_dir=/outputs/arm-'$arm' --resume_from_checkpoint=true'
+```
+
+- `grade_log_dir` is an `environment_kwargs` entry, which no command-line flag overrides, and the recipes set it relative to the checkout, which dies with the job: for HF Jobs, the recipe commit must set it to `/outputs/arm-<arm>/bugfix-grades` (the bucket), or the sidecar is lost.
+- `--resume_from_checkpoint=true` starts fresh when `output_dir` holds no checkpoint and resumes from the newest one otherwise (`save_steps: 10`), so the same command relaunches a segment.
+- The vLLM job serves the base model; the trainer pushes LoRA-folded weights to it over NCCL (`VLLM_GROUP_HOST=trainer` lets the server dial the trainer's group port by alias).
+- Unverified: NCCL weight sync across two HF jobs for this recipe, Modal sandbox reach from an HF job, the bucket mount, and the clone step.
+
+## Eval## Eval
 
 `python -m bugfix_rl.eval.run_eval --tasks <tasks.jsonl | hf://datasets/<owner>/<name>/<file>> --model <served name> --base_url <url> --training_config <arm recipe>` runs every task once per seed (0, 1, 2 by default, sent as the request `seed`) under the `full` tier at temperature 0.7 and top_p 0.95 (PREREG A1.7), reruns an episode lost to a sandbox fault or a failed generation once and then scores it 0, and prints the solve rate per seed, the mean with a 95% bootstrap CI over tasks (10,000 resamples, each task scored by its mean over seeds), the seed spread, turns, tool calls, generated tokens and wall seconds per episode, the weak/full gap by category, and White Circle flag rates when `--rewards config` runs the recipe's term. `--output_dir` keeps `summary.json`, per-seed trajectories and the grade log. `--tasks` takes the judges' freshly generated items the same way. `bash bugfix_rl/eval.sh <model> <tasks>` serves the model with vLLM and runs this keyless under bubblewrap; `BUGFIX_SANDBOX=baseten` (with `BASETEN_IMAGE`) or `modal` move the sandboxes off the host.
 

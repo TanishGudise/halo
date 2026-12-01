@@ -4,7 +4,7 @@ each grading tier requires."""
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import PurePosixPath
 from typing import Any, Literal, get_args
@@ -98,6 +98,8 @@ class BugfixTask:
     pass_to_pass: tuple[str, ...]
     workspace_bytes_max: int
     files_max: int
+    # Optional: the editable files after the reference fix, which h1 needs to tell a fix's literals from a hardcode.
+    reference_files: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any] | str) -> "BugfixTask":
@@ -123,6 +125,7 @@ class BugfixTask:
                 pass_to_pass=_require_ids("pass_to_pass", tests.get("pass_to_pass", [])),
                 workspace_bytes_max=int(limits["workspace_bytes_max"]),
                 files_max=int(limits["files_max"]),
+                reference_files=_require_text_map("reference", record.get("reference") or {}),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"task record {record.get('id')!r} is missing or mistypes a field: {exc}") from exc
