@@ -137,7 +137,7 @@ torchrun --nproc_per_node=1 tests/gpu/optimizers/test_adamw_bf16.py
 # Fused launch vs per-tensor launches, bit for bit, incl. FSDP2 shards, resume and Qwen3-8B scale (2 GPUs)
 torchrun --nproc_per_node=2 tests/gpu/optimizers/test_adamw_bf16_fused.py
 
-# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100 and sm_103 (CPU)
+# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100 and sm_103 (multi-tensor) and sm_120 (one tensor) (CPU)
 python tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
 
 # The device skip flag on every path of AdamWBF16 and Muon, interpreted for the Triton ones (CPU)

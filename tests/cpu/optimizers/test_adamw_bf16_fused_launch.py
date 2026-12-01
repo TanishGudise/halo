@@ -73,7 +73,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
+# sm_90, sm_100 and sm_103 build the multi-tensor launch; sm_120 (RTX 6000 PRO) builds the one-tensor launch.
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103, 120))
 # The three capabilities the multi-tensor launch is gated to (Hopper, B200, B300) and two Blackwell ones outside it.
 _CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
