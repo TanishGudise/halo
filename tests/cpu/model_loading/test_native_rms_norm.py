@@ -175,6 +175,34 @@ def test_the_applier_installs_the_native_kernel_on_each_weightless_norm(spec, dt
         assert torch.equal(x_native.grad, x_eager.grad), f"{name}: the native norm's input gradient differs"
 
 
+class _NormThatGrewAWeight(torch.nn.Module):
+    """A listed weightless class after an upstream change gave it a weight."""
+
+    def __init__(self, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.full((96,), 2.0))
+
+    def forward(self, hidden_states):
+        return hidden_states * self.weight
+
+
+def test_a_listed_weightless_norm_holding_a_weight_is_refused():
+    """Both appliers raise, naming the class, rather than drop the weight."""
+    spec = LigerFamilySpec(
+        model_types=("x",),
+        modeling_module="m",
+        rms_norm_kernel="native",
+        weightless_rms_norm=("_NormThatGrewAWeight",),
+    )
+    staged = SimpleNamespace(__name__="m", _NormThatGrewAWeight=_NormThatGrewAWeight)
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    with pytest.raises(TypeError, match="_NormThatGrewAWeight is listed as a weightless RMSNorm but holds parameters"):
+        staged._NormThatGrewAWeight(1e-6)
+    with pytest.raises(TypeError, match="_NormThatGrewAWeight is listed as a weightless RMSNorm but holds parameters"):
+        apply_fused_modules_to_model(_NormThatGrewAWeight(1e-6), spec, {"rms_norm": True})
+
+
 def test_a_weightless_norm_needs_the_native_kernel():
     with pytest.raises(ValueError, match="only the native kernel serves a norm with no weight"):
         LigerFamilySpec(model_types=("x",), modeling_module="m", weightless_rms_norm=("XUnweightedRMSNorm",))
