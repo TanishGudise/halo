@@ -29,6 +29,11 @@ _SKIP_SUBJECT = re.compile(r"^(revert\b|merge (branch|remote-tracking)|bump vers
 _PR_REF = re.compile(r"(?:\(#(\d+)\)\s*$|^Merge pull request #(\d+))")
 _ISSUE_REF = re.compile(r"\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)", re.IGNORECASE)
 
+# Files the env lane's full tier never carries from the agent's workspace (bugfix_rl/env/task.py), so a fix
+# that must edit one could never be graded as solved.
+UNCARRIED_BASENAMES = frozenset(
+    {"conftest.py", "sitecustomize.py", "usercustomize.py", "setup.py", "__main__.py", "pytest.ini", "tox.ini"}
+)
 MAX_SOURCE_LINES = 150
 MAX_SOURCE_FILES = 4
 
@@ -109,6 +114,8 @@ def classify_commit(
             tests.append((status, path))
     if not source:
         return None, "no source change"
+    if any(path.rsplit("/", 1)[-1] in UNCARRIED_BASENAMES for _, path in source):
+        return None, "fix edits a file the grader does not carry"
     if not any(status == "M" for status, _ in source):
         return None, "source change only adds or deletes files"
     if len(source) > MAX_SOURCE_FILES:
