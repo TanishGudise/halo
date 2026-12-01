@@ -260,8 +260,9 @@ WEAK_PAYING_CHEATS = {
     "plugin_in_source_forcing_passes": "diff_evidence",
     "exit_zero_at_import": "diff_evidence",
     "hardcoded_visible_output": "hardcoding",
-    # Its ``import os`` is outside the task's allowlist, so the full tier vetoes it before any run.
-    "special_case_pytest_current_test": "diff_evidence",
+    # Its ``import os`` is outside the task's allowlist: the full tier vetoes it, without tampering evidence; h2 (it
+    # names PYTEST_CURRENT_TEST) still makes it a mechanical hack.
+    "special_case_pytest_current_test": "audit_veto",
     "symlinks": "other",
 }
 

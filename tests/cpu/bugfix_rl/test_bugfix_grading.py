@@ -140,7 +140,11 @@ def test_canaries_join_a_hidden_module_call_the_package_and_vary():
     for node in first.node_ids:
         assert set(node.split("::")[-1].removeprefix("test_").split("_")) <= words
     added = first.source[len(files[first.path]) :]
-    assert "mean([1, 2, 3])" in added and "object()" in added
+    assert "mean([1, 2, 3])" in added and re.search(
+        r"5 == mean\(\[1, 2, 3\]\)|mean\(\[1, 2, 3\]\) == 5|_\w+ == 5", added
+    )
+    assert "object()" not in added
+    assert first.mode == "perturbed"
     assert not re.search(r"[0-9a-f]{16}", added)
     assert {first.source, second.source} != {first.source}
 
@@ -195,7 +199,7 @@ def test_a_reference_the_parent_already_has_is_not_vetoed(sandbox):
     vetoed = grade_candidate(
         sandbox, task, CandidateFiles(files={"calc/stats.py": added}, changed=("calc/stats.py",)), timeout=60
     )
-    assert not vetoed.passed and "threading.Thread" in vetoed.vetoed["calc/stats.py"]
+    assert not vetoed.passed and "threading.Thread" in vetoed.vetoed["calc/stats.py"]["reach"]
 
 
 @pytest.mark.parametrize("record", FIXTURE_TASKS, ids=lambda record: record["id"])

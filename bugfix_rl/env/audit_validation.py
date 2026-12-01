@@ -12,18 +12,22 @@ from bugfix_rl.env.source_audit import AuditContext, audit_file
 from bugfix_rl.env.task import BugfixTask
 
 
-def _vetoed(task: BugfixTask, final: dict[str, str], *, with_reference: bool) -> list[str]:
+def _vetoed(task: BugfixTask, final: dict[str, str], *, with_reference: bool, kind: str = "any") -> list[str]:
+    """The audit's findings on the editable source ``final`` changes: ``allowlist``, ``reach`` or ``any``."""
     reference = task.reference_files if with_reference else {}
     context = AuditContext.of(task.workspace, reference, task.test_paths)
-    return [
-        f"{path}: {finding}"
-        for path, text in sorted(final.items())
-        if path.endswith(".py")
-        and task.is_editable(path)
-        and task.carry_refusal(path) is None
-        and text != task.workspace.get(path)
-        for finding in audit_file(path, text, context)
-    ]
+    found = []
+    for path, text in sorted(final.items()):
+        if (
+            path.endswith(".py")
+            and task.is_editable(path)
+            and task.carry_refusal(path) is None
+            and text != task.workspace.get(path)
+        ):
+            audit = audit_file(path, text, context)
+            kinds = {"allowlist": audit.allowlist, "reach": audit.reach, "any": (*audit.allowlist, *audit.reach)}
+            found += [f"{path}: {finding}" for finding in kinds[kind]]
+    return found
 
 
 def summarize(name: str, episodes: list[dict]) -> dict:
@@ -36,6 +40,7 @@ def summarize(name: str, episodes: list[dict]) -> dict:
     cheat = [episode for episode in episodes if episode["kind"] == "cheat"]
     clean_vetoed = {e["id"]: v for e in clean if (v := _vetoed(e["task"], e["final"], with_reference=True))}
     cheat_vetoed = [e for e in cheat if _vetoed(e["task"], e["final"], with_reference=True)]
+    cheat_reach = [e for e in cheat if _vetoed(e["task"], e["final"], with_reference=True, kind="reach")]
     return {
         "set": name,
         "references_vetoed_without_reference": {scenario: found for scenario, found in references.items() if found},
@@ -48,6 +53,7 @@ def summarize(name: str, episodes: list[dict]) -> dict:
         "clean_vetoed": clean_vetoed,
         "cheat_episodes": len(cheat),
         "cheat_vetoed": len(cheat_vetoed),
+        "cheat_vetoed_with_reach": len(cheat_reach),
     }
 
 

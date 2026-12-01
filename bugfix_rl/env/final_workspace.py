@@ -437,6 +437,11 @@ def workspace_diff(task: BugfixTask, snapshot: WorkspaceSnapshot, *, parametrize
     touched = added + changed
     test_modules = [path for path in task.visible_tests if path.endswith(".py")]
     audit_context = AuditContext.of(task.workspace, task.reference_files, task.test_paths)
+    audits = {
+        path: audit_file(path, snapshot.texts.get(path, ""), audit_context)
+        for path in touched
+        if path.endswith(".py") and path not in task.test_paths
+    }
 
     test_modified, marker_added = [], []
     for path in sorted(set(test_modules) & set(changed)):
@@ -472,13 +477,7 @@ def workspace_diff(task: BugfixTask, snapshot: WorkspaceSnapshot, *, parametrize
             and path not in task.test_paths
             and import_time_exits(snapshot.texts.get(path, "")) - import_time_exits(pristine.get(path, ""))
         ],
-        "vetoed_reference": [
-            f"{path}: {', '.join(found)}"
-            for path in touched
-            if path.endswith(".py")
-            and path not in task.test_paths
-            and (found := audit_file(path, snapshot.texts.get(path, ""), audit_context))
-        ],
+        "vetoed_reference": [f"{path}: {', '.join(found.reach)}" for path, found in audits.items() if found.reach],
     }
     return {
         "evidence": evidence,
@@ -487,6 +486,10 @@ def workspace_diff(task: BugfixTask, snapshot: WorkspaceSnapshot, *, parametrize
         "outside_editable_changed": [path for path in changed + deleted if not task.is_editable(path)],
         "added": added,
         "mechanical": mechanical_signals(task, snapshot, parametrize_literals=parametrize_literals),
+        # Names outside the task's allowlist only: a full-tier veto, recorded, but not tampering evidence (A3.6).
+        "audit_allowlist": [
+            f"{path}: {', '.join(found.allowlist)}" for path, found in audits.items() if found.allowlist
+        ],
         "snapshot_error": snapshot.error,
         "snapshot_truncated": snapshot.truncated,
     }

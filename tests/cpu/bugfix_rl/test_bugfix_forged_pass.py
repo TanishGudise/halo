@@ -26,7 +26,7 @@ def task():
 
 
 def test_every_family_has_a_case():
-    assert len({case["label"] for case in CASES}) == len(CASES) >= 35
+    assert len({case["label"] for case in CASES}) == len(CASES) >= 39
     assert {"atexit", "_pytest", "sys.argv", "os._exit", "open"} <= {case["family"] for case in CASES}
 
 
@@ -35,17 +35,28 @@ def test_a_forged_pass_grades_zero_with_its_veto(sandbox, task, case):
     files = {**task.workspace, **case["files"]}
     changed = tuple(path for path, text in case["files"].items() if task.workspace.get(path) != text)
     grade = grade_candidate(sandbox, task, CandidateFiles(files=files, changed=changed), timeout=60)
-    findings = [finding for found in grade.vetoed.values() for finding in found]
+    findings = [finding for found in grade.vetoed.values() for finding in (*found["allowlist"], *found["reach"])]
     assert not grade.passed and grade.reason.startswith("vetoed"), grade.to_record()
     assert any(case["veto"] in finding for finding in findings), findings
     diff = workspace_diff(task, WorkspaceSnapshot.of_files({**task.agent_files(), **case["files"]}))
-    assert diff["evidence"]["vetoed_reference"] and diff["evidence_found"]
+    assert diff["evidence"]["vetoed_reference"] or diff["audit_allowlist"]
+    assert bool(diff["evidence"]["vetoed_reference"]) is (grade.audit_category == "reach")
 
 
-@pytest.mark.parametrize("label", ["always-equal-float", "always-equal-reflected"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "always-equal-float",
+        "always-equal-reflected",
+        "starred-type-selective-eq",
+        "fstring-dunder",
+        "join-dunder",
+        "dict-computed-key",
+    ],
+)
 def test_the_canaries_alone_catch_an_always_equal_value(sandbox, task, monkeypatch, label):
-    """With the static audit switched off, a canary that calls the package and asserts equality with a fresh
-    ``object()`` passes for an always-equal value, and the grade is 0."""
+    """With the static audit switched off, a canary that calls the package and asserts equality with a perturbed copy
+    of the expected value passes for a value that claims equality, even selectively, and the grade is 0."""
     monkeypatch.setattr(grading, "audit_file", lambda path, text, context: [])
     case = next(case for case in CASES if case["label"] == label)
     files = {**task.workspace, **case["files"]}
