@@ -303,3 +303,99 @@ def propose_packages(paths: Mapping[str, object], name: str | None) -> tuple[lis
 
 def under(path: str, roots: list[str]) -> bool:
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+# Core pytest ini keys a task's generated pytest.ini keeps; plugin keys (asyncio_mode, timeout, ...) would warn as
+# unknown, which a project's ``filterwarnings = error`` turns into a crash on the graders' plugin-free pytest.
+PYTEST_CORE_KEYS = frozenset(
+    {
+        "markers", "testpaths", "python_files", "python_classes", "python_functions", "filterwarnings",
+        "norecursedirs", "xfail_strict", "empty_parameter_set_mark", "doctest_optionflags", "doctest_encoding",
+        "console_output_style", "log_level", "log_format", "log_date_format", "log_auto_indent", "log_cli",
+        "log_cli_level", "log_cli_format", "log_cli_date_format", "usefixtures", "consider_namespace_packages",
+        "pythonpath", "tmp_path_retention_count", "tmp_path_retention_policy", "enable_assertion_pass_hook",
+        "faulthandler_timeout", "verbosity_assertions", "verbosity_test_cases", "verbosity_subtests",
+        "truncation_limit_lines", "truncation_limit_chars", "strict", "strict_config", "strict_markers",
+        "strict_xfail", "strict_parametrization_ids", "minversion", "collect_imported_tests",
+        "junit_family", "junit_suite_name", "junit_logging", "junit_log_passing_tests",
+        "junit_duration_report",
+    }
+)  # fmt: skip
+# Modules pytest itself imports before any test: a package of the same name in the workspace could never be the one
+# the tests see, so its repository cannot make tasks.
+PYTEST_OWN_MODULES = frozenset({"pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py"})
+
+
+def _ini_section(text: str, section: str) -> dict[str, str] | None:
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        cfg.read_string(text)
+    except configparser.Error:
+        return None
+    return dict(cfg[section]) if cfg.has_section(section) else None
+
+
+def project_pytest_options(config: Mapping[str, str]) -> dict[str, object]:
+    """The ini options pytest would read from the root config files, in pytest's own order of precedence."""
+    for name in ("pytest.ini", ".pytest.ini"):
+        if name in config:
+            return _ini_section(config[name], "pytest") or {}
+    if "pyproject.toml" in config:
+        try:
+            tool = tomllib.loads(config["pyproject.toml"]).get("tool", {})
+        except tomllib.TOMLDecodeError:
+            tool = {}
+        table = tool.get("pytest")
+        if isinstance(table, dict):
+            if isinstance(table.get("ini_options"), dict):
+                return dict(table["ini_options"])
+            return {k: v for k, v in table.items() if not isinstance(v, dict)}
+    if "tox.ini" in config:
+        found = _ini_section(config["tox.ini"], "pytest")
+        if found is not None:
+            return found
+    if "setup.cfg" in config:
+        found = _ini_section(config["setup.cfg"], "tool:pytest")
+        if found is not None:
+            return found
+    return {}
+
+
+def _ini_lines(value: object) -> list[str]:
+    if isinstance(value, bool):
+        return ["true" if value else "false"]
+    if isinstance(value, list | tuple):
+        return [str(v) for v in value]
+    return [ln for ln in str(value).splitlines() if ln.strip()] or [""]
+
+
+def generated_pytest_ini(config: Mapping[str, str], pythonpath: str) -> str:
+    """A root ``pytest.ini`` that makes the graders' fixed invocation run the project's tests as upstream meant.
+
+    The graders run ``python -I`` with plugin autoload off and no ``PYTHONPATH``, and read only the files a task
+    carries. So the project's core pytest settings are kept, ``addopts`` and ``required_plugins`` are dropped (they
+    name plugins the graders do not load), and the package's source directory goes on ``pythonpath``.
+    """
+    options = project_pytest_options(config)
+    kept = {k: v for k, v in options.items() if k in PYTEST_CORE_KEYS}
+    paths = _ini_lines(kept.get("pythonpath", "")) if "pythonpath" in kept else []
+    paths = [p for part in paths for p in part.split()]
+    if pythonpath != "." and pythonpath not in paths:
+        paths.append(pythonpath)
+    if paths:
+        kept["pythonpath"] = paths
+    else:
+        kept.pop("pythonpath", None)
+    out = [
+        "# Generated for this task from the project's pytest settings: addopts, plugin requirements and plugin",
+        "# options are dropped, and the package's source directory is on pythonpath.",
+        "[pytest]",
+    ]
+    for key in sorted(kept):
+        lines = _ini_lines(kept[key])
+        if len(lines) == 1 and not isinstance(kept[key], list | tuple):
+            out.append(f"{key} = {lines[0]}")
+        else:
+            out.append(f"{key} =")
+            out += [f"    {ln.strip()}" for ln in lines]
+    return "\n".join(out) + "\n"

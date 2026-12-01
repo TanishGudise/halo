@@ -30,7 +30,6 @@ _PROMPT_BOILERPLATE = (
     "Reproduce with:",
     "Output (truncated):",
     "```",
-    "-p no:cacheprovider -o addopts= -o required_plugins= --rootdir=.",
     "python -m pytest",
     "= FAILURES =",
 )

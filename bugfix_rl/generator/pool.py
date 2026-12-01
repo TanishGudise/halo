@@ -85,6 +85,8 @@ def screen_one(repo_name: str, override: dict, cache: Path, since: dt.date, unti
         row["reject"] = "runtime dependencies: " + ", ".join(row["deps"])
     elif not pkgs:
         row["reject"] = "package layout not recognized"
+    elif {p.split("/")[-1].removesuffix(".py") for p in pkgs} & project.PYTEST_OWN_MODULES:
+        row["reject"] = "package shares a name with a module pytest imports"
     elif size > PACKAGE_BYTES_MAX or nfiles > PACKAGE_FILES_MAX:
         row["reject"] = "package tree over the workspace budget"
     cands, skipped = find_candidates(repo, repo_name, pkgs, since, until) if pkgs else ([], {})

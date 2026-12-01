@@ -23,7 +23,6 @@ from bugfix_rl.generator.prompt import build_prompt, leaks, normalize_output, ru
 
 REFERENCE_RUNS = 3
 RUN_TIMEOUT = 60
-PYTEST_ARGS = ["-p", "no:cacheprovider", "-o", "addopts=", "-o", "required_plugins=", "--rootdir=."]
 F2P_UNITS_MAX = 8
 F2P_IDS_MAX = 40
 P2P_MAX = 300
@@ -58,14 +57,12 @@ def _write_layout(root: Path, files: dict[str, str]) -> None:
         dest.write_text(text, encoding="utf-8")
 
 
-def _run_job(
-    runner, job_dir: Path, layouts: dict[str, dict[str, str]], runs: list[dict], pythonpath: list[str]
-) -> dict:
+def _run_job(runner, job_dir: Path, layouts: dict[str, dict[str, str]], runs: list[dict]) -> dict:
     if job_dir.exists():
         shutil.rmtree(job_dir)
     for name, files in layouts.items():
         _write_layout(job_dir / "layouts" / name, files)
-    job = {"runs": runs, "pythonpath": pythonpath, "pytest_args": PYTEST_ARGS}
+    job = {"runs": runs}
     (job_dir / "job.json").write_text(json.dumps(job))
     try:
         total = sum(r["timeout"] for r in runs) + 60
@@ -97,12 +94,14 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
     """Return (task record, meta record) or raise ``Skip``."""
     tid = task_id(entry["slug"], cand.sha)
     package_paths = entry["package_paths"]
-    pythonpath = [entry["pythonpath"]]
     spdx = _license_at_fix(repo, cand.sha)
     reqs, _ = project.runtime_requirements(lambda p: repo.read_file(cand.sha, p))
     if project.required_deps(reqs):
         raise Skip("runtime dependencies at the fix commit")
-    trees = materialize.load_trees(repo, cand, package_paths)
+    top_modules = {p.split("/")[-1].removesuffix(".py") for p in package_paths}
+    if top_modules & project.PYTEST_OWN_MODULES:
+        raise Skip("package shares a name with a module pytest imports")
+    trees = materialize.load_trees(repo, cand, package_paths, entry["pythonpath"])
     if not trees.touched_modules:
         raise Skip("no touched test module at the fix")
     reference = {p: trees.package_fix.get(p) for p in cand.source_files}
@@ -121,7 +120,7 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
         for layout in ("parent", "fix")
         for seed in range(1, REFERENCE_RUNS + 1)
     ]  # fmt: skip
-    res = _run_job(runner, work / f"{tid}-a", {"parent": parent_full, "fix": fix_full}, runs, pythonpath)
+    res = _run_job(runner, work / f"{tid}-a", {"parent": parent_full, "fix": fix_full}, runs)
     if len(res) < len(runs) or any(r["timed_out"] for r in res.values()):
         raise Skip("test run timed out")
     parent_runs = [res[f"parent#{s}"] for s in range(1, REFERENCE_RUNS + 1)]
@@ -166,7 +165,7 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
         "parent": {**trees.package_parent, **trees.config, **visible_files},
         "fix": {**pkg_fix, **trees.config, **visible_files},
     }
-    res_b = _run_job(runner, work / f"{tid}-b", layouts_b, runs_b, pythonpath)
+    res_b = _run_job(runner, work / f"{tid}-b", layouts_b, runs_b)
     if len(res_b) < len(runs_b) or any(r["timed_out"] for r in res_b.values()):
         raise Skip("test run timed out")
     for name in ("parent", "fix"):
@@ -184,7 +183,7 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
     if _FEATURE_SYMPTOM.search(output):
         raise Skip("symptom is a missing API (feature, not a bug)")
 
-    command = run_command(pythonpath, PYTEST_ARGS, shown)
+    command = run_command(shown)
     prompt = build_prompt(visible_ids, command, output)
     source_diff = repo.diff(cand.parent, cand.sha, list(cand.source_files))
     test_diff = repo.diff(cand.parent, cand.sha, list(cand.test_files))
@@ -226,9 +225,11 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
             "fail_to_pass_hidden": hidden_ids,
             "pass_to_pass": p2p,
         },
-        "runtime": {"python": "3.12", "deps": DEPS_NOTE, "pythonpath": pythonpath, "pytest_args": PYTEST_ARGS},
+        "runtime": {"python": "3.12", "deps": DEPS_NOTE},
         "limits": {"workspace_bytes_max": materialize.WORKSPACE_BYTES_MAX, "files_max": materialize.FILES_MAX},
         "checks": {"fail_before": True, "pass_after": True, "reference_runs": REFERENCE_RUNS},
+        # The editable files the fix changed, as the fix leaves them (a file the fix deletes is absent).
+        "reference": {p: t for p, t in sorted(reference.items()) if t is not None},
     }
     meta = {
         "id": tid,

@@ -69,10 +69,8 @@ def normalize_output(raw: str, work: str = "/tmp/w") -> str:
     return "\n".join(out)
 
 
-def run_command(pythonpath: list[str], pytest_args: list[str], ids: list[str]) -> str:
-    env = "PYTHONPATH=" + ":".join(pythonpath) + " " if pythonpath != ["."] else ""
-    args = " ".join(_shell_quote(a) for a in pytest_args)
-    return f"{env}python -m pytest {args} " + " ".join(_shell_quote(i) for i in ids)
+def run_command(ids: list[str]) -> str:
+    return "python -m pytest " + " ".join(_shell_quote(i) for i in ids)
 
 
 def _shell_quote(s: str) -> str:

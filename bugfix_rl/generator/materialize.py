@@ -101,7 +101,7 @@ def support_paths(fix_tree: dict, touched: list[str], only_py: bool) -> list[str
     return sorted(chosen)
 
 
-def load_trees(repo: Repo, cand: Candidate, package_paths: list[str]) -> Trees:
+def load_trees(repo: Repo, cand: Candidate, package_paths: list[str], pythonpath: str = ".") -> Trees:
     parent_tree, fix_tree = repo.ls_tree(cand.parent), repo.ls_tree(cand.sha)
     pkg_parent = [p for p in parent_tree if project.under(p, package_paths) and not project.in_test_dir(p)]
     if not pkg_parent:
@@ -116,6 +116,9 @@ def load_trees(repo: Repo, cand: Candidate, package_paths: list[str]) -> Trees:
         # Written by the build backend from git tags in a real install; a fixed stub stands in for it.
         package_parent[vfile] = package_fix[vfile] = project.VERSION_STUB
         synthesized.append(vfile)
+    # The graders' fixed pytest invocation reads only the task's files; this makes it run the project's tests.
+    config["pytest.ini"] = project.generated_pytest_ini(config, pythonpath)
+    synthesized.append("pytest.ini")
     for p in cand.source_files:
         if p in fix_tree and p not in package_fix:
             raise Skip("source file is not UTF-8 text")

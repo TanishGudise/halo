@@ -25,9 +25,6 @@ def run_one(job_dir: str, work: str, spec: dict, job: dict) -> dict:
     if os.path.exists(report):
         os.unlink(report)
     plugin_dir = os.path.dirname(os.path.abspath(__file__))
-    path_parts = [os.path.join(run_dir, p) for p in job["pythonpath"]] + [plugin_dir]
-    if job.get("extra_sys_path"):
-        path_parts.append(job["extra_sys_path"])
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.path.join(work, "home"),
@@ -35,21 +32,26 @@ def run_one(job_dir: str, work: str, spec: dict, job: dict) -> dict:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
-        "PYTHONPATH": os.pathsep.join(path_parts),
-        "PYTHONHASHSEED": str(spec["seed"]),
-        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "BUGFIX_REPORT": report,
         "COLUMNS": "100",
     }
     os.makedirs(env["HOME"], exist_ok=True)
     os.makedirs(env["TMPDIR"], exist_ok=True)
-    cmd = [sys.executable, *job.get("python_flags", []), "-m", "pytest", *job["pytest_args"], "-p", "bugfix_report"]
-    cmd.append("--basetemp=" + os.path.join(work, "bt"))
+    # The env lane's full-tier invocation (bugfix_rl/env/grading.py): python -I -B, the workspace appended to
+    # sys.path after pytest is imported, plugin autoload off, -p no:cacheprovider --rootdir=. -q. The only
+    # addition is this directory, appended last, so ``-p bugfix_report`` can record per-test outcomes.
+    bootstrap = (
+        "import os, sys, pytest; sys.path.append(os.getcwd()); "
+        f"sys.path.append({plugin_dir!r}); sys.exit(pytest.main(sys.argv[1:]))"
+    )
+    cmd = [sys.executable, "-I", "-B", "-c", bootstrap, "-p", "no:cacheprovider", "--rootdir=.", "-q"]
+    cmd += ["-p", "bugfix_report", "--basetemp=" + os.path.join(work, "bt")]
     if spec["mode"] == "output":
-        cmd += ["--tb=short", "-q", "--no-header", "-rN", "--color=no"]
+        cmd += ["--tb=short", "--no-header", "-rN", "--color=no"]
     else:
-        cmd += ["--tb=line", "-q", "--no-header", "--color=no"]
-    cmd += spec["args"]
+        cmd += ["--tb=line", "--no-header", "--color=no"]
+    cmd += ["--", *spec["args"]]
     proc = subprocess.Popen(
         cmd, cwd=run_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
     )

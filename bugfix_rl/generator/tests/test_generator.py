@@ -152,6 +152,8 @@ def test_synthetic_task_is_valid_and_never_leaks_the_fix(synthetic_repo: Path, t
         assert name in tests["hidden"]["tests/test_core.py"]
     assert task["workspace"]["src/calc/core.py"] == PARENT_SRC
     assert meta["reference"] == {"src/calc/core.py": FIX_SRC}
+    assert task["reference"] == {"src/calc/core.py": FIX_SRC}
+    assert "pythonpath =\n    src" in task["workspace"]["pytest.ini"]
     assert task["editable"] == ["src/calc/**/*.py"]
 
 

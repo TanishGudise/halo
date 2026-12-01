@@ -3,13 +3,12 @@
 ``docker``: one throwaway container per job (``--network none``, read-only root, tmpfs work dir, no
 capabilities, unprivileged user, CPU / memory / pid limits) from ``runner.Dockerfile``.
 ``bwrap``: a bubblewrap jail on Linux (the Halo image ships ``bwrap``) with every namespace unshared, no
-network, only the interpreter's system directories bound read-only, and a site directory holding pytest and
-its dependencies alone, so the run sees the standard library and pytest as in the docker image.
+network, and only the interpreter's system directories bound read-only; the run uses this interpreter and
+its installed pytest, as the env lane's bubblewrap grader does.
 ``local``: no isolation at all; refused unless the caller passes ``--unsandboxed``.
 """
 
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -22,7 +21,6 @@ HERE = Path(__file__).resolve().parent
 SANDBOX_SRC = HERE / "sandbox"
 DOCKERFILE = HERE / "runner.Dockerfile"
 DOCKER_IMAGE = "bugfix-rl-runner:1"
-PYTEST_MODULES = ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py")
 
 
 class RunnerError(RuntimeError):
@@ -56,26 +54,6 @@ def _run_group(cmd: list[str], timeout: float, on_timeout=None) -> bytes:
     if proc.returncode != 0 and not out:
         raise RunnerError(f"sandbox exited {proc.returncode}: {err.decode('utf-8', errors='replace')[-500:]}")
     return out
-
-
-def shadow_site(cache: Path) -> Path:
-    """A directory of symlinks to pytest and its dependencies only, for ``python -S`` runs."""
-    site = cache / f"shadow-site-py{sys.version_info.major}{sys.version_info.minor}"
-    if site.exists():
-        return site
-    tmp = site.with_name(site.name + f".{os.getpid()}")
-    tmp.mkdir(parents=True)
-    for mod in PYTEST_MODULES:
-        spec = importlib.util.find_spec(mod)
-        if spec is None or spec.origin is None:
-            if mod == "py":
-                continue
-            raise RunnerError(f"{mod} is not importable here; the sandbox needs pytest and its dependencies")
-        origin = Path(spec.origin)
-        target = origin.parent if origin.name == "__init__.py" else origin
-        (tmp / target.name).symlink_to(target)
-    tmp.rename(site)
-    return site
 
 
 class DockerRunner:
@@ -129,7 +107,6 @@ class BwrapRunner:
             raise RunnerError("bwrap not found")
         if sys.version_info[:2] != (3, 12):
             raise RunnerError("the bwrap runner uses this interpreter, which must be CPython 3.12")
-        self.site = shadow_site(cache)
         probe = subprocess.run([*self._prefix(Path("/nonexistent")), "true"], capture_output=True, check=False)
         if probe.returncode != 0:
             raise RunnerError("bwrap cannot create a jail here: " + probe.stderr.decode(errors="replace")[-300:])
@@ -140,10 +117,7 @@ class BwrapRunner:
             cmd += ["--ro-bind-try", p, p]
         prefix = Path(sys.base_prefix)
         cmd += ["--ro-bind-try", str(prefix), str(prefix)]
-        for link in self.site.iterdir():
-            real = str(link.resolve())
-            cmd += ["--ro-bind-try", real, real]
-        cmd += ["--ro-bind", str(self.site), "/pysite", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        cmd += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
         if job_dir.exists():
             cmd += ["--ro-bind", str(job_dir), "/job"]
         return [*cmd, "--chdir", "/tmp"]
@@ -153,8 +127,7 @@ class BwrapRunner:
 
     def run(self, job_dir: Path, timeout: float) -> dict:
         stage_runner(job_dir)
-        _set_job_python(job_dir, "/pysite")
-        cmd = [*self._prefix(job_dir), sys.executable, "-S", "-s", "/job/_runner/job.py", "/job", "/tmp/w"]
+        cmd = [*self._prefix(job_dir), sys.executable, "/job/_runner/job.py", "/job", "/tmp/w"]
         return _parse(_run_group(cmd, timeout))
 
 
@@ -166,7 +139,6 @@ class LocalRunner:
     def __init__(self, cache: Path):
         if sys.version_info[:2] != (3, 12):
             raise RunnerError("the local runner uses this interpreter, which must be CPython 3.12")
-        self.site = shadow_site(cache)
         self.cache = cache
 
     def describe(self) -> dict:
@@ -174,21 +146,12 @@ class LocalRunner:
 
     def run(self, job_dir: Path, timeout: float) -> dict:
         stage_runner(job_dir)
-        _set_job_python(job_dir, str(self.site))
         work = job_dir.parent / (job_dir.name + ".work")
-        cmd = [sys.executable, "-S", "-s", str(job_dir / "_runner" / "job.py"), str(job_dir), str(work)]
+        cmd = [sys.executable, str(job_dir / "_runner" / "job.py"), str(job_dir), str(work)]
         try:
             return _parse(_run_group(cmd, timeout))
         finally:
             shutil.rmtree(work, ignore_errors=True)
-
-
-def _set_job_python(job_dir: Path, site: str) -> None:
-    spec_path = job_dir / "job.json"
-    job = json.loads(spec_path.read_text())
-    job["python_flags"] = ["-S", "-s"]
-    job["extra_sys_path"] = site
-    spec_path.write_text(json.dumps(job))
 
 
 def make_runner(kind: str, cache: Path, unsandboxed: bool):
