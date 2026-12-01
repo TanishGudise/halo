@@ -8,6 +8,7 @@ its installed pytest, as the env lane's bubblewrap grader does.
 ``local``: no isolation at all; refused unless the caller passes ``--unsandboxed``.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -93,7 +94,8 @@ class DockerRunner:
         ]  # fmt: skip
 
         def kill():
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False, timeout=60)
 
         return _parse(_run_group(cmd, timeout, kill))
 
