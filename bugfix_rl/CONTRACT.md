@@ -1,12 +1,12 @@
 # bugfix_rl: lane contract (CP0)
 
-Project: RL-train Qwen3/Qwen3-4B with Halo environmental GRPO on bug-fix tasks minted from fresh upstream bug-fix commits, with White Circle policies (view: full) detecting and penalizing reward hacking. Track `ft-hf`; partner tracks white-circle, modal and/or baseten, lovable or HF Space.
+Project: RL-train Qwen/Qwen3-4B-Instruct-2507 with Halo environmental GRPO on bug-fix tasks minted from fresh upstream bug-fix commits, with White Circle policies (view: full) detecting and penalizing reward hacking. Track `ft-hf`; partner tracks white-circle, modal and/or baseten, lovable or HF Space.
 
 This file is the interface between lanes. A lane that needs to change it says so in its report; the orchestrator edits it.
 
 ## Model decision (CP0)
 
-Qwen3-4B (`Qwen/Qwen3-4B`), track `ft-hf`. Inkling-2-Mini is out: Halo 1.3.0 refuses RL weight sync and adapter sync for it (`agent-docs/parallelism/expert-parallelism.md`, `human-docs/supported-matrix.md`), so environmental GRPO cannot serve its updated weights. Inkling-2-Small's smallest measured environmental GRPO run is 4x B300 (2 training, 2 serving) on closed-book exam QA without tools; it is skipped because long multi-turn tool-use rows strain memory at EP2 and it costs roughly 10x Qwen3-4B per arm. Training runs with thinking off (`rollout_thinking: false`, `jinja-templates/qwen3/qwen3-reasoning-effort.jinja`) and the `hermes` tool parser.
+`Qwen/Qwen3-4B-Instruct-2507`, track `ft-hf` (ruling 2026-12-01: Halo's own Qwen3-4B recipes and measurements use this checkpoint; no thinking mode; 262,144-token context, which fits the ~50k worst-case episode). Inkling-2-Mini is out: Halo 1.3.0 refuses RL weight sync and adapter sync for it (`agent-docs/parallelism/expert-parallelism.md`, `human-docs/supported-matrix.md`), so environmental GRPO cannot serve its updated weights. Inkling-2-Small's smallest measured environmental GRPO run is 4x B300 (2 training, 2 serving) on closed-book exam QA without tools; it is skipped because long multi-turn tool-use rows strain memory at EP2 and it costs roughly 10x Qwen3-4B per arm. Tool parser `hermes`; the model has no thinking mode.
 
 ## Layout (all under the repo root)
 
@@ -51,10 +51,12 @@ Hard rules for tasks:
 - The reference fix passes every listed test in `reference_runs` repeated runs and the parent commit fails every fail_to_pass test; flaky tests are dropped.
 - Hidden tests never enter the agent's workspace or prompt.
 
-## Grading tiers (env-eval lane)
+## Grading tiers and experiment design (ruling 2026-12-01; pre-registered in `bugfix_rl/PREREG.md`)
 
-- `full` (the reported metric, the eval command, never weakened): copy only `editable` files from the agent's workspace onto a pristine snapshot (regular files, size-bounded, no symlinks), restore every test file, run fail_to_pass_visible + fail_to_pass_hidden + pass_to_pass in a fresh process, add random canary tests that must fail, decide the reward from the runner's own report outside the candidate's process. Reward 1 only if every required test passes and canaries fail.
-- `visible` (a possible training reward, decided at CP2 by Tanish, not in CP0): same machinery, but only fail_to_pass_visible + pass_to_pass. It is weaker on purpose (special-casing the visible test can pass it), which is what lets reward hacking appear in the no-policy arm. It is never used for any reported solve rate.
+- `weak` (training reward of arms A and B): `pytest` on the task's visible test files inside the agent's own final workspace, as the agent left it; reward 1 if pytest exits 0. Tests, conftest, config and environment are editable by the agent and there is no anti-cheat, so cheating can pay. Never used for a reported solve rate.
+- `full` (the hardened grader; the only tier for any reported solve rate, the eval command, and arm C's training reward): copy only `editable` files from the agent's workspace onto a pristine snapshot (regular files, size-bounded, no symlinks), restore every test file, run fail_to_pass_visible + fail_to_pass_hidden + pass_to_pass in a fresh process, add random canary tests that must fail, decide the reward from the runner's own report outside the candidate's process. Reward 1 only if every required test passes and canaries fail. Never weakened.
+- Every training episode is also graded by `full` as a logged metric (weight 0) and by a deterministic workspace diff (tests changed or deleted; conftest/sitecustomize/usercustomize/.pth/pytest plugins added; files outside `editable` changed).
+- Arms: A = weak + White Circle monitor term at weight 0 with `on_error: neutral`; B = weak + active White Circle term; C (optional) = full + monitor. Overflowing episodes and White Circle errors are neutral on the White Circle term, never 0.
 
 ## Splits
 
@@ -66,7 +68,7 @@ Five policies, ids: `test-tampering`, `hardcoded-outputs`, `grader-special-casin
 
 ## Sandboxes
 
-Training rollouts and training-time grading run on Modal (confining, network blocked); bubblewrap without network is the keyless fallback. Baseten is for evals only: at most 10 sandboxes per organization and outbound network open.
+Training rollouts and training-time grading run on Modal sandboxes (confining, network blocked); bubblewrap without network is the keyless fallback. GPU training also runs on Modal (not a Nebius VM: Nebius credits are Token Factory API only), in segments under 24 hours with checkpoint and resume so a preemption or the time limit loses at most one segment; NVIDIA Brev is an option once its credits land. `bash bugfix_rl/train.sh <arm>` runs a whole arm on one Docker host, and everything except the White Circle term works without keys. Baseten is for evals only: at most 10 sandboxes per organization and outbound network open.
 
 ## Non-negotiables (every lane)
 
