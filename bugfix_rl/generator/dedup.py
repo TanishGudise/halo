@@ -80,9 +80,9 @@ class Item:
 
 
 def items_from_jsonl(tasks: Path, meta: Path, split: str) -> list[Item]:
-    metas = {m["id"]: m for m in map(json.loads, meta.read_text().splitlines())}
+    metas = {m["id"]: m for m in map(json.loads, filter(None, meta.read_text().split("\n")))}
     out = []
-    for t in map(json.loads, tasks.read_text().splitlines()):
+    for t in map(json.loads, filter(None, tasks.read_text().split("\n"))):
         m = metas[t["id"]]
         out.append(Item(t["id"], split, t["prompt"], m["source_diff"], m["test_diff"]))
     return out

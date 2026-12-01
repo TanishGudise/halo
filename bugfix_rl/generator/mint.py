@@ -165,10 +165,10 @@ def mint(
     out.mkdir(parents=True, exist_ok=True)
     with (out / "tasks.jsonl").open("w") as fh:
         for task, _ in accepted:
-            fh.write(json.dumps(task, sort_keys=False, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(task) + "\n")
     with (out / "meta.jsonl").open("w") as fh:
         for _, meta in accepted:
-            fh.write(json.dumps(meta, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(meta) + "\n")
     report = {
         "window": {
             "since": since.isoformat(),

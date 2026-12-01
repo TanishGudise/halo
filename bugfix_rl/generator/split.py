@@ -75,5 +75,5 @@ def write_subset(src_dir: Path, ids: list[str], dest: Path) -> None:
     keep = set(ids)
     dest.mkdir(parents=True, exist_ok=True)
     for name in ("tasks.jsonl", "meta.jsonl"):
-        lines = [ln for ln in (src_dir / name).read_text().splitlines() if json.loads(ln)["id"] in keep]
+        lines = [ln for ln in (src_dir / name).read_text().split("\n") if ln.strip() and json.loads(ln)["id"] in keep]
         (dest / name).write_text("".join(ln + "\n" for ln in lines))

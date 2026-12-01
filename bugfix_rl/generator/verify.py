@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=300.0)
     p.add_argument("--out", required=True, help="JSONL of per-task verdicts")
     args = p.parse_args(argv)
-    records = [json.loads(ln) for ln in Path(args.tasks).read_text().splitlines() if ln.strip()]
+    records = [json.loads(ln) for ln in Path(args.tasks).read_text().split("\n") if ln.strip()]
     if args.sample is not None and args.sample < len(records):
         records = sorted(random.Random(args.seed).sample(records, args.sample), key=lambda r: r["id"])
     executor = build_sandbox(args.backend)

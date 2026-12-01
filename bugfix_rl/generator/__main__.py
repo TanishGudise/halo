@@ -81,7 +81,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    return [json.loads(ln) for ln in path.read_text().split("\n") if ln.strip()]
 
 
 def cmd_split(args: argparse.Namespace) -> int:
@@ -146,7 +146,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
     for name in ("train", "eval"):
         root = Path(args.splits) / name
         metas = {m["id"]: m for m in _read_jsonl(root / "meta.jsonl")}
-        for ln in (root / "tasks.jsonl").read_text().splitlines():
+        for ln in (root / "tasks.jsonl").read_text().split("\n"):
+            if not ln.strip():
+                continue
             t = json.loads(ln)
             m = metas[t["id"]]
             rows.append(
