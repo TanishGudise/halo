@@ -46,6 +46,7 @@ def choose_split(tasks: list[dict], cut: dt.date, eval_target: int, eval_max: in
         "eval_ids": evals,
         "latest_train_fix": max((by_id[i]["source"]["committed_at"] for i in train), default=None),
         "earliest_eval_fix": min((by_id[i]["source"]["committed_at"] for i in evals), default=None),
+        "latest_eval_fix": max((by_id[i]["source"]["committed_at"] for i in evals), default=None),
         "dropped": {
             "eval_repo_before_cut": dropped_eval_repo_before_cut,
             "train_repo_after_cut": dropped_train_repo_after_cut,

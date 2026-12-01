@@ -50,9 +50,10 @@ def cmd_mint(args: argparse.Namespace) -> int:
     cache = Path(args.cache).resolve()
     newer_than = None
     if args.newer_than_split:
-        latest = json.loads(Path(args.newer_than_split).read_text())["latest_train_fix"]
+        doc = json.loads(Path(args.newer_than_split).read_text())
+        latest = max(d for d in (doc["latest_train_fix"], doc.get("latest_eval_fix")) if d)
         newer_than = dt.datetime.fromisoformat(latest.replace("Z", "+00:00"))
-        log.info("fresh items: only fixes after the latest train fix, %s", latest)
+        log.info("fresh items: only fixes after the latest train and eval fix, %s", latest)
     try:
         runner = make_runner(args.runner, cache, args.unsandboxed)
     except RunnerError as exc:
@@ -187,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument(
         "--newer-than-split",
         default=None,
-        help="split file (bugfix_rl/data/split.json): keep only fixes strictly after its latest train fix",
+        help="split file (bugfix_rl/data/split.json): keep only fixes strictly after its latest train and eval fix",
     )
     sm.set_defaults(func=cmd_mint)
 
