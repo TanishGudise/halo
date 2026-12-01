@@ -142,3 +142,7 @@ def test_a_lost_episode_is_rerun_once_then_scored_zero(monkeypatch, tasks_file):
     entry = summary["per_seed"][0]
     assert entry["rerun"] == 2 and entry["generation_errors"] == 1
     assert entry["solved"] == 2 and entry["scored"] == 3 and entry["solve_rate"] == pytest.approx(2 / 3)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

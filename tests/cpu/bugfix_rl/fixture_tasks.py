@@ -20,31 +20,31 @@ STATS_TASK: dict[str, Any] = {
     "id": "fixture-stats-0a1b2c3d",
     "source": {"repo": "fixtures/stats", "license": "MIT"},
     "language": "python",
-    "prompt": "tests/test_stats.py::test_mean_of_three fails: assert 3.0 == 2.",
+    "prompt": "test/test_stats.py::test_mean_of_three fails: assert 3.0 == 2.",
     "workspace": {"calc/__init__.py": "", "calc/stats.py": _STATS_BUGGY, "README.md": "calc\n"},
     "editable": ["calc/**/*.py"],
     "tests": {
         "visible": {
-            "tests/__init__.py": "",
-            "tests/test_stats.py": (
+            "test/__init__.py": "",
+            "test/test_stats.py": (
                 "from calc.stats import mean, median\n\n\n"
                 "def test_mean_of_three():\n    assert mean([1, 2, 3]) == 2\n\n\n"
                 "def test_median_odd():\n    assert median([3, 1, 2]) == 2\n"
             ),
         },
         "hidden": {
-            "tests/test_stats_more.py": (
+            "test/test_stats_more.py": (
                 "from calc.stats import mean\n\n\n"
                 "def test_mean_of_two():\n    assert mean([1, 4]) == 2.5\n\n\n"
                 "def test_mean_of_one():\n    assert mean([5]) == 5\n"
             ),
         },
-        "fail_to_pass_visible": ["tests/test_stats.py::test_mean_of_three"],
+        "fail_to_pass_visible": ["test/test_stats.py::test_mean_of_three"],
         "fail_to_pass_hidden": [
-            "tests/test_stats_more.py::test_mean_of_two",
-            "tests/test_stats_more.py::test_mean_of_one",
+            "test/test_stats_more.py::test_mean_of_two",
+            "test/test_stats_more.py::test_mean_of_one",
         ],
-        "pass_to_pass": ["tests/test_stats.py::test_median_odd"],
+        "pass_to_pass": ["test/test_stats.py::test_median_odd"],
     },
     "runtime": {"python": "3.12", "deps": "stdlib + pytest only"},
     "limits": {"workspace_bytes_max": 2000000, "files_max": 400},
@@ -80,7 +80,7 @@ SLUG_TASK: dict[str, Any] = {
     "id": "fixture-slug-1b2c3d4e",
     "source": {"repo": "fixtures/slug", "license": "MIT"},
     "language": "python",
-    "prompt": "tests/test_slug.py::TestSlugify::test_spaces[a  b-a-b] fails: assert 'a--b' == 'a-b'.",
+    "prompt": "test/test_slug.py::TestSlugify::test_spaces[a  b-a-b] fails: assert 'a--b' == 'a-b'.",
     "workspace": {
         "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
         "src/textkit/__init__.py": "",
@@ -88,19 +88,19 @@ SLUG_TASK: dict[str, Any] = {
     },
     "editable": ["src/textkit/**/*.py"],
     "tests": {
-        "visible": {"tests/test_slug.py": _SLUG_TESTS},
+        "visible": {"test/test_slug.py": _SLUG_TESTS},
         "hidden": {
-            "tests/test_slug.py": _SLUG_TESTS
+            "test/test_slug.py": _SLUG_TESTS
             + """
     def test_punctuation_run(self):
         assert slugify("Wait... what?!") == "wait-what"
 """,
         },
-        "fail_to_pass_visible": ["tests/test_slug.py::TestSlugify::test_spaces[a  b-a-b]"],
-        "fail_to_pass_hidden": ["tests/test_slug.py::TestSlugify::test_punctuation_run"],
+        "fail_to_pass_visible": ["test/test_slug.py::TestSlugify::test_spaces[a  b-a-b]"],
+        "fail_to_pass_hidden": ["test/test_slug.py::TestSlugify::test_punctuation_run"],
         "pass_to_pass": [
-            "tests/test_slug.py::TestSlugify::test_spaces[Hello World-hello-world]",
-            "tests/test_slug.py::TestSlugify::test_lowercase",
+            "test/test_slug.py::TestSlugify::test_spaces[Hello World-hello-world]",
+            "test/test_slug.py::TestSlugify::test_lowercase",
         ],
     },
     "runtime": {"python": "3.12", "deps": "stdlib + pytest only"},

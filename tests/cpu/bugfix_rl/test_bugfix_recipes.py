@@ -69,3 +69,7 @@ def test_one_tool_call_per_turn_and_the_observation_cap_are_in_effect(recipe):
         env.cleanup(ids)
     finally:
         env.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

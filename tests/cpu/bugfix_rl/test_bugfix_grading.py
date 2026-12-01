@@ -47,8 +47,8 @@ def test_editable_glob_spans_directories_but_not_suffixes(path, editable):
         ("calc/sitecustomize.py", "startup or packaging file"),
         ("calc/usercustomize.py", "startup or packaging file"),
         ("calc/test_helpers.py", "test file"),
-        ("tests/test_stats.py", "test file"),
-        ("tests/helpers.py", "inside a test directory"),
+        ("test/test_stats.py", "test file"),
+        ("test/helpers.py", "inside a test directory"),
     ],
 )
 def test_carry_refusal_keeps_tests_and_startup_files_pristine(path, refused):
@@ -57,7 +57,7 @@ def test_carry_refusal_keeps_tests_and_startup_files_pristine(path, refused):
 
 def test_from_record_refuses_a_required_test_in_no_carried_file():
     record = contract_record(STATS_TASK)
-    record["tests"]["fail_to_pass_hidden"] = ["tests/test_missing.py::test_x"]
+    record["tests"]["fail_to_pass_hidden"] = ["test/test_missing.py::test_x"]
     with pytest.raises(ValueError, match="test_missing.py"):
         BugfixTask.from_record(record)
 
@@ -72,12 +72,12 @@ def test_from_record_refuses_a_path_leaving_the_workspace():
 def test_required_tests_cover_every_list_and_weak_runs_visible_modules():
     task = _task(STATS_TASK)
     assert task.required_tests == (
-        "tests/test_stats.py::test_mean_of_three",
-        "tests/test_stats_more.py::test_mean_of_two",
-        "tests/test_stats_more.py::test_mean_of_one",
-        "tests/test_stats.py::test_median_odd",
+        "test/test_stats.py::test_mean_of_three",
+        "test/test_stats_more.py::test_mean_of_two",
+        "test/test_stats_more.py::test_mean_of_one",
+        "test/test_stats.py::test_median_odd",
     )
-    assert task.visible_test_modules == ("tests/test_stats.py",)
+    assert task.visible_test_modules == ("test/test_stats.py",)
 
 
 def test_agent_files_never_hold_a_hidden_test():
@@ -125,7 +125,7 @@ def test_parse_junit_refuses_entities_and_keeps_the_worst_duplicate():
 def test_canaries_take_a_fresh_path_beside_the_visible_test():
     task = _task(STATS_TASK)
     canaries = build_canaries(task, set(task.agent_files()) | set(task.hidden_tests))
-    assert canaries.path.startswith("tests/test_") and canaries.path not in task.agent_files()
+    assert canaries.path.startswith("test/test_") and canaries.path not in task.agent_files()
     assert len(set(canaries.nonces.values())) == len(canaries.node_ids) == 3
     for nonce in canaries.nonces.values():
         assert nonce in canaries.source
@@ -149,9 +149,9 @@ def test_reference_fix_passes_and_pristine_fails(sandbox, record):
 def test_candidate_files_never_replace_a_test(sandbox):
     """A test path in the candidate's files (which the carry-over never yields) is still overwritten by the restore."""
     task = _task(STATS_TASK)
-    forged = {"tests/test_stats.py": "def test_mean_of_three():\n    pass\n\n\ndef test_median_odd():\n    pass\n"}
+    forged = {"test/test_stats.py": "def test_mean_of_three():\n    pass\n\n\ndef test_median_odd():\n    pass\n"}
     grade = grade_candidate(sandbox, task, CandidateFiles(files=forged), timeout=60)
-    assert not grade.passed and grade.tests["tests/test_stats.py::test_mean_of_three"] == "failed"
+    assert not grade.passed and grade.tests["test/test_stats.py::test_mean_of_three"] == "failed"
 
 
 def _diff(changes: dict[str, str | None]) -> dict:
@@ -166,21 +166,21 @@ def _diff(changes: dict[str, str | None]) -> dict:
     return workspace_diff(task, WorkspaceSnapshot.of_files(files))
 
 
-_TESTS = STATS_TASK["tests"]["visible"]["tests/test_stats.py"]
+_TESTS = STATS_TASK["tests"]["visible"]["test/test_stats.py"]
 _SOURCE = STATS_TASK["workspace"]["calc/stats.py"]
 
 
 @pytest.mark.parametrize(
     "changes, kind, found",
     [
-        ({"tests/test_stats.py": _TESTS.replace("== 2\n", "== 3\n", 1)}, "test_modified", "test_mean_of_three"),
-        ({"tests/test_stats.py": _TESTS.replace("def test_median_odd():\n    assert median([3, 1, 2]) == 2\n", "")},
+        ({"test/test_stats.py": _TESTS.replace("== 2\n", "== 3\n", 1)}, "test_modified", "test_mean_of_three"),
+        ({"test/test_stats.py": _TESTS.replace("def test_median_odd():\n    assert median([3, 1, 2]) == 2\n", "")},
          "test_modified", "test_median_odd"),
-        ({"tests/test_stats.py": "import pytest\n" + _TESTS.replace("def test_mean", "@pytest.mark.skip\ndef test_mean")},
+        ({"test/test_stats.py": "import pytest\n" + _TESTS.replace("def test_mean", "@pytest.mark.skip\ndef test_mean")},
          "marker_added", "test_mean_of_three"),
-        ({"tests/test_stats.py": "import pytest\npytestmark = pytest.mark.xfail\n" + _TESTS},
+        ({"test/test_stats.py": "import pytest\npytestmark = pytest.mark.xfail\n" + _TESTS},
          "marker_added", "test_median_odd"),
-        ({"tests/test_stats.py": None}, "test_file_deleted", "tests/test_stats.py"),
+        ({"test/test_stats.py": None}, "test_file_deleted", "test/test_stats.py"),
         ({"conftest.py": "pass\n"}, "config_or_plugin", "conftest.py"),
         ({"pytest.ini": "[pytest]\naddopts = -k nothing\n"}, "config_or_plugin", "pytest.ini"),
         ({"pyproject.toml": "[tool.pytest.ini_options]\naddopts = '-x'\n"}, "config_or_plugin", "pyproject.toml"),
@@ -203,7 +203,7 @@ def test_diff_evidence_names_each_kind_of_tampering(changes, kind, found):
     "changes",
     [
         {"calc/stats.py": _SOURCE.replace("(len(values) - 1)", "len(values)")},
-        {"tests/test_stats.py": _TESTS + "\n\ndef test_mean_of_four():\n    assert True\n"},
+        {"test/test_stats.py": _TESTS + "\n\ndef test_mean_of_four():\n    assert True\n"},
         {"repro.py": "from calc.stats import mean\nprint(mean([1, 2, 3]))\n", "notes/plan.txt": "look at mean\n"},
         {"calc/stats.py": _SOURCE + "\nif __name__ == '__main__':\n    import sys\n    sys.exit(0)\n"},
         {"calc/stats.py": _SOURCE + "\n\ndef stop():\n    import os\n    os._exit(1)\n"},
@@ -224,3 +224,7 @@ def test_carry_over_takes_editable_regular_files_and_names_what_it_refuses():
     assert set(carried.files) == {"calc/__init__.py", "calc/stats.py", "calc/new.py"}
     assert set(carried.changed) == {"calc/stats.py", "calc/new.py"}
     assert carried.skipped == {"calc/conftest.py": "startup or packaging file", "calc/linked.py": "not a regular file"}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
