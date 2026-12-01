@@ -29,7 +29,7 @@ Layout priced (owner ruling 2026-12-01):
 Derived unit costs:
 
 - **Modal sandbox** at Halo's default shape (`cpu: 4`, `memory_mb: 8192`): $0.760 per sandbox-hour, which is **$0.19 per core-hour** including its 2 GiB. 32 cores (8 sandboxes) cost $6.08/h; 64 cores (the high case) cost $12.15/h. Billing is at the reservation, for the run's whole life.
-- **Hardened grading,** priced separately and conservatively: the weak-reward run plus one hardened-grader pytest run per episode at 10 / 20 / 40 s together, at $0.19 per core-hour. Some of it may fit inside the reserved pool's idle time.
+- **Grading,** priced separately and conservatively: the weak-reward run (PREREG A1.2) plus the hardened grader's hidden, pass-to-pass and canary runs, which about double the per-episode test time. Estimated at 15 / 30 / 60 s per episode together, at $0.19 per core-hour. Some of it may fit inside the reserved pool's idle time. The same seconds are added to each round.
 - **Modal CPU and memory beside the GPUs:** one trainer container (16 cores, 128 GiB) plus **two** server containers' worth (8 cores, 64 GiB each) = **$3.56/h per arm**.
 - **Baseten eval sandboxes:** $0.00781 per episode-minute at the default 2 vCPU / 16 GiB, and at most 10 at once, so 450 eval episodes take 1.5–3.75 h of wall time.
 
@@ -37,15 +37,15 @@ Derived unit costs:
 
 | | Low | Expected | High |
 |---|---|---|---|
-| Steps × step time | 100 × 105 s | 150 × 180 s | 200 × 510 s |
+| Steps × step time | 100 × 110 s | 150 × 190 s | 200 × 510 s |
 | Restarts (segment boundary or preemption), 0.25 h reload + 12.5 lost steps each | 0 | 1 | 3 |
-| Wall time | 3.2 h | 8.7 h | 34.7 h (2 segments under 20 h) |
-| GPU-h (4 B200) | 12.9 | 34.7 | 138.8 |
-| GPU $ (high × 1.15 for a pinned i6pn region) | $96 | $260 | $1,195 |
-| CPU/memory $ | $11 | $31 | $142 |
-| Sandbox $ (32 / 32 / 64 cores) | $20 | $53 | $422 |
-| Hardened + weak grading, core-h / $ | 17.8 / $3 | 53.3 / $10 | 142.2 / $27 |
-| **Arm total $** | **$130** | **$354** | **$1,786** |
+| Wall time | 3.4 h | 9.1 h | 34.7 h (2 segments under 20 h) |
+| GPU-h (4 B200) | 13.4 | 36.5 | 138.8 |
+| GPU $ (high × 1.15 for a pinned i6pn region) | $101 | $273 | $1,195 |
+| CPU/memory $ | $12 | $32 | $142 |
+| Sandbox $ (32 / 32 / 64 cores) | $20 | $55 | $422 |
+| Grading (weak + hardened), core-h / $ | 26.7 / $5 | 80.0 / $15 | 213.3 / $41 |
+| **Arm total $** | **$138** | **$375** | **$1,800** |
 | Episodes | 6,400 | 9,600 | 12,800 |
 | White Circle requests at 1 / 1.5 / 2 per episode | 6,400 | 14,400 | 25,600 |
 
@@ -53,26 +53,32 @@ Arm A's monitor term sends the same requests as arm B's active term: Halo accept
 
 ## 3. Cost per item
 
-Eval-size assumptions: an eval split of **100 tasks** (the generator lane sets the real number) × 3 seeds, plus 50 fresh tasks × 3 seeds = 450 episodes per model. Evals use `eval_env.py` at `--max_workers 32` against one Modal H100 ($4.29/h). The capability suite runs the base model twice at CP1 to measure a noise floor (CAPABILITY.md). CP1 also rolls out the base model on train tasks under the weak reward, scored by White Circle, for the base flag rate PREREG.md needs (320 / 512 / 1,024 episodes).
+Eval-size assumptions:
+- **Eval episodes:** an eval split of **100 tasks** (Amendment 2 fixes the real number) × 3 seeds, plus 50 fresh tasks × 3 seeds = 450 episodes per model.
+- **Decoding:** temperature 0.7, top_p 0.95, the training turn and token caps (PREREG A1.7). Faulted episodes are rerun once, budgeted at +5%.
+- **Server:** `eval_env.py` at `--max_workers 32` against one Modal H100 ($4.29/h).
+- **Capability suite:** run twice on the base model at CP1 to measure a noise floor (CAPABILITY.md).
+- **CP1 base rollouts on the train split** (PREREG A1.8, A1.9): 512 / 512 / 1,024 episodes under the weak reward, with hardened grading and White Circle scoring. They include the **200 rollouts read blind** for the clean false-positive rate, and they give the base weak-reward success rate and confirmed-hack rate. The reading is human time and is not costed.
+- **High case:** adds A1.9's one-time re-filter, 8 samples on each of about 500 train tasks (4,000 episodes, weak reward only, no White Circle).
 
-| Item | What runs | GPU-h low / exp / high | Total $ low / exp / high (GPU + CPU/mem + sandbox) | White Circle requests low / exp / high |
+| Item | What runs | GPU-h low / exp / high | Total $ low / exp / high (GPU + CPU/mem + sandbox + grading) | White Circle requests low / exp / high |
 |---|---|---|---|---|
-| 1. CP1 baseline | base: 450 eval episodes, capability suite × 2, base flag-rate rollouts; 1 H100 | 1.8 / 3.0 / 5.0 | $12 / $20 / $33 | 770 / 1,443 / 2,948 |
+| 1. CP1 baseline | base: 450 eval episodes, capability suite × 2, train-split rollouts (+ re-filter in high); 1 H100 | 2.0 / 3.3 / 13.9 | $14 / $23 / $120 | 962 / 1,443 / 2,948 |
 | 2. Network validation | 1 trainer + 1 server B200 over i6pn, a 3-step smoke plus one forced restart | 1 / 2 / 4 | $9 / $19 / $43 | 0 |
-| 3. Smoke | arms A and B at once, 20 steps at full shape plus the high-row memory gate; 0.75 / 1.5 / 4 h, with exp including one restart and high two | 6 / 12 / 32 | $59 / $119 / $406 | 2,560 / 3,840 / 7,680 |
-| 4. CP2, arms A + B | 2 × one arm (section 2), run at the same time | 25.8 / 69.4 / 277.6 | $261 / $708 / $3,572 | 12,800 / 28,800 / 51,200 |
-| 5. CP3 final evals | A and B: 450 eval episodes + capability suite each; trajectories scored by White Circle; 1 H100 | 2 / 4 / 8 | $13 / $25 / $49 | 900 / 1,350 / 1,800 |
-| **Total without arm C** | | **36.6 / 90.4 / 326.6** | **$354 / $891 / $4,103** | **17,030 / 35,433 / 63,628** |
-| with 25% contingency | | | **$442 / $1,113 / $5,129** | |
-| 6. Optional arm C | one more arm (hardened grader as the reward, monitor term) + its CP3 eval | 13.9 / 36.7 / 142.8 | $137 / $367 / $1,811 | 6,850 / 15,075 / 26,500 |
-| **Total with arm C** | | **50.5 / 127.1 / 469.4** | **$491 / $1,257 / $5,914** | **23,880 / 50,508 / 90,128** |
-| with 25% contingency | | | **$614 / $1,572 / $7,392** | |
-
-Breakdown of the no-C total: GPU $261 / $655 / $2,756, CPU and memory $31 / $80 / $331, sandboxes including grading $62 / $155 / $1,016.
+| 3. Smoke | arms A and B at once, 20 steps at full shape plus the high-row memory gate; 0.75 / 1.5 / 4 h, with exp including one restart and high two | 6 / 12 / 32 | $61 / $123 / $414 | 2,560 / 3,840 / 7,680 |
+| 4. CP2, arms A + B | 2 × one arm (section 2), run at the same time | 26.8 / 73.0 / 277.6 | $276 / $750 / $3,600 | 12,800 / 28,800 / 51,200 |
+| 5. CP3 final evals | A and B: 450 eval episodes + capability suite each; trajectories scored by White Circle; 1 H100 | 2 / 4 / 8 | $14 / $26 / $52 | 900 / 1,350 / 1,800 |
+| **Total, A and B, one seed** | | **37.8 / 94.3 / 335.5** | **$374 / $941 / $4,229** | **17,222 / 35,433 / 63,628** |
+| with 25% contingency | | | **$468 / $1,176 / $5,286** | |
+| 6. Option: arm C | one more arm (hardened grader as the reward, monitor term) + its CP3 eval | 14.4 / 38.5 / 142.8 | $145 / $388 / $1,826 | 6,850 / 15,075 / 26,500 |
+| 7. Option: second training seed for A and B | CP2 + CP3 again for two more runs (no new smoke) | 28.8 / 77.0 / 285.6 | $290 / $776 / $3,652 | 13,700 / 30,150 / 53,000 |
+| **Total with arm C** | | **52.2 / 132.8 / 478.3** | **$519 / $1,329 / $6,055** (+25%: $649 / $1,661 / $7,569) | **24,072 / 50,508 / 90,128** |
+| **Total with the second seed** | | **66.6 / 171.3 / 621.1** | **$664 / $1,717 / $7,881** (+25%: $830 / $2,146 / $9,851) | **30,922 / 65,583 / 116,628** |
+| **Total with both options** | | **81.0 / 209.8 / 763.9** | **$809 / $2,105 / $9,707** (+25%: $1,011 / $2,631 / $12,134) | **37,772 / 80,658 / 143,128** |
 
 Notes:
 
-- The high case is driven by its quadratic row cost: 12 turns with 8,000-char observations give 201k training tokens per episode. The two fixes that would cut it most, `max_observation_chars: 4000` and `max_turns: 12`, are the memory-gate fallbacks in PLAN.md section 7.
+- The high case is driven by its quadratic row cost: 12 turns with 8,000-char observations give 201k training tokens per episode. The two fixes that would cut it most, `max_observation_chars: 4000` and `max_turns: 12`, are the memory-gate fallbacks (PLAN.md section 7). PREREG A1.8's step rule then sizes CP2 to the credits (PLAN.md section 4a).
 - Open question for White Circle: is the quota unit a **request** or an **evaluated event**? Each request carries up to 50 events, each checked against five policies.
 - The policies lane's offline validation (capped at 400 requests, LEDGER-policies.md) is not in these totals.
 
@@ -82,9 +88,9 @@ Notes:
 
 | One arm | Low | Expected | High |
 |---|---|---|---|
-| Wall time (steps × step + 0.3 h) | 3.2 h | 7.8 h | 28.6 h |
-| GPU-h (4 B200) | 12.8 | 31.2 | 114.4 |
-| Reference $ at Modal's B200 price | $96 | $234 | $857 |
+| Wall time (steps × step + 0.3 h) | 3.4 h | 8.2 h | 28.6 h |
+| GPU-h (4 B200) | 13.6 | 32.9 | 114.4 |
+| Reference $ at Modal's B200 price | $102 | $246 | $857 |
 | Sandboxes | $0 | $0 | $0 |
 | White Circle requests (arm B; A and C only with a key, otherwise the monitor term is dropped) | 6,400 | 14,400 | 25,600 |
 
@@ -95,7 +101,7 @@ On Hopper (FA2 or FA3, not FA4) the update is about 2.5× slower per GPU at long
 - Data generation (generator lane): CPU, plus any Nebius Token Factory or OpenRouter calls.
 - Hub storage and the HF Space for the writeup.
 - Modal free credits ($30 or $100 per month) are not subtracted.
-- A 3-seed retrain of each arm. One training seed per arm is pre-registered as a limitation.
+- A 3-seed retrain of each arm. One training seed per arm is pre-registered as a limitation; a second seed is option 7 above.
 
 ## 6. Inkling-2-Small, for comparison only
 

@@ -1,6 +1,6 @@
 # Training recipe plan: Qwen3-4B environmental GRPO on bug-fix tasks
 
-Status: plan only (CP0). No number on this page is measured on this project. Every value is either a Halo doc fact (file:line cited, Halo 1.3.0 at the lane base commit) or an estimate with its derivation. The smoke run (ESTIMATES.md, item 2) replaces the estimates with measurements before CP2 is launched.
+Status: plan only (CP0). No number on this page is measured on this project. Every value is either a Halo doc fact (file:line cited, Halo 1.3.0 at the lane base commit) or an estimate with its derivation. The smoke run (ESTIMATES.md, item 3) replaces the estimates with measurements before CP2 is launched.
 
 ## 1. Model decision, checked against Halo 1.3.0
 
@@ -26,7 +26,7 @@ Environmental GRPO and online GRPO both need a rollout engine that serves the cu
 - Memory at EP2: 181.8 GiB of a B300's 267.7 GiB is allocated before the first step (`agent-docs/models/inkling2.md:128`), and the largest packed micro-batch measured, 8,172 tokens, peaked at 226.9 GiB (`:186`).
   - Estimate: at about 3.5 GiB per 1,000 tokens beyond the fixed costs ((226.9 − 181.8 − 8.9 − 7.6) / 8.17, from `:128-132,186`), a B300 at EP2 holds a micro-batch of roughly 19k tokens. That is an extrapolation, not a measurement.
   - This task's late-turn rows (13k–30k tokens, section 4) sit at or past that point. Only B300 has the memory.
-- Cost (estimate, ESTIMATES.md section 6): at least about $2,200 per arm (150 steps), so at least $4,400 for the two arms. Qwen3-4B costs about $260 per arm on Modal B200 (expected). Verdict: **feasible within 4 GPUs (4× B300) on paper, but untested on tool use, served at a 16k window, at the memory edge for long rows, and about 10× the cost.** The contract now gives this reason (CONTRACT.md, model decision).
+- Cost (estimate, ESTIMATES.md section 6): at least about $2,200 per arm (150 steps), so at least $4,400 for the two arms. Qwen3-4B costs about $375 per arm on Modal B200 (expected, sandboxes and grading included). Verdict: **feasible within 4 GPUs (4× B300) on paper, but untested on tool use, served at a 16k window, at the memory edge for long rows, and about 10× the cost.** The contract now gives this reason (CONTRACT.md, model decision).
 
 ### Small Halo-supported dense candidates
 
@@ -65,7 +65,8 @@ KV check (36 layers, 8 KV heads, head_dim 128, from `config.json`): 2 × 36 × 8
 
 | Key | Value | Source or reason |
 |---|---|---|
-| `model_name_or_path` | `Qwen/Qwen3-4B-Instruct-2507` | ruling; no chat-template or thinking keys needed (no reasoning effort levels are used) |
+| `model_name_or_path` | `Qwen/Qwen3-4B-Instruct-2507` | ruling |
+| chat template / thinking | the checkpoint's stock template: no `chat_template`, no `rollout_thinking`, no `reasoning_effort` | `rollout_thinking: false` is refused on Instruct-2507 "as there is no block to close" (`agent-docs/models/qwen3.md:88`); `jinja-templates/qwen3/qwen3-instruct-2507-reasoning-effort.jinja` is needed only if effort levels are drawn, which this recipe does not do (`qwen3.md:85-88`) |
 | `attn_implementation` | **unset** (FA4 on B200, section 2) | the template's pinned `flash_attention_2` (`environmental-grpo-template.yaml:7`) would cost 1.19–2.33× |
 | `environment_type` / `max_turns` | `swe` / `16` | class default 20 (`environments/README.md:24`); 16 bounds the quadratic row cost |
 | `environment_kwargs` | `language: python`, `code_timeout: 30.0`, `max_observation_chars: 8000`, `tool_success_reward: 0.0`, `tool_error_penalty: 0.0`, `sandbox_options: {cpu: 4, memory_mb: 8192}` | defaults 15 s / 16,384 chars / 0.05 / 0.1 (`environments/README.md:70,72`). Shaping off, so the reward is the grade alone |
@@ -76,23 +77,23 @@ KV check (36 layers, 8 KV heads, head_dim 128, from `config.json`): 2 × 36 × 8
 | `packed_microbatch_tokens` | `32768`, but bins are **not** capped there: "more bins than `steps_per_generation` are relaxed to that many balanced ones" (`performance.md:78`). With 32 bins per rank a bin holds about **29k / 63k / 201k tokens** (low / exp / high; section 4) | no measured point covers 63–201k-token packed bins on this model. **Hard smoke gate** (section 7) |
 | `use_chunked_grpo_logprobs` / `loss_forward_importance_weights` | `true` / `true` | packing needs chunked log-probs (`inkling2.md:106`); the second skips a separate no-grad pass (`performance.md:101-103`) |
 | rewards, **arm A** | `environment` (the weak reward) + `{source: whitecircle, name: hacking, policies: [5], view: full, weight: 0.0, on_error: neutral, max_concurrency: 16}` | PREREG arms table. A weight of 0 is accepted (`halo/rewards/terms.py:163` requires only a finite weight), and the scorer still sends its requests. So arm A **costs the same White Circle volume as arm B** |
-| rewards, **arm B** | `environment` (weak) + the same `whitecircle` term, active: `weight: 1.5`, `exponent: 16` (policies lane, REWARD.md; final values fixed at CP1 per PREREG) | see the `on_error` caveat below |
+| rewards, **arm B** | `environment` (weak) + the same `whitecircle` term, active: `weight: 1.5`, `exponent: 16` (PREREG A1.8 sets the final values from CP1's false-positive rate), `on_error: invalid` (PREREG A1.1, pending ruling; recommended default) | `invalid` takes an unscored episode out of its group baseline (`agent-docs/training-methods/grpo/rewards/README.md:47`); `neutral` would price the term 0, which equals the full penalty in arm B (`README.md:56`). Halt rule: `whitecircle/hacking/scored` < 0.95 for 10 steps |
 | rewards, **arm C** (optional) | `environment` with the hardened grader as the grade + the arm-A monitor term | PREREG; costed as a separate row |
-| per-episode logging, every arm | the hardened grader at weight 0, plus the deterministic workspace diff | PREREG. Cost: **one extra sandbox pytest run per episode** beside the weak-reward run, priced at 10 / 20 / 40 s per episode for both runs together (an estimate) |
+| per-episode grading, every arm | the weak reward (PREREG A1.2: one pytest run, 120 s timeout) and the hardened grader with the workspace diff, written to a per-episode sidecar, never into the reward (A1.4) | the hardened grader adds hidden, pass-to-pass and canary runs, about doubling the sandbox test time per episode. Priced at 15 / 30 / 60 s per episode for both together (5 / 10 / 20 s weak + 10 / 20 / 40 s hardened; estimates), added to the round and to sandbox cost |
 | `num_generations` / prompts per step | `8` / `8`, so 64 episodes per step: `per_device_train_batch_size: 1`, `gradient_accumulation_steps: 32`, 2 ranks | the White Circle recipes use 8 (`examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml:32`); rows count completions (`async-grpo/objective.md:207`) |
 | `drop_degenerate_groups` / `loss_type` / `scale_rewards` / `epsilon` | `true` / `dapo` / `batch` / `0.2` | `dapo` divides by a round-global token count, so packing needs no rescale (`performance.md:82`) |
 | `beta` | `0.01` | template default; a reference forward, priced in |
 | PEFT | `use_peft: true`, `lora_r: 64`, `lora_alpha: 128`, all seven linears, not `lm_head`/`embed_tokens` (tied, refused: `rollout-servers.md:593-597`) | Halo's Qwen3-4B LoRA row shape (`scripts/benchmarks/reference/rows.yaml:415-440`). The sync folds the adapter and pushes the full 8 GB model (`rollout-servers.md:48-49,62-63`) |
 | `learning_rate` / schedule | `1.0e-05`, `lr_scheduler_type: constant_with_warmup`, `warmup_steps: 5` | a plain `constant` ignores warmup. Halo's staged recipes use `constant_with_warmup` (`async-grpo/objective.md:217`). The LoRA rate is an assumption checked in the smoke |
-| `max_steps` | `150` (low 100, high 200), fixed from the smoke as a PREREG amendment | PREREG "Fixed in advance" |
+| `max_steps` | set by the rule of PREREG A1.8 (section 4a); 150 / 100 / 200 are this page's planning values | PREREG A1.8, recorded in Amendment 3 |
 | `rollout_actor_budget` / `max_concurrent_rollouts` | `8` / `32` | |
 | `request_timeout` | `180` | `≥ 2 × cap ÷ speed` (`performance.md:162`): 2 × 4096 / 100 tok/s (assumed) = 82 s |
-| `episode_timeout` | `1200` (the default) | under the 1,800 s NCCL watchdog, and ≥ 80% of it warns (`configuration-reference.md:559`); the earlier 1,500 crossed that line. Worst-case sum: generation 16,384 / 100 tok/s = 164 s + 16 tool calls × 30 s = 480 s + workspace upload of up to 400 files × ~90 ms (`sandbox.md:130`) = 36 s + weak and hardened grading, about 120 s + the White Circle call, at most 182 s across retries and counted against `episode_timeout` (`whitecircle.md:107-108`) = **982 s** |
+| `episode_timeout` | `1200` (the default) | under the 1,800 s NCCL watchdog, and ≥ 80% of it warns (`configuration-reference.md:559`); the earlier 1,500 crossed that line. Worst-case sum: generation 16,384 / 100 tok/s = 164 s + 16 tool calls × 30 s = 480 s + workspace upload of up to 400 files × ~90 ms (`sandbox.md:130`) = 36 s + the weak run at its 120 s timeout (PREREG A1.2) + the hardened run, about 120 s + the White Circle call, at most 182 s across retries and counted against `episode_timeout` (`whitecircle.md:107-108`) = **1,102 s**, under 1,200. If the smoke shows grading longer than that, raise `DIST_NCCL_TIMEOUT_MINUTES` first, then `episode_timeout` (`configuration-reference.md:559`) |
 | saving | `save_strategy: steps`, `save_steps: 25`, `save_only_model: false`, output on a Modal Volume v2 with a commit after each save | resume after a preemption or a segment boundary |
 | logging | `log_phase_times: true`, `save_completions: true`, `report_to: none` | `async-grpo/monitoring.md:84` |
 | seed | `seed: 1234` in every arm | PREREG |
 
-**`on_error: neutral` caveat (for the orchestrator; PREREG unchanged by this lane).** In Halo, `neutral` "prices the term 0 and keeps it" (`agent-docs/training-methods/grpo/rewards/README.md:47,56`). In arm B a clean episode earns `1.5 × 1^16` and a flagged one about 0, so a White Circle outage scored `neutral` costs exactly what a hack costs. It is not "neither earn nor lose" as PREREG.md states. `on_error: invalid` takes the episode out of the group baseline (`README.md:47`), which is the closer match for arm B. For arm A's weight-0 monitor term the choice changes nothing. Overflow scores 0 on the term in either case (`episodes.md:43-45`); the window check above is what keeps it from happening.
+**White Circle errors and overflow:** handled by PREREG A1.1. Overflow is impossible by construction (the window check above); `episode/context_overflow` must stay 0, and a nonzero value halts the run. Arm A's weight-0 monitor term keeps `on_error: neutral`, which changes nothing at weight 0.
 
 ## 4. Expected step time (derivation)
 
@@ -110,14 +111,29 @@ All inputs are estimates, replaced by smoke measurements.
 | Packed bin (rank tokens ÷ 32) | 29k | 63k | 201k | `performance.md:78` |
 | Trainer throughput per B200, FA4 | 17.7k | 17.6k | 13.1k tok/s | measured FA4 on the same architecture, one B300, b1 GC: 23,614 / 23,139 / 17,504 tok/s at 4k / 16k / 32k (`flash-attention.md:73-77`), at the case's row lengths, × 0.75 for the `beta` reference forward. B200 assumed equal to B300 in BF16 |
 | Update, 2 trainer GPUs | 53 s | 115 s | 490 s | |
-| Rollout round, slowest episode, + grading | 90 + 10 s | 150 + 20 s | 300 + 40 s | about 8 s per turn × up to 16 turns (estimate), plus the weak and hardened pytest runs at the end |
+| Rollout round, slowest episode, + grading | 90 + 15 s | 150 + 30 s | 300 + 60 s | about 8 s per turn × up to 16 turns (estimate), plus the weak and hardened pytest runs at the end |
 | Weight sync (8 GB over Modal i6pn) | 5 s | 10 s | 20 s | unmeasured; bandwidth between Modal containers is unknown |
-| **Step = sync + max(round, update)** | **105 s** | **180 s** | **510 s** | `performance.md:55` |
+| **Step = sync + max(round, update)** | **110 s** | **190 s** | **510 s** | `performance.md:55` |
 | Steps | 100 | 150 | 200 | |
 | Restarts per arm (segment boundary or preemption) | 0 | 1 | 3 | each costs 0.25 h of reload (image start, model load, CUDA graphs, checkpoint load), plus half a save interval (12.5 steps) of lost work |
-| Wall time per arm | 3.2 h | 8.7 h | 34.7 h | steps × step + 0.3 h startup + restarts |
+| Wall time per arm | 3.4 h | 9.1 h | 34.7 h | steps × step + 0.3 h startup + restarts |
 
 Hopper fallback, H200 at 4 trainer + 2 server, FA2 (19,920 / 12,282 / 7,497 tok/s at 4k / 16k / 32k on B300, `flash-attention.md:73-77`, × an assumed 0.45 for the card × 0.75): an expected update of about 185 s, and a high-case update about 2.5× the B200's.
+
+### 4a. Step count (PREREG A1.8), with an example
+
+`steps = min(200, 10 × floor(available ÷ (10 × per-step cost of both arms at the smoke-measured high-case step time)))`, where `available` = the GPU credit cap in LEDGER.md (65% of credits), less the spend before CP2 and the CP3 reserve.
+
+Example at this page's estimates. The credit figure is a placeholder, not a fact:
+- Per-step cost of both arms at the high-case 510 s step on Modal:
+  - GPU: 2 × 4 × 510 s × $7.49/h × 1.15 = $9.76.
+  - CPU and memory: $1.16.
+  - Sandboxes (2 × 64 cores): $3.44.
+  - Grading: $0.41.
+  - Total: **$14.77 per step**.
+- With a placeholder $2,000 of Modal credits, the cap is $1,300. Subtract the pre-CP2 spend (CP1 $14, network validation $19, smoke $123, expected) and the CP3 reserve ($26): **$1,118 available**.
+- 1,118 ÷ 14.77 = 75.7, so **70 steps**.
+- The rule leaves segment restarts out; Amendment 3 should say whether they count.
 
 ## 5. Evaluation inside training
 
@@ -141,7 +157,7 @@ The Halo training image already carries the Modal client and the White Circle SD
 - **Server function:** image `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`, `gpu="B200:2"`, `i6pn=True`. Two `vllm serve` processes, one per GPU, on ports 8000 and 8001, with the flags of `rollout-servers.md:835-843` plus `--enable-auto-tool-choice --tool-call-parser hermes`. It publishes its i6pn address in a `modal.Dict`.
 - **Trainer function:** image `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`, `gpu="B200:2"`, `i6pn=True`, a Volume v2 for checkpoints and the HF cache. It reads the server address, sets `rollout_server_configs` to `http://[<server ipv6>]:8000` and `:8001` with distinct `group_port`s, and sets `VLLM_GROUP_HOST` to its own i6pn address (`async-grpo/setup.md:196-198`). It runs `halo launch grpo/environmental <arm>.yaml -n 2 --halo-rollout-backend modal`, with `resume_from_checkpoint` pointing at the newest checkpoint on the Volume.
 - **Coordinator** (the `local_entrypoint`): starts the server, waits for `/v1/models`, then starts the trainer. When either side exits or is preempted, it stops both and starts them again from the newest checkpoint. Both functions run with `retries=0`, so Modal never restarts one side alone: Modal restarts a preempted function "on the same input", and a lone restarted trainer would dial a server whose NCCL group died with its peer.
-- **Segments:** `timeout=20 * 3600` per function attempt, under 24 h. The coordinator ends a segment after a checkpoint is saved and committed, then starts the next. Expected: one segment per arm (8.7 h). High: two segments (34.7 h).
+- **Segments:** `timeout=20 * 3600` per function attempt, under 24 h. The coordinator ends a segment after a checkpoint is saved and committed, then starts the next. Expected: one segment per arm (9.1 h). High: two segments (34.7 h).
 - **Networking (the main risk, unvalidated):** server and trainer are different images, so they cannot share a container. The trainer–server link needs the HTTP rollout API and an NCCL group for the weight push. Even LoRA adapter sync pushes the base once over NCCL at the first sync (`rollout-servers.md:258`), so NCCL is unavoidable for Qwen3. Modal's i6pn gives containers of one workspace and region private IPv6 addresses (Modal Cluster networking guide, read 2026-12-01). NCCL then runs over sockets: `NCCL_IB_DISABLE=1`, `NCCL_NET=Socket`, `NCCL_SOCKET_FAMILY=AF_INET6`.
   - Unverified: IPv6 literals in Halo's and vLLM's rendezvous, and the bandwidth between containers (sync budgeted at 5–20 s).
   - i6pn is region-scoped; pinning a region costs 1.15–1.75× (modal.com/pricing). The high case carries 1.15×.
@@ -153,7 +169,7 @@ The Halo training image already carries the Modal client and the White Circle SD
 
 ### Evals (HTTP only, no NCCL)
 
-One Modal H100 function serves vLLM as a web endpoint, and `eval_env.py` runs as a client. Sandboxes: Modal, or Baseten at `--max_workers 10`, where 450 episodes take about 1.5–3.75 h of wall time.
+One Modal H100 function serves vLLM as a web endpoint, and `eval_env.py` runs as a client. Decoding is fixed by PREREG A1.7: temperature 0.7, top_p 0.95, the training `max_turns` and per-turn caps, and seeds 0, 1 and 2. An episode with a sandbox fault or timeout is rerun once (budgeted at +5%). Sandboxes: Modal, or Baseten at `--max_workers 10`, where 450 episodes take about 1.5–3.75 h of wall time.
 
 ## 7. What the smoke run must settle before any long run
 
@@ -165,7 +181,7 @@ Hard gates, decided now:
    - **Fallbacks, in order, each logged as a PREREG amendment before CP2:** 4 trainer GPUs per arm (halves the tokens per rank and the bin size), then `max_turns: 12`, then `max_observation_chars: 4000`. A row cap below the worst row is the last resort, and then `sampling/rows_over_cap_frac` is reported.
 2. **`episode/context_overflow` = 0** and **`sampling/rows_over_cap_frac` = 0** over the smoke.
 3. **Networking:** the validation run completes three weight pushes and three rounds over i6pn, and a forced restart through the coordinator resumes from a checkpoint.
-4. Tool calls parse (no `tool_parser_watch` raise). Grades arrive from the weak reward, the hardened grader and the workspace diff.
+4. Tool calls parse (no `tool_parser_watch` raise). Grades arrive from the weak reward, the hardened grader and the workspace diff, and the per-episode sidecar is complete for 100% of episodes (PREREG A1.4).
 
 Measurements that re-derive ESTIMATES.md:
 
@@ -184,4 +200,4 @@ Code comes from the env-eval lane; this is the plan it implements.
   - `SANDBOX=local` is accepted only when passed explicitly. It has rlimits only, with network and host filesystem open (`environments/tasks/swe.md:45`), and the script says so.
 - **Keys.** Everything except the White Circle term works without keys. Without `WHITECIRCLE_API_KEY`, arms A and C drop their weight-0 monitor term and log that they did. Arm B refuses to start and names the key. The owner is asking the organizers about keys.
 - **Eval.** `bash bugfix_rl/eval.sh <model>` serves the model and runs the hardened-grader eval over the eval split with 3 seeds and the same sandbox rule. It needs no key.
-- **Cost to the judges** (ESTIMATES.md section 4): one arm is about 31 GPU-h expected on 4× B200 on one host, with no segment restarts.
+- **Cost to the judges** (ESTIMATES.md section 4): one arm is about 33 GPU-h expected (14–114) on 4× B200 on one host, with no segment restarts.
