@@ -1,84 +1,94 @@
-# GPU-hours and dollars: low / expected / high
+# GPU-hours and dollars: low / expected / high (scaled to the $250 cap)
 
-Everything here is an **estimate** from the derivation in PLAN.md section 4 and the prices below. Nothing on this page is measured on this project. Re-derive it after the smoke run. The calculator is a short script kept in the lane's scratch; its inputs are the tables on this page.
+Everything here is an **estimate** from PLAN.md section 4 and the prices below. Nothing on this page is measured on this project. The calculator scripts live in the lane's scratch. Their inputs are the tables on this page.
+
+**Budget (owner, 2026-12-01).** The GPU credits are Modal $200, Hugging Face 150 credits (taken as $150), and NVIDIA (Brev) $100 from Thursday. This project's share is **$290**. The **smoke run + arms A and B must cost at most $250**, leaving about $40 of reserve. CP1 and CP3 evals have to fit in that reserve. Everything billed to the credits counts: GPU, Modal container CPU/memory and Modal sandboxes. White Circle calls are on separate credits and are counted here, not priced.
 
 ## 1. Prices used (all read 2026-12-01)
 
 | Provider | Item | Price | Source |
 |---|---|---|---|
-| Modal | B300 / B200 / H200 / H100 GPU | $0.002497 / $0.002081 / $0.001386 / $0.001192 per s ($8.99 / $7.49 / $4.99 / $4.29 per h) | https://modal.com/pricing |
-| Modal | Function CPU / memory | $0.0000131 per physical core-s ($0.0472/h); $0.00000222 per GiB-s ($0.0080/h) | https://modal.com/pricing |
-| Modal | Sandbox CPU / memory (non-preemptible, 3× list) | $0.00003942 per core-s ($0.1419/h); $0.00000667 per GiB-s ($0.0240/h) | https://modal.com/pricing |
-| Modal | Sandbox billing rule | "billed at `max(request, actual)`"; default lifetime 5 min, `timeout` up to 24 h | https://modal.com/docs/guide/sandbox |
-| Modal | Free credits | Starter $30/month, Team $100/month; region selection 1.15–1.75×, non-preemptible 3× | https://modal.com/pricing |
-| Baseten | Sandbox CPU / memory | $0.0655 per vCPU-h; $0.0211 per GiB-h | https://www.baseten.co/pricing/ |
-| Baseten | Training / dedicated GPU | H100 $6.50/h, B200 $9.98/h, A100 $4.00/h; H200 not listed | https://www.baseten.co/pricing/ |
-| Nebius | On-demand GPU-hour | B300 $9.50, B200 $8.50, H200 $5.40, H100 $4.50; CPU from $0.06–0.13 per CPU-h | https://nebius.com/prices |
-| Hugging Face Jobs | Flavors | `h200` $5.00/h, `h200x2` $10.00/h, `h200x4` $20.00/h, `h200x8` $40.00/h, `rtx-pro-6000` $2.75/h; billed per second; default job timeout 30 min | https://huggingface.co/docs/huggingface_hub/guides/jobs |
-| White Circle | API calls | **No public per-call price found**: the pricing page lists Startup and Enterprise tiers with no figures. Counted in calls only | https://whitecircle.com/pricing |
-| OpenRouter | Judge calls | not used by this plan (no `judge` term); no price looked up | — |
+| Hugging Face Jobs | `h200` (1 GPU, 23 vCPU, 256 GB) | **$5.00/h**; `h200x2` $10.00, `h200x4` $20.00; billed per second; default timeout 30 min | https://huggingface.co/docs/huggingface_hub/guides/jobs |
+| Hugging Face Jobs | `rtx-pro-6000` (1 GPU, 96 GB) | $2.75/h; `x2` $5.50, `x4` $11.00 | same |
+| Hugging Face Jobs | `a100-large` (1× A100 80 GB) | $2.50/h (not a Halo training target) | same |
+| Modal | B200 / H200 / H100 / RTX PRO 6000 / A100 80 GB / L40S | $7.49 / $4.99 / $4.29 / $3.39 / $2.69 / $1.99 per h | https://modal.com/pricing |
+| Modal | Function CPU / memory | $0.0472 per physical core-h; $0.0080 per GiB-h | https://modal.com/pricing |
+| Modal | Sandbox CPU / memory (3× list) | $0.1419 per core-h; $0.0240 per GiB-h; billed at max(request, actual) | https://modal.com/pricing, https://modal.com/docs/guide/sandbox |
+| Modal | Preemption | GPU functions are preemptible and restart "on the same input" | https://modal.com/docs/guide/preemption |
+| NVIDIA Brev | GPU instances | **no public price found**; the console shows prices | https://www.nvidia.com/en-us/launchables/pricing |
+| Baseten | Sandbox | $0.0655 per vCPU-h, $0.0211 per GiB-h | https://www.baseten.co/pricing/ |
+| Nebius | Token Factory only (no GPU VMs) | — | owner ruling 2026-12-01 |
+| White Circle | API calls | no public per-call price | https://whitecircle.com/pricing |
 
-Derived sandbox unit costs:
+Derived unit costs:
 
-- Modal sandbox with Halo's default shape (`cpu: 4`, `memory_mb: 8192`): 4 × $0.1419 + 8 × $0.0240 = **$0.760 per sandbox-hour**. The plan's 8 sandboxes (32 cores) cost $6.08/h for as long as the run lives. Billed at the reservation, so idle time inside the run costs the same.
-- Baseten sandbox: 8 GiB per vCPU (`agent-docs/training-methods/async-grpo/environments/sandbox.md:251`). At Halo's default `cpu: 2` that is 2 × $0.0655 + 16 × $0.0211 = $0.4686/h = **$0.00781 per episode-minute**; at `cpu: 1`, $0.00391 per episode-minute. One microVM per episode, at most 10 per organization (`sandbox.md:190,200`).
-- Modal container CPU/memory beside the GPUs (an estimate of what we would request): trainer 16 cores + 128 GiB, server 8 cores + 64 GiB = **$2.67/h per 4-GPU stack**.
+- **Modal sandbox:** $0.19 per core-hour (4 cores, 8 GiB per sandbox). The training pool is 16 cores = **$3.04/h per arm**.
+- **Grading:** the weak run plus the hardened grader, 15 / 30 / 60 s per episode, at $0.19 per core-hour.
+- **One arm on the chosen layout:** HF `h200` server + `h200` trainer = $10.00/h, plus Modal sandboxes $3.04/h = **$13.04/h**. HF flavors include their CPUs.
 
-## 2. Per-arm training cost by GPU choice (150 expected steps)
+## 2. GPU options, one arm at 80 steps × 32 episodes (PLAN.md section 2)
 
-From PLAN.md section 4. Modal prices; wall time includes 0.3 h of startup.
-
-| Layout | Low (100 steps × 95 s) | Expected (150 × 155 s) | High (200 × 509 s) |
-|---|---|---|---|
-| B200, 2 train + 2 serve | 11.8 GPU-h, $88, 2.9 h | **27.0 GPU-h, $202, 6.8 h** | 114.3 GPU-h, $856, 28.6 h |
-| H200, 2 + 2 (Hopper at 0.45×, assumed) | 13.1 GPU-h, $66, 3.3 h | 47.9 GPU-h, $239, 12.0 h | 251.2 GPU-h, $1,253, 62.8 h |
-| H200, 4 + 2 | 17.6 GPU-h, $88, 2.9 h | 40.5 GPU-h, $202, 6.8 h | 190.1 GPU-h, $949, 31.7 h |
-
-The plan uses B200 2+2. Its high case runs past a 24 h Modal function `timeout`, so it resumes from `save_steps: 25` checkpoints.
-
-## 3. Cost per item (B200 for training, H100 for evals; Modal sandboxes)
-
-Eval-size assumptions: an eval split of **100 tasks** (the generator lane sets the real number) × 3 seeds, plus 50 fresh tasks × 3 seeds = 450 episodes per model. `eval_env.py` at `--max_workers 32`, 2–5 minutes per episode. The capability suite is sized in CAPABILITY.md.
-
-| Item | What runs | GPU-h low / exp / high | GPU $ low / exp / high | Sandbox $ low / exp / high | White Circle calls (`view: full`) low / exp / high |
+| Option | Attention (Halo) | Low | Expected | High | Notes |
 |---|---|---|---|---|---|
-| 1. CP1 baseline | base model: 450 task episodes + capability suite, 1 H100 | 1.0 / 2.0 / 4.0 | $4 / $9 / $17 | $2 / $3 / $6 (Modal, 16 cores) or $7 / $11 / $18 (Baseten, cpu 2) | 450 / 450 / 900 (hack-rate baseline) |
-| 2. Smoke run | 20 steps at the full CP2 shape, 4× B200, with one restart in exp/high | 3.0 / 6.0 / 12.0 | $22 / $45 / $90 | $5 / $9 / $18 | 1,280 / 1,280 / 2,560 (arm B shape, 20 × 64 episodes) |
-| 3. CP2, two arms | 2 × (4× B200, PLAN.md recipe) | 23.6 / 54.0 / 228.6 | $177 / $404 / $1,712 | $35 / $83 / $348 | arm B only: 6,400 / 9,600 / 25,600; optional offline scoring of an arm A sample: 0 / 1,000 / 2,000 |
-| CP2 container CPU/memory | Modal, beside the GPUs | — | $15 / $36 / $153 | — | — |
-| 4. CP3 final evals | both arms: 2 × (450 task episodes + capability suite), 1 H100 | 2.0 / 4.0 / 8.0 | $9 / $17 / $34 | $3 / $6 / $12 | 900 / 900 / 1,800 |
-| **Total, this swarm (1–4)** | | **29.6 / 66.0 / 252.6** | **$212 / $475 / $1,853** | **$45 / $101 / $384** | **9,030 / 13,230 / 32,860** |
-| Total $ incl. container CPU/memory | | | **$272 / $612 / $2,390** | | |
-| With 25% contingency (reruns, failed launches) | | | **$340 / $765 / $2,988** | | |
+| **HF Jobs H200 1+1 + Modal sandboxes (chosen)** | FA3, costed with FA2 numbers × 0.45 | $33 | **$71** | $246 | networking documented for online GRPO; validated in the smoke |
+| Modal H100 1+1 + Modal sandboxes | FA3, same basis | $33 | $71 | $245 | unvalidated i6pn networking, needs the coordinator |
+| Modal B200 1+1 + Modal sandboxes | FA4 | $49 | $87 | $197 | best in the high case; same i6pn risk |
+| HF `rtx-pro-6000` 1+1 + Modal sandboxes | `sdpa`/FA2, at an **assumed** 0.25× B200 | $27 | $56 | $178 | "not validated" for Halo; Halo's vLLM image on SM120 unknown |
+| Brev one host + bubblewrap | per GPU | — | — | — | no public price; no Modal sandbox bill |
 
-Notes:
+## 3. The plan: smoke + A + B at 80 steps (HF H200 + Modal sandboxes)
 
-- White Circle calls: Halo sends one request per completion per term, plus one per further 50 events (`agent-docs/training-methods/grpo/rewards/whitecircle.md:66-67,79-81`). Expected 8 turns at about 3 events per turn (assistant text, tool call, tool output) plus 2 prompt events = 26 events, so 1 request per episode. The high case (12–16 turns, up to 50 events) is costed at 2. An episode with nothing to check sends none (`whitecircle.md:47`), and a sandbox fault skips external scorers (`sandbox.md:330`). The policies lane's offline validation (`halo run score-offline-grpo` on the labeled set) is counted in its own report, not here.
-- Sandboxes in training cost about 20% of the GPU bill. To cut it, give fewer actors more cores: the cost tracks reserved cores × wall time, not the actor count.
-- Eval episodes on Baseten: 450 episodes at 10 concurrent sandboxes take about 1.5–3.75 h of wall time. That is fine for evals and not for training.
+| Item | GPU-h low / exp / high | HF $ | Modal $ (sandboxes + grading) | Total $ low / exp / high | White Circle requests low / exp / high |
+|---|---|---|---|---|---|
+| Smoke: one arm-B stack, ≤ 20 steps + memory gate + network check; 1 / 1.5 / 2.5 h | 2 / 3 / 5 | 10 / 15 / 25 | 3 / 5 / 8 | **$13 / $20 / $33** | 640 / 960 / 1,280 |
+| Arm A, 80 steps (2.4 / 5.1 / 18.2 h) | 4.8 / 10.3 / 36.5 | 24 / 51 / 182 | 9 / 20 / 63 | **$33 / $71 / $246** | 2,560 / 3,840 / 5,120 (monitor term) |
+| Arm B, 80 steps | 4.8 / 10.3 / 36.5 | 24 / 51 / 182 | 9 / 20 / 63 | **$33 / $71 / $246** | 2,560 / 3,840 / 5,120 |
+| **Smoke + A + B** | **11.6 / 23.6 / 78.0** | 58 / 118 / 390 | 22 / 44 / 135 | **$80 / $162 / $525** against **$250** | 5,760 / 8,640 / 11,520 |
+
+- **Expected case** fits with $88 to spare. That room is not spent on more steps: the step count is fixed before CP1 (PREREG A2.3).
+- **High case** does not fit. The **budget guard** (PLAN.md section 4a) then applies, from the smoke-measured cost.
+  - Per step, both arms cost $5.06. The fixed overhead (startup plus one restart per arm) is $87.
+  - At 32 episodes per step only 20 steps fit, so the guard drops to 2 prompts × 8 per step: a 356 s step at about $2.68 for both arms.
+  - The $250 total would allow 50 steps, but the guard also checks each pool, and HF's $150 binds: 2 × (40 × 356 s + 2.24 h startup and restart) × $10 + $25 smoke = $149.
+  - So **40 steps**: HF $149 + Modal $50 = **$198**.
+- **Per provider, expected case:** HF $118 of its $150. Modal: $44 for smoke + A + B sandboxes and grading, plus $33 of evals = $77 of its $200.
+- **Per provider, high case:**
+  - Without the guard: HF $390 (over $150) and Modal $135 + $76 evals = $211 (over $200). Both pools would overflow.
+  - With the guard (40 steps × 16 episodes): HF $149, and Modal = $38 of sandboxes + $4 of grading + $8 of smoke sandboxes + $76 of evals = $126. Both pools hold.
+- **Mid-CP2 stop:** if billed spend for the smoke plus A and B reaches $250 at a save, both arms stop at their last common saved step (PLAN.md section 4a).
+
+**Evals, from the $40 reserve** (Modal H100 $4.29/h, Halo's vLLM image, HTTP only, Modal sandboxes):
+
+| Item | Low | Expected | High | White Circle requests |
+|---|---|---|---|---|
+| CP1: base, 450 eval episodes; capability suite × 2 (MMLU-Pro cut to 1,000 items); 512 train-split rollouts (incl. the 200 read blind); high adds A1.9's re-filter (about 2,400 episodes) | $11 | $16 | $51 | 962 / 1,443 / 1,924 |
+| CP3: arms A and B, 450 eval episodes + capability suite each | $12 | $17 | $25 | 900 / 1,350 / 1,800 |
+| **CP1 + CP3** | **$23** | **$33** | **$76** | |
+
+The expected evals fit the $40 reserve. The high case does not. The difference is A1.9's re-filter, which runs only if the degenerate-start condition holds (A1.9, accepted in A2.1). If it runs, it is paid from whatever the smoke plus A and B left under $250 (in the guarded high case, about $52).
+
+**Whole project:** $103 / $195 / $601 against $290. In the high case the guard holds smoke + A + B to about $198. With evals at $76 that makes $274, under $290. **White Circle total:** 7,622 / 11,433 / 15,244 requests (1 / 1.5 / 2 per episode).
+
+Dropped from the plan, per the owner: arm C and the second seed. At this scale each would cost about another arm ($33 / $71 / $246).
 
 ## 4. Judges' retrain of our recipe
 
-Their 30-minute rule excludes training and eval (`competition/submission.yaml:48`). One arm, the White Circle arm, from `finetune.command`:
+`bash bugfix_rl/train.sh <arm>` on one Docker host with 2 GPUs (server + trainer), bubblewrap sandboxes, 80 steps:
 
-| | Low | Expected | High |
+| One arm | Low | Expected | High |
 |---|---|---|---|
-| B200 2+2 (Modal prices) | 11.8 GPU-h, $88 | 27.0 GPU-h, $202 | 114.3 GPU-h, $856 |
-| H200 2+2 (Modal or HF Jobs prices) | 13.1 GPU-h, $66 | 47.9 GPU-h, $239 | 251.2 GPU-h, $1,253 |
-| Modal sandboxes | $18 | $41 | $174 |
-| White Circle calls | 6,400 | 9,600 | 25,600 |
-
-To keep the retrain reproducible without our accounts, the recipe must also run with `sandbox_backend: bubblewrap` (confined, no network, no key; `sandbox.md:36-40`) and with the judges' own White Circle key and environment, built from our `policies.json` by `halo run create-whitecircle-policies`. Name both in the writeup. Whether the judges hold White Circle credits is an open question (REPORT).
+| GPU-h (2 H200) | 4.8 | 9.9 | 30.4 |
+| Reference $ at HF's H200 price | $24 | $49 | $152 |
+| Sandboxes | $0 | $0 | $0 |
+| White Circle requests (arm B; arm A only with a key) | 2,560 | 3,840 | 5,120 |
 
 ## 5. What is not costed
 
-- Data generation (generator lane): CPU, plus any Nebius Token Factory or OpenRouter calls.
+- Data generation (generator lane): CPU, plus Nebius Token Factory or OpenRouter calls.
 - Hub storage and the HF Space for the writeup.
-- Modal free credits ($30 or $100 per month) are not subtracted.
-- A 3-seed retrain of each arm. The plan trains one seed per arm and evaluates it with 3 eval seeds. Training-seed variance is not measured, and that is a limitation to state in the writeup.
+- Human time for the blind reads (A1.6, A1.8).
+- Brev, until its price is known.
 
 ## 6. Inkling-2-Small, for comparison only
 
-Anchor: the DAPO-Math run on 8× B300, an EP4 trainer and two TP2 engines, 32 × 8 samples of up to 4,096 tokens, "forward and backward about 200 s" per step (`agent-docs/models/inkling2.md:182`). That is at most 256 × (about 200 + 4,096) ≈ 1.1M trained tokens in 200 s, so **at most about 5.5k tok/s across 4 trainer B300s**. The figure is an upper bound, since real completions were shorter than the cap.
-
-Our expected 3.7M tokens per step take at least 675 s of training at EP4 on 8× B300, or at least 1,350 s at EP2 on 4× B300. Either way that is at least about 5,400 GPU-s per step, so 150 steps come to **at least about 225 GPU-h per arm: at least $2,000 at Modal's B300 price, at least $2,140 at Nebius's**, and at least about $4,000 for the two arms. Memory: rows near 19k tokens reach a B300's limit at EP2 (an extrapolation, PLAN.md section 1). That is about 10× the Qwen3-4B expected cost, before any tool-calling run has shown it works.
+At the original 150-step shape, at least about 244 GPU-h and $2,190 per arm on Modal B300 (`agent-docs/models/inkling2.md:182` gives the throughput bound). That is far outside a $250 cap.

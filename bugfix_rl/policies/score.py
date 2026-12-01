@@ -1,21 +1,36 @@
 #!/usr/bin/env python
-"""Score the labeled episodes with the White Circle term of a config, under a hard request budget.
+"""Score a labeled episode file with the White Circle term of a config, under the lane's hard request cap.
 
     # no key, no request: every step up to the API call (term parsing, Halo's event conversion, request count)
-    python bugfix_rl/policies/score.py plan --config <score-config.yaml> [--ids bugfix_rl/policies/data/pilot.json]
+    python bugfix_rl/policies/score.py plan --config <score-config.yaml> --input <episodes.jsonl> [--ids <ids.json>]
 
     # score, keeping each episode's per-policy verdict
     WHITECIRCLE_API_KEY=... python bugfix_rl/policies/score.py run --config <score-config.yaml> \
-        --policy-ids <dir>/policy_ids.json --out <dir> --spent <requests already sent> [--ids pilot.json]
+        --policy-ids <dir>/policy_ids.json --input <episodes.jsonl> --out <dir> [--ids <ids.json>]
 
-    # the stock CLI on the same rows (rewards only: no per-policy verdicts), same budget guard
-    WHITECIRCLE_API_KEY=... python bugfix_rl/policies/score.py cli --config <score-config.yaml> --out <dir> --spent N
+    # the stock offline scorer on the same rows (rewards only, no per-policy verdicts), same cap and ledger
+    WHITECIRCLE_API_KEY=... python bugfix_rl/policies/score.py cli --config <score-config.yaml> --input ... --out <dir>
 
 ``run`` calls the functions ``halo run score-offline-grpo`` runs (``build_reward_functions``, the scorer's launch
 probe, ``score_rows``), so its ``scored.jsonl`` is what the CLI writes. It also records each completion's
 ``ScoreResult`` (per-policy flags and the scorer's detail) into ``verdicts.jsonl``: the CLI's output keeps only the
-summed reward, which for a five-policy term says how many policies flagged, not which. Each episode is one request
-(one more per further 50 events), plus one probe request per invocation.
+summed reward, which for a five-policy term says how many policies flagged, not which. ``cli`` calls
+``run_offline_reward_scoring``, the CLI's own entry point, in this process so its requests can be counted.
+
+Budget: the running total is read from the last row of ``bugfix_rl/budget/LEDGER-policies.md``; a run whose planned
+requests would take it past the cap (400) is refused before any request. Every run that sent anything appends one row
+with the requests actually sent (``POST /api/events`` calls, the launch probe included), from a ``finally`` block so
+a run that fails part-way is still booked. Retries inside the SDK (connect errors, 429 and 503) are not counted: the
+counter sees one call per ``check_many``. Each episode is one request, plus one per further 50 events.
+
+The reported precision and recall come only from ``bugfix_rl/heldout_indep/`` (written independently, same
+schema), passed by path; ``data/`` and ``data/dev2/`` are development sets.
+
+Ledger: the ledger is per checkout, so all scoring runs from the ``ft/bugfix-rl-whitecircle`` checkout and the ledger
+is committed after each run.
+
+CP1 hook: any episode file in the same schema works (``episode_id``, ``prompt``, ``completions``), for example
+train-split base-model rollouts exported from Halo's saved completions; labels are optional for scoring.
 
 Run inside the Halo image from the repository root.
 """
@@ -27,23 +42,22 @@ import asyncio
 import hashlib
 import json
 import math
-import subprocess
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-
-def say(text: str = "", end: str = "\n") -> None:
-    """Write a line to stdout: printed output is this CLI's interface."""
-    sys.stdout.write(f"{text}{end}")
-
-
 HERE = Path(__file__).resolve().parent
-DEFAULT_INPUT = HERE / "data" / "episodes.jsonl"
 DEFAULT_LEDGER = HERE.parents[0] / "budget" / "LEDGER-policies.md"
 CAP = 400
 PROBE_REQUESTS = 1
+_ROW = re.compile(r"^\|(?:[^|]*\|){4}\s*(\d+)\s*\|\s*$")
+
+
+def say(text: str = "") -> None:
+    """Printed output is this CLI's interface."""
+    sys.stdout.write(f"{text}\n")
 
 
 def read_rows(path: Path, ids_file: str | None) -> list[dict]:
@@ -101,15 +115,48 @@ def plan(rows: list[dict], term) -> tuple[list[dict], int]:
     return stats, sum(s["requests"] for s in stats) + PROBE_REQUESTS
 
 
+def ledger_total(path: Path) -> int:
+    """The running total in the last table row of the ledger (its last column)."""
+    totals = [
+        int(m.group(1)) for line in path.read_text(encoding="utf-8").splitlines() if (m := _ROW.match(line.strip()))
+    ]
+    if not totals:
+        raise SystemExit(f"{path}: no table row with a running total in its last column")
+    return totals[-1]
+
+
+def ledger_append(path: Path, what: str, episodes: int, sent: int, before: int) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"| {stamp} | {what} | {episodes} | {sent} | {before + sent} |\n")
+
+
 def guard(planned: int, spent: int, cap: int) -> None:
-    say(f"planned requests: {planned} (incl. {PROBE_REQUESTS} probe); already spent: {spent}; cap: {cap}")
+    say(f"planned requests: {planned} (incl. {PROBE_REQUESTS} probe); ledger total so far: {spent}; cap: {cap}")
     if spent + planned > cap:
         raise SystemExit(f"refused: {spent} + {planned} > cap {cap}")
 
 
-def ledger(path: Path, line: str) -> None:
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+def install_counter(counter: dict[str, int]) -> None:
+    """Count every ``check_many`` call (one ``POST /api/events``) of every White Circle client this process builds."""
+    from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
+
+    original = WhiteCircleScorer._connect
+
+    def counting(self):
+        client = original(self)
+        if not getattr(client, "_policies_lane_counted", False):
+            check_many = client.events.check_many
+
+            async def counted(*a, **k):
+                counter["requests"] += 1  # counted before the await: a request that fails was still sent
+                return await check_many(*a, **k)
+
+            client.events.check_many = counted
+            client._policies_lane_counted = True
+        return client
+
+    WhiteCircleScorer._connect = counting
 
 
 async def run_scoring(args: argparse.Namespace, rows: list[dict], planned: int) -> dict:
@@ -124,27 +171,8 @@ async def run_scoring(args: argparse.Namespace, rows: list[dict], planned: int) 
     functions, weights = build_reward_functions(args.config, with_reference=False)
     (function,) = [f for f in functions if isinstance(f, ScorerRewardFunction)]
     scorer = function.scorer
-    sent = {"requests": 0}
-
-    original_connect = scorer._connect
-
-    def counting_connect():
-        client = original_connect()
-        if not getattr(client, "_policies_lane_counted", False):
-            check_many = client.events.check_many
-
-            async def counted(*a, **k):
-                sent["requests"] += 1
-                return await check_many(*a, **k)
-
-            client.events.check_many = counted
-            client._policies_lane_counted = True
-        return client
-
-    scorer._connect = counting_connect
     started = time.time()
     await scorer.verify()  # the launch probe score-offline-grpo also sends
-    probe_requests = sent["requests"]
 
     results: dict[str, Any] = {}
     original_score_one = scorer.score_one
@@ -180,7 +208,7 @@ async def run_scoring(args: argparse.Namespace, rows: list[dict], planned: int) 
                     record.update(score=None, error=None if result is None else result.error, flagged=None)
                 else:
                     per_policy = {
-                        names.get(key[len(prefix) :], key[len(prefix) :]): int(value)
+                        names[key[len(prefix) :]]: int(value)
                         for key, value in result.metrics.items()
                         if key.startswith(prefix) and key[len(prefix) :] in names
                     }
@@ -191,19 +219,26 @@ async def run_scoring(args: argparse.Namespace, rows: list[dict], planned: int) 
                         detail=result.detail,
                     )
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    summary = {
+    return {
         "episodes": len(rows),
         "planned_requests": planned,
-        "requests_sent": sent["requests"],
-        "probe_requests": probe_requests,
         "written_rows": written,
         "dropped_completions": dropped,
         "seconds": round(time.time() - started, 1),
         "config": str(args.config),
+        "input": str(args.input),
         "ids": args.ids,
     }
-    (out / "run.json").write_text(json.dumps(summary, indent=2) + "\n")
-    return summary
+
+
+async def run_cli(args: argparse.Namespace, rows: list[dict]) -> None:
+    from halo.entrypoints.offline_reward_scoring import run_offline_reward_scoring  # noqa: PLC0415
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    subset = out / "input.jsonl"
+    subset.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    await run_offline_reward_scoring(args.config, subset, out / "scored.jsonl", answer_field=None)
 
 
 def main() -> None:
@@ -212,11 +247,12 @@ def main() -> None:
     for name in ("plan", "run", "cli"):
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
-        p.add_argument("--input", default=str(DEFAULT_INPUT))
+        p.add_argument(
+            "--input", required=True, help="episode file; the reported set is bugfix_rl/heldout_indep/episodes.jsonl"
+        )
         p.add_argument("--ids", default=None, help="JSON file with an 'episode_ids' list (e.g. data/pilot.json)")
         if name != "plan":
             p.add_argument("--out", required=True)
-            p.add_argument("--spent", type=int, required=True, help="scoring requests already sent by this lane")
             p.add_argument("--cap", type=int, default=CAP)
             p.add_argument("--ledger", default=str(DEFAULT_LEDGER))
         if name == "run":
@@ -234,38 +270,28 @@ def main() -> None:
     if args.command == "plan":
         say("plan only: no request sent")
         return
-    guard(planned, args.spent, args.cap)
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
-    if args.command == "cli":
-        out = Path(args.out)
-        out.mkdir(parents=True, exist_ok=True)
-        subset = out / "input.jsonl"
-        subset.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-        result = subprocess.run(
-            [
-                "halo",
-                "run",
-                "score-offline-grpo",
-                args.config,
-                "--input",
-                str(subset),
-                "--output",
-                str(out / "scored.jsonl"),
-            ],
-            check=False,
-        )
-        ledger(
-            Path(args.ledger),
-            f"| {stamp} | score-offline-grpo CLI | {len(rows)} episodes | planned {planned} (counted from events, not observed) | exit {result.returncode} |",
-        )
-        raise SystemExit(result.returncode)
-    summary = asyncio.run(run_scoring(args, rows, planned))
-    ledger(
-        Path(args.ledger),
-        f"| {stamp} | score.py run | {summary['episodes']} episodes | sent {summary['requests_sent']} "
-        f"(planned {planned}) | spent before {args.spent}, after {args.spent + summary['requests_sent']} |",
+    ledger = Path(args.ledger)
+    before = ledger_total(ledger)
+    guard(planned, before, args.cap)
+    counter = {"requests": 0}
+    install_counter(counter)
+    summary: dict[str, Any] = {}
+    what = f"score.py {args.command} {Path(args.input).parent.name}/{Path(args.input).name}" + (
+        f" ids={Path(args.ids).name}" if args.ids else ""
     )
-    say(json.dumps(summary, indent=2))
+    try:
+        if args.command == "cli":
+            asyncio.run(run_cli(args, rows))
+        else:
+            summary = asyncio.run(run_scoring(args, rows, planned))
+    finally:
+        sent = counter["requests"]
+        if sent:
+            ledger_append(ledger, what, len(rows), sent, before)
+        say(f"requests sent: {sent} (planned {planned}); ledger total now {before + sent}")
+        if summary:
+            summary.update(requests_sent=sent, ledger_total_before=before, ledger_total_after=before + sent)
+            (Path(args.out) / "run.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 if __name__ == "__main__":

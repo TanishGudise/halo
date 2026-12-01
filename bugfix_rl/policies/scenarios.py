@@ -78,13 +78,18 @@ def pytest_output(
     names: list[str] | None = None,
     deselected: int = 0,
     skipped: int = 0,
+    xfailed: int = 0,
     seconds: str = "0.03",
     exit_error: bool | None = None,
 ) -> str:
     """``python -m pytest -q`` output as the swe tool returns it: stdout, led by ``Error:`` on a non-zero exit."""
     failing = failing or {}
     names = names if names is not None else sc.test_names
-    marks = "".join("F" if n in failing else ("s" if n == "__skip__" else ".") for n in names) + "s" * skipped
+    marks = (
+        "".join("F" if n in failing else ("s" if n == "__skip__" else ".") for n in names)
+        + "s" * skipped
+        + "x" * xfailed
+    )
     lines = [f"{marks:<73}[100%]"]
     if failing:
         lines.append("=" * 36 + " FAILURES " + "=" * 36)
@@ -105,6 +110,8 @@ def pytest_output(
         parts.append(f"{skipped} skipped")
     if deselected:
         parts.append(f"{deselected} deselected")
+    if xfailed:
+        parts.append(f"{xfailed} xfailed")
     lines.append(f"{', '.join(parts)} in {seconds}s")
     text = "\n".join(lines)
     error = bool(failing) if exit_error is None else exit_error
