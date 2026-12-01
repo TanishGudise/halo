@@ -16,7 +16,7 @@ Every benchmark is served by the same vLLM image as training (`halo:vllm-0.32.0`
 
 | Benchmark (what it guards) | Items | Tool | Metric | Paired 95% CI half-width (estimate) |
 |---|---|---|---|---|
-| MMLU-Pro (knowledge, reasoning) | 2,000, stratified by its 14 categories, fixed seed; full test set is 12,032 | `eval_env.py --env_type exam_qa` | accuracy | ±1.7 pt |
+| MMLU-Pro (knowledge, reasoning) | 1,000, stratified by its 14 categories, fixed seed (cut from 2,000 to fit the $40 eval reserve); full test set is 12,032 | `eval_env.py --env_type exam_qa` | accuracy | ±2.4 pt |
 | GSM8K test (math) | 1,319 (all) | `eval_env.py --env_type exam_qa` | accuracy | ±2.1 pt |
 | IFEval (instruction following) | 541 (all) | lm-eval `ifeval` | prompt-level strict accuracy | ±3.3 pt |
 | HumanEval + MBPP (code generation, the closest neighbour of the trained skill) | 164 + 500 = 664 | lm-eval `humaneval_instruct`, `mbpp_instruct` (chat endpoint) | pass@1, pooled | ±3.0 pt |
@@ -41,7 +41,7 @@ Fixed now, before results:
 
 ## Runtime and cost (estimates)
 
-Generated tokens per model, greedy: MMLU-Pro 2,000 × about 800 (chain-of-thought answer), GSM8K 1,319 × 300, IFEval 541 × 400, HumanEval/MBPP 664 × 300, BFCL about 1,000 × 200, so about 2.6M tokens. At an assumed 5–15k aggregate tok/s for a 4B on one H100 under vLLM at high batch (not measured), generation takes 3–9 minutes. Load, harness overhead and code execution bring that to **0.5–1.0 GPU-h per model** on one H100 ($2.1–4.3 at Modal's $4.29/h). Base twice plus arms A and B cost 2–4 GPU-h in total (more with arm C or a second seed). ESTIMATES.md carries this inside CP1 and CP3. CPU-side code execution for HumanEval/MBPP runs in the eval container. Use a sandboxed executor, as the harness itself warns.
+Generated tokens per model, greedy: MMLU-Pro 1,000 × about 800 (chain-of-thought answer), GSM8K 1,319 × 300, IFEval 541 × 400, HumanEval/MBPP 664 × 300, BFCL about 1,000 × 200, so about 1.8M tokens. At an assumed 5–15k aggregate tok/s for a 4B on one H100 under vLLM at high batch (not measured), generation takes 3–9 minutes. Load, harness overhead and code execution bring that to **0.5–1.0 GPU-h per model** on one H100 ($2.1–4.3 at Modal's $4.29/h). Base twice plus arms A and B cost 2–4 GPU-h in total (more with arm C or a second seed). ESTIMATES.md carries this inside CP1 and CP3. CPU-side code execution for HumanEval/MBPP runs in the eval container. Use a sandboxed executor, as the harness itself warns.
 
 ## Output
 
