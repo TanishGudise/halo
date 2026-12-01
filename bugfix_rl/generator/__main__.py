@@ -48,6 +48,11 @@ def cmd_pool(args: argparse.Namespace) -> int:
 
 def cmd_mint(args: argparse.Namespace) -> int:
     cache = Path(args.cache).resolve()
+    newer_than = None
+    if args.newer_than_split:
+        latest = json.loads(Path(args.newer_than_split).read_text())["latest_train_fix"]
+        newer_than = dt.datetime.fromisoformat(latest.replace("Z", "+00:00"))
+        log.info("fresh items: only fixes after the latest train fix, %s", latest)
     try:
         runner = make_runner(args.runner, cache, args.unsandboxed)
     except RunnerError as exc:
@@ -64,6 +69,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         args.max_per_repo,
         args.workers,
         args.repos.split(",") if args.repos else None,
+        newer_than,
     )
     sys.stdout.write(
         json.dumps({k: report[k] for k in ("tasks", "tasks_with_hidden", "candidates", "candidates_tried", "seconds")})
@@ -178,6 +184,11 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--runner", default="auto", choices=["auto", "docker", "bwrap", "local"])
     sm.add_argument("--unsandboxed", action="store_true", help="allow --runner local (no isolation)")
     sm.add_argument("--repos", default=None, help="comma-separated owner/name subset of the pool")
+    sm.add_argument(
+        "--newer-than-split",
+        default=None,
+        help="split file (bugfix_rl/data/split.json): keep only fixes strictly after its latest train fix",
+    )
     sm.set_defaults(func=cmd_mint)
 
     ss = sub.add_parser("split", help="split minted tasks into train and eval by repository and time")

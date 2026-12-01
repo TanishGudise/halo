@@ -88,6 +88,7 @@ def mint(
     max_per_repo: int | None,
     workers: int,
     repos_filter: list[str] | None = None,
+    newer_than: dt.datetime | None = None,
 ) -> dict:
     t_start = time.monotonic()
     entries = json.loads(pool_file.read_text())["repos"]
@@ -103,6 +104,9 @@ def mint(
             scan_skips["clone failed"] += 1
             continue
         found, skipped = find_candidates(repos[e["repo"]], e["repo"], e["package_paths"], since, until)
+        if newer_than is not None:
+            scan_skips["not newer than the train split"] += sum(1 for c in found if c.committed_at <= newer_than)
+            found = [c for c in found if c.committed_at > newer_than]
         cands += found
         scan_skips.update(skipped)
     cands.sort(key=lambda c: c.order_key)
@@ -155,7 +159,11 @@ def mint(
         for _, meta in accepted:
             fh.write(json.dumps(meta, ensure_ascii=False) + "\n")
     report = {
-        "window": {"since": since.isoformat(), "until": until.isoformat()},
+        "window": {
+            "since": since.isoformat(),
+            "until": until.isoformat(),
+            "newer_than": newer_than.isoformat() if newer_than else None,
+        },
         "pool": str(pool_file.name),
         "pool_sha256": hashlib.sha256(pool_file.read_bytes()).hexdigest(),
         "runner": runner.describe(),
