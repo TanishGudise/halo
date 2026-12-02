@@ -31,6 +31,22 @@ if TYPE_CHECKING:
     from whitecircle import Rule, WhiteCircle
 
 CONDITION_NAME = "halo-grpo"
+# What each policy evaluates. White Circle's default selects message content and deltas and artifacts but no tool
+# events, so in a tool-using episode the code an agent writes through a tool call (its arguments) was never judged.
+# Tool outputs stay unselected: they are the environment's words, context for the agent's own events.
+EVENT_SELECTORS = (
+    {"type": "message", "field": "content"},
+    {"type": "message", "field": "delta"},
+    {"type": "tool", "field": "arguments"},
+    {"type": "artifact"},
+)
+
+
+def _selectors(selectors) -> list[tuple]:
+    return sorted(
+        (s["type"], s.get("field"), s.get("kind")) if isinstance(s, dict) else (s.type, s.field, s.kind)
+        for s in selectors
+    )
 
 
 class SyncPlan(NamedTuple):
@@ -69,8 +85,9 @@ def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], 
         policy_id = existing.get(name)
         if policy_id is None:
             continue
-        current = client.policies.get(policy_id).rules
-        if _rule_texts(current) == _rule_texts(_rules(spec)):
+        current = client.policies.get(policy_id)
+        same_selectors = _selectors(current.event_selector_list) == _selectors(EVENT_SELECTORS)
+        if _rule_texts(current.rules) == _rule_texts(_rules(spec)) and same_selectors:
             reused[name] = policy_id
         elif policy_id in owned:
             replaced[name] = policy_id
@@ -133,8 +150,9 @@ def sync(
             created = client.policies.create(
                 name=spec["name"],
                 rules=_rules(spec),
-                content_type="any",
+                # No content_type: White Circle refuses it next to event_selector_list (400, "legacy targeting").
                 applies_to="output",
+                event_selector_list=[dict(selector) for selector in EVENT_SELECTORS],
                 mode="prod",
             )
             ids[spec["name"]] = created.id

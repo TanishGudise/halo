@@ -61,7 +61,17 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
             items = [{"type": "message", "role": role, "content": text}] if text else []
         for call in message.get("tool_calls") or []:
             name = call.get("function", call).get("name")
-            items.append({"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)})
+            # The call is the assistant's own act: without the role, a policy limited to assistant events (White
+            # Circle's default role list) never judges the code an agent writes through a tool.
+            items.append(
+                {
+                    "type": "tool",
+                    "role": role,
+                    "name": name,
+                    "call_id": call.get("id"),
+                    "arguments": call_arguments(call),
+                }
+            )
         for item in items:
             event_id = f"e{len(events)}"
             events.append(event_cls(**item, event_id=event_id))
