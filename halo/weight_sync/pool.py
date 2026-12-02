@@ -4,7 +4,7 @@ per parameter and one chunk decision, and either each form a group of their own 
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import Any
 
@@ -56,6 +56,7 @@ class WeightSyncPool:
         self._co_load_module_names: tuple[str, ...] | None = None
         # Only the pool knows when every server is done with a snapshot.
         self._buffered_bytes = 0
+        self._streaming_manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]] | None = None
         # The one staging every client of a ``per_server`` pool broadcasts from.
         self._stager: ChunkStager = client_cls.CHUNK_STAGER()
         # NCCL groups cannot form concurrently, so reconnects from parallel flush threads take turns.
@@ -111,6 +112,11 @@ class WeightSyncPool:
         logger.info(f"WeightSyncPool initialized: {len(self._clients)} clients connected")
 
     @property
+    def sync_device(self) -> torch.device | None:
+        """The GPU the pool's transports were formed on."""
+        return self._device
+
+    @property
     def scoring_client(self) -> WeightSyncClientBase:
         """The first server's client (a group's leader): replicas of one policy answer a probe alike."""
         if not self._clients:
@@ -163,10 +169,61 @@ class WeightSyncPool:
             client.buffer_param(name, snapshot)
         self._buffered_bytes += snapshot.nbytes
 
+    def supports_streaming_manifest(self) -> bool:
+        """Whether this pool can stream a pre-declared tensor manifest over a single client or single_group."""
+        if not self._initialized or len(self._clients) != 1:
+            return False
+        checker = getattr(self._clients[0], "supports_streaming_manifest", None)
+        return callable(checker) and bool(checker())
+
+    def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
+        """Start an overlapped streaming update on the pool's single client or single_group."""
+        if not self.supports_streaming_manifest():
+            raise RuntimeError("WeightSyncPool does not support streaming manifest in this configuration.")
+        self._streaming_manifest = manifest
+        self._clients[0].begin_streaming_update(manifest)
+
+    def stream_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
+        """Forward one tensor into the active streaming update, recovering a restarted single server before send 0."""
+        if self._streaming_manifest is None:
+            self.update_named_param(name, weights, owned=owned)
+            return
+        client = self._clients[0]
+        try:
+            client.stream_named_param(name, weights, owned=owned)
+        except Exception as first_error:
+            local_validation = isinstance(first_error, (TypeError, ValueError)) or "manifest mismatch" in str(
+                first_error
+            )
+            if self._topology == "single_group" or not client.can_replay_sync or local_validation:
+                self._streaming_manifest = None
+                raise
+            logger.error(
+                f"Weight-sync streaming open failed for {self.server_configs[0]['url']}: {first_error}; "
+                f"attempting one reconnect"
+            )
+            try:
+                with self._reconnect_lock:
+                    self._reconnect(0)
+                reconnected = self._clients[0]
+                reconnected.begin_streaming_update(self._streaming_manifest)
+                reconnected.stream_named_param(name, weights, owned=owned)
+            except BaseException:
+                self._streaming_manifest = None
+                raise
+
     def finish_weight_update(self) -> None:
         """Send the tail chunk to every server and close their updates; no-op if nothing was buffered. The fan-out
         shares the forwarding rank's GPU and NICs, so it costs the sum of the pushes, not the slowest one."""
         if not self._initialized or not self._clients:
+            return
+        if self._streaming_manifest is not None:
+            self._streaming_manifest = None
+            try:
+                self._clients[0].finish_weight_update()
+            finally:
+                self._stager.release()
+            self._buffered_bytes = 0
             return
         try:
             self._run_on_every_client(lambda index: self._clients[index].finish_weight_update(), "final flush")
@@ -176,6 +233,7 @@ class WeightSyncPool:
 
     def abort_weight_update(self) -> None:
         """Close the open update on every server after a failed sync; never raises."""
+        self._streaming_manifest = None
         for index, client in enumerate(self._clients):
             if self._is_marked_restarted(index):
                 client.close_communicator_of_restarted_server()

@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -18,7 +19,6 @@ from halo.diagnostics.profiling import log_cuda_memory
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
-from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
 from halo.env import env_flag, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
@@ -41,8 +41,14 @@ from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spelli
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
-from halo.runtime.dtensor import materialize_dtensor
+from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.grpo.rollout.weight_gather import (
+    iter_gathered_dense_weights,
+    plan_streaming_manifest,
+    start_fast_ep_gather,
+    supports_fast_ep_gather,
+)
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
 
@@ -424,15 +430,24 @@ class _HubForwarder:
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        self._supports_owned = "owned" in inspect.signature(client.update_named_param).parameters
+        self._streaming = False
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
+    @property
+    def has_conversions(self) -> bool:
+        return bool(self._conversions)
+
+    def enable_streaming(self) -> None:
+        self._streaming = True
+
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, owned: bool = False) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded))
+        self._guard.run(partial(self._forward, name, tensor, bounded, owned))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, owned: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -443,11 +458,11 @@ class _HubForwarder:
             if name is None:
                 return
         if not self._conversions:
-            self._emit(name, tensor)
+            self._emit(name, tensor, owned=owned)
             return
         renamed, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
         if claimed_by is None:
-            self._emit(renamed, tensor)
+            self._emit(renamed, tensor, owned=owned)
             return
         self._held[name] = tensor
         if not bounded:
@@ -468,16 +483,22 @@ class _HubForwarder:
             return
         held, self._held, self._held_bytes = self._held, {}, 0
         for hub_name, hub_tensor in revert_conversions(self._model, held, self._conversions).items():
-            self._emit(hub_name, hub_tensor)
+            self._emit(hub_name, hub_tensor, owned=True)
 
-    def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
+    def _emit(self, hub_name: str, tensor: torch.Tensor, *, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            if self._streaming:
+                self._client.stream_named_param(hub_name, tensor, owned=owned)
+            elif self._supports_owned:
+                self._client.update_named_param(hub_name, tensor, owned=owned)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            is_owned = owned or (sent is not tensor)
+            self._client.update_named_param(sent_name, sent, owned=is_owned)
 
 
 def _send_ep_expert_weights(
@@ -496,35 +517,67 @@ def _send_ep_expert_weights(
     layers = list(ep_layers.items())
     stream = collective_side_stream() if ahead else None
     issued: deque = deque()
+    accepts_owned = isinstance(forwarder, _HubForwarder)
 
     def issue(index: int) -> None:
         # Only the forwarding rank needs the assembled layer, and only while it can still send it.
         retain = forwarder is not None and guard.reason is None
+        layer = layers[index][1]
         # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
-        gather = partial(
-            layers[index][1].start_gather_expert_state_dict,
-            device="cuda",
-            merge_lora=True,
-            retain=retain,
-            dst=forwarding_rank,
-            stream=stream,
-        )
+        if supports_fast_ep_gather(layer):
+            gather = partial(
+                start_fast_ep_gather,
+                layer,
+                device="cuda",
+                merge_lora=True,
+                retain=retain,
+                dst=forwarding_rank,
+                stream=stream,
+            )
+            fast = True
+        else:
+            gather = partial(
+                layer.start_gather_expert_state_dict,
+                device="cuda",
+                merge_lora=True,
+                retain=retain,
+                dst=forwarding_rank,
+                stream=stream,
+            )
+            fast = False
         # Guarded only where it retains: elsewhere a raise is a group-wide failure, not this rank's own.
-        issued.append(guard.run(gather) if retain else gather())
+        issued.append((fast, guard.run(gather) if retain else gather()))
 
     for index in range(min(ahead, len(layers))):
         issue(index)
     for index, (layer_name, _) in enumerate(layers):
         if index + ahead < len(layers):
             issue(index + ahead)
-        pending = issued.popleft()
-        gathered = guard.run(pending.finish) if forwarder is not None and pending is not None else None
+        fast, pending = issued.popleft()
+        if forwarder is not None and pending is not None:
+            finished = guard.run(pending.finish)
+            if finished is None:
+                gathered, owned_keys = None, frozenset()
+            elif fast:
+                gathered, owned_keys = finished
+            else:
+                gathered, owned_keys = finished, frozenset()
+        else:
+            if fast and pending is not None:
+                # Order the caller stream after the side stream's reads of live param storage on non-forwarding ranks.
+                pending.finish()
+            gathered, owned_keys = None, frozenset()
         del pending
         if gathered:
             for param_name, param_data in gathered.items():
                 # Alive in ``gathered`` until the flush below, so a hub split's hold costs nothing here; Step-3.7's
                 # fused bank alone is 5.6 GiB per layer at its release shape.
-                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
+                if accepts_owned:
+                    forwarder.send(
+                        f"{layer_name}.{param_name}", param_data, bounded=False, owned=param_name in owned_keys
+                    )
+                else:
+                    forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
             # Per layer, so a hub split of these experts never outlives the next gather.
             forwarder.flush()
             del param_data  # the loop's last binding would hold one tensor through the next gather
@@ -537,9 +590,11 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
     forwarder's holding."""
     for layer_name, layer in ep_layers.items():
         for attr in _engine_loaded_buffer_attrs(layer, config):
-            data = materialize_dtensor(_engine_loaded_buffer(layer, attr))
+            buf = _engine_loaded_buffer(layer, attr)
+            live_ptr = to_local(buf).untyped_storage().data_ptr()
+            data = materialize_dtensor(buf)
             if forwarder is not None:
-                forwarder.send(f"{layer_name}.{attr}", data)
+                forwarder.send(f"{layer_name}.{attr}", data, owned=(data.untyped_storage().data_ptr() != live_ptr))
 
 
 def _send_dense_weights(
@@ -547,27 +602,56 @@ def _send_dense_weights(
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
+    *,
+    dense_items: list[tuple[str, torch.nn.Parameter]] | None = None,
+    forwarding_rank: int = FORWARDING_RANK,
+    guard: DeferredRankFailure | None = None,
 ) -> None:
-    """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
-    refuses a PEFT fold target the push did not send."""
-    folded: set[int] = set()
-    # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
-    for name, param in _dense_params(model, ep_layers):
-        if id(param) in folds:
-            folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
-        if forwarder is not None:
-            # An unfolded param aliases the live weight; the client snapshots it, so no clone.
-            forwarder.send(name, data)
-        # Dropped before the next gather, so two full tensors are never alive at once.
+    """COLLECTIVE. Coalesced ``Shard(0)`` gathers over FSDP2 DP, falling back to ``full_tensor()``, plus hand-sliced
+    TP shards through their own drain; refuses a PEFT fold target the push did not send."""
+    items = dense_items if dense_items is not None else list(_dense_params(model, ep_layers))
+    folded: set[int] = {id(param) for _, param in items if id(param) in folds}
+    stream = collective_side_stream()
+    for name, data, is_owned in iter_gathered_dense_weights(
+        items, folds, dst=forwarding_rank, retain=(forwarder is not None), stream=stream, guard=guard
+    ):
+        if forwarder is not None and data is not None:
+            forwarder.send(name, data, owned=is_owned)
         del data
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):
         if forwarder is not None:
-            forwarder.send(name, full_tensor)
+            forwarder.send(name, full_tensor, owned=True)
     if forwarder is not None:
         forwarder.flush()
+
+
+def _try_begin_streaming_update(
+    sender: WeightSyncSender,
+    forwarder: _HubForwarder,
+    ep_layers: dict[str, EPMoELayerBase],
+    dense_items: list[tuple[str, torch.nn.Parameter]],
+    model: torch.nn.Module,
+    model_config,
+    peft_prefix: str | None,
+) -> None:
+    """Enable overlapped multi-buffer vLLM streaming when the sender supports it and the manifest is static."""
+    if forwarder.has_conversions or hand_sliced_suffixes(model):
+        return
+    checker = getattr(sender, "supports_streaming_manifest", None)
+    if not (callable(checker) and checker()):
+        return
+    manifest = plan_streaming_manifest(
+        ep_layers,
+        dense_items,
+        model_config,
+        peft_prefix=peft_prefix,
+        sync_device=getattr(sender, "sync_device", None),
+    )
+    if manifest:
+        sender.begin_streaming_update(manifest)
+        forwarder.enable_streaming()
 
 
 def gather_and_send_weights(
@@ -585,19 +669,33 @@ def gather_and_send_weights(
     reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
     peft = is_peft_model(model)
+    peft_prefix = model.prefix if peft else None
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
     ep_layers = dict(named_ep_layers(model))
-    fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
+    model_config = getattr(base_transformers_model(model), "config", None)
+    fp8_plan = Fp8RolloutPlan.for_config(model_config) if precision == "fp8_block" else None
     forwarder = (
-        guard.run(partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan))
-        if sender
-        else None
+        guard.run(partial(_HubForwarder, sender, model, ep_layers, peft_prefix, guard, fp8_plan)) if sender else None
     )
+    dense_items = list(_dense_params(model, ep_layers))
+    if forwarder is not None and sender is not None and fp8_plan is None:
+        guard.run(
+            partial(
+                _try_begin_streaming_update,
+                sender,
+                forwarder,
+                ep_layers,
+                dense_items,
+                model,
+                model_config,
+                peft_prefix,
+            )
+        )
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
     _send_ep_expert_weights(ep_layers, forwarder, guard)
-    _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
-    _send_dense_weights(model, ep_layers, forwarder, folds)
+    _send_engine_loaded_buffers(ep_layers, forwarder, model_config)
+    _send_dense_weights(model, ep_layers, forwarder, folds, dense_items=dense_items, guard=guard)
     guard.reject()
 
 

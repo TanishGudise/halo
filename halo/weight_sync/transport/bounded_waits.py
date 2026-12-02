@@ -22,12 +22,27 @@ def _aborting_on_failure(abort: Callable[[], None]) -> Iterator[None]:
         raise
 
 
-def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:
-    """Wait for a recorded ``event``; when ``timeout_s`` passes or the wait fails, ``abort`` the transport (a
-    kernel spinning on a dead peer hangs every later device sync) and raise."""
+# Adaptive poll floor/ceiling for bounded_event_sync: avoids 1 ms quantization on fast NVLink buffers while yielding.
+_POLL_INITIAL_S = 0.00005
+_POLL_MAX_S = 0.001
+
+
+def bounded_event_sync(
+    event: torch.cuda.Event,
+    timeout_s: float,
+    what: str,
+    *,
+    abort: Callable[[], None],
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    """Wait for a recorded ``event``; when ``timeout_s`` passes, ``cancel`` fires, or the wait fails, ``abort`` the
+    transport (a kernel spinning on a dead peer hangs every later device sync) and raise."""
     deadline = time.monotonic() + timeout_s
+    sleep_s = _POLL_INITIAL_S
     with _aborting_on_failure(abort):
         while not event.query():
+            if cancel is not None and cancel():
+                raise RuntimeError(f"NCCL weight-sync {what} aborted because the server rejected the update")
             if time.monotonic() > deadline:
                 raise RuntimeError(
                     f"NCCL weight-sync {what} did not complete within {timeout_s:.0f}s — the peer "
@@ -39,13 +54,20 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
                     f"(NCCL_CUMEM_ENABLE). scripts/profiling/weight_sync_transport.py reports the "
                     f"transport the group actually formed on."
                 )
-            # 1 ms, as the poll is on the per-chunk critical path and still yields the GIL.
-            time.sleep(0.001)
+            time.sleep(sleep_s)
+            sleep_s = min(sleep_s * 2.0, _POLL_MAX_S)
 
 
-def bounded_stream_sync(stream: torch.cuda.Stream, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:
+def bounded_stream_sync(
+    stream: torch.cuda.Stream,
+    timeout_s: float,
+    what: str,
+    *,
+    abort: Callable[[], None],
+    cancel: Callable[[], bool] | None = None,
+) -> None:
     """Drain everything queued on ``stream`` so far, under :func:`bounded_event_sync`'s deadline and abort."""
     event = torch.cuda.Event()
     with _aborting_on_failure(abort):
         event.record(stream)
-    bounded_event_sync(event, timeout_s, what, abort=abort)
+    bounded_event_sync(event, timeout_s, what, abort=abort, cancel=cancel)

@@ -28,7 +28,7 @@ from halo.weight_sync.clients.base import (
     unservable_bailing_model_types,
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced
-from halo.weight_sync.staging import ArenaChunkStager, StagedChunk
+from halo.weight_sync.staging import DoubleArenaChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync, bounded_stream_sync
 from halo.weight_sync.transport.c10d_group import (
     abort_weight_update_group,
@@ -71,7 +71,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     ENGINE_RELEASE = "SGLang 0.5.22"
     GROUP_HOST_ENV = "SGLANG_GROUP_HOST"
     PROBES_GROUP_MEMBERSHIP = True
-    CHUNK_STAGER = ArenaChunkStager
+    CHUNK_STAGER = DoubleArenaChunkStager
     # With no final chunk to ride on, the flush is requested directly, or the new weights serve a stale cache.
     CACHE_FLUSH_ENDPOINT = "/flush_cache"
     UNSERVABLE_MODEL_TYPES = {

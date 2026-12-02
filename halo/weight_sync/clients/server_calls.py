@@ -25,6 +25,8 @@ def map_concurrently(fn: Callable[..., Any], *iterables: Any, max_workers: int |
     items = list(zip(*iterables, strict=False))
     if not items:
         return []
+    if len(items) == 1:
+        return [fn(*items[0])]
     workers = len(items) if max_workers is None else min(len(items), max_workers)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         return list(executor.map(lambda args: fn(*args), items))
@@ -61,6 +63,9 @@ class AsyncCall:
         self.error: Exception | None = None
         self.result = None
         self.name = name
+        self._done = False
+        self._lock = threading.Lock()
+        self._conditions: list[threading.Condition] = []
         self._thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
         self._thread.start()
 
@@ -69,6 +74,27 @@ class AsyncCall:
             self.result = fn()
         except Exception as e:
             self.error = e
+        finally:
+            with self._lock:
+                self._done = True
+                conditions = self._conditions
+                self._conditions = []
+            for condition in conditions:
+                with condition:
+                    condition.notify_all()
+
+    def attach_condition(self, condition: threading.Condition) -> None:
+        """Notify ``condition`` when this call finishes, or immediately if already done."""
+        with self._lock:
+            done = self._done
+            if not done:
+                self._conditions.append(condition)
+        if done:
+            with condition:
+                condition.notify_all()
+
+    def is_done(self) -> bool:
+        return self._done
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -89,16 +115,31 @@ class AsyncCall:
 
 
 def wait_for_calls(calls: list[AsyncCall], timeout: float) -> None:
-    """Block until every call returned, raising as soon as one fails. Polled, as the halves of a group formation
-    complete only together and a serial join would park once the other side failed."""
+    """Block until every call returned, raising as soon as one fails. Signalled by a shared condition variable so
+    completion wakes immediately instead of paying a fixed poll sleep per chunk."""
+    if not calls:
+        return
+    condition = threading.Condition()
+    all_signalling = True
+    for call in calls:
+        attach = getattr(call, "attach_condition", None)
+        if attach is not None:
+            attach(condition)
+        else:
+            all_signalling = False
     deadline = time.monotonic() + timeout
-    while True:
-        for call in calls:
-            if call.error is not None:
-                raise call.error
-        if not any(call.is_alive() for call in calls):
-            return
-        if time.monotonic() > deadline:
-            blocked = ", ".join(call.name for call in calls if call.is_alive())
-            raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
-        time.sleep(_POLL_PERIOD_S)
+    with condition:
+        while True:
+            for call in calls:
+                if call.error is not None:
+                    raise call.error
+            if all(call.is_done() if hasattr(call, "is_done") else not call.is_alive() for call in calls):
+                for call in calls:
+                    if call.is_alive():
+                        call.join(0.05)
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                blocked = ", ".join(call.name for call in calls if call.is_alive())
+                raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
+            condition.wait(timeout=remaining if all_signalling else min(remaining, _POLL_PERIOD_S))

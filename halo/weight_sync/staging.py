@@ -114,18 +114,21 @@ class PackedChunkStager(ChunkStager):
 
 
 class ArenaChunkStager(ChunkStager):
-    """A chunk copied into one arena that every chunk of a sync reuses, as a block freed mid-chunk carries a pending
-    NCCL event the next upload would wait on inside the allocator. The copies run on a stream of their own that waits
-    for the previous chunk's senders."""
+    """A chunk copied into one or more reusable device arenas, as a block freed mid-chunk carries a pending NCCL
+    event the next upload would wait on inside the allocator. With ``num_arenas > 1`` on CUDA, slots alternate so
+    chunk k+1's HBM upload overlaps chunk k's NCCL broadcast."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, num_arenas: int = 1) -> None:
         super().__init__()
-        self._arena: torch.Tensor | None = None
+        self._num_arenas = max(1, num_arenas)
+        self._arenas: list[torch.Tensor | None] = [None] * self._num_arenas
+        self._slot_readers: list[list[torch.cuda.Event]] = [[] for _ in range(self._num_arenas)]
+        self._slot = 0
         self._stream: torch.cuda.Stream | None = None
 
     @property
     def staged_bytes(self) -> int:
-        return 0 if self._arena is None else self._arena.nbytes
+        return sum(arena.nbytes for arena in self._arenas if arena is not None)
 
     def _stage(self, tensors: Sequence[torch.Tensor], readers: list[torch.cuda.Event]) -> StagedChunk:
         device = tensors[0].device
@@ -137,24 +140,35 @@ class ArenaChunkStager(ChunkStager):
             total += (tensor.nbytes + 255) // 256 * 256
         caller = None
         if device.type == "cuda":
+            if readers:
+                self._slot_readers[self._slot] = list(readers)
+                # Oversized single tensors reuse slot 0 rather than doubling multi-GiB peak staging memory.
+                self._slot = 0 if total > WEIGHT_SYNC_CHUNK_BYTES else (self._slot + 1) % self._num_arenas
+            slot = self._slot
+            slot_readers = self._slot_readers[slot]
+            self._slot_readers[slot] = []
             caller = torch.cuda.current_stream(device)
             if self._stream is None:
                 self._stream = torch.cuda.Stream(device=device)
             # The arena's block may last have been used on the caller's stream (``allocate_send_buffer``), and a
-            # reused arena is still being read by the previous chunk's senders.
+            # reused slot may still be read by earlier senders.
             self._stream.wait_stream(caller)
-            for reader in readers:
+            for reader in slot_readers:
                 self._stream.wait_event(reader)
-        if self._arena is None or self._arena.numel() < total:
+        else:
+            slot = 0
+        arena = self._arenas[slot]
+        if arena is None or arena.numel() < total:
             size = max(total, WEIGHT_SYNC_CHUNK_BYTES)
             if caller is None:
-                self._arena = torch.empty(size, dtype=torch.uint8, device=device)
+                arena = torch.empty(size, dtype=torch.uint8, device=device)
             else:
-                self._arena = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
+                arena = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
+            self._arenas[slot] = arena
         views = []
         with _on(self._stream if caller is not None else None):
             for tensor, offset in zip(tensors, offsets, strict=True):
-                view = self._arena[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+                view = arena[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
                 view.copy_(tensor, non_blocking=True)
                 if caller is not None:
                     hold_for_stream(tensor, self._stream)
@@ -162,4 +176,13 @@ class ArenaChunkStager(ChunkStager):
         return StagedChunk(tensors, views, _record_ready(self._stream if caller is not None else None))
 
     def _drop_buffers(self) -> None:
-        self._arena = None
+        self._arenas = [None] * self._num_arenas
+        self._slot_readers = [[] for _ in range(self._num_arenas)]
+        self._slot = 0
+
+
+class DoubleArenaChunkStager(ArenaChunkStager):
+    """Two alternating device arenas on CUDA so chunk k+1 uploads concurrently with chunk k's NCCL broadcast."""
+
+    def __init__(self) -> None:
+        super().__init__(num_arenas=2)

@@ -2,7 +2,7 @@
 vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
 reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -49,7 +49,31 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
         if size > buffer_size_bytes:
             groups.append([])
             size = 0
-    return [torch.cat(group, dim=0) for group in groups if group]
+    return [group[0] if len(group) == 1 else torch.cat(group, dim=0) for group in groups if group]
+
+
+def broadcast_packed_buffer(
+    buffer: torch.Tensor,
+    index: int,
+    *,
+    group: PyNcclCommunicator,
+    streams: list[torch.cuda.Stream],
+    ready: torch.cuda.Event | None,
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    """Broadcast one packed byte buffer on ``streams[index % PACKED_NUM_BUFFERS]`` once ``ready`` has passed."""
+    if len(streams) != PACKED_NUM_BUFFERS:
+        raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
+    stream = streams[index % PACKED_NUM_BUFFERS]
+    # A server death or mid-stream rejection raises here instead of hanging the broadcast.
+    bounded_stream_sync(
+        stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort, cancel=cancel
+    )
+    with torch.cuda.stream(stream):
+        if ready is not None:
+            stream.wait_event(ready)
+        hold_for_stream(buffer, stream)
+        group.broadcast(buffer)
 
 
 def broadcast_packed(
@@ -64,11 +88,4 @@ def broadcast_packed(
     if len(streams) != PACKED_NUM_BUFFERS:
         raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
     for index, buffer in enumerate(buffers):
-        stream = streams[index % PACKED_NUM_BUFFERS]
-        # A server death mid-sync raises here instead of hanging the broadcast.
-        bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
-        with torch.cuda.stream(stream):
-            if ready is not None:
-                stream.wait_event(ready)
-            hold_for_stream(buffer, stream)
-            group.broadcast(buffer)
+        broadcast_packed_buffer(buffer, index, group=group, streams=streams, ready=ready)

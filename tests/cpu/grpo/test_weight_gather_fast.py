@@ -1,0 +1,241 @@
+#!/usr/bin/env python
+"""Bit-identical equivalence and OOM-recovery checks for fast EP broadcast gather, local pre-transform,
+batched Shard(0) FSDP2 dense gather, and upfront streaming manifest planning."""
+
+from __future__ import annotations
+
+import datetime
+import os
+import types
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.distributed.tensor import Shard, distribute_tensor, init_device_mesh
+
+import halo.trainers.grpo.rollout.weight_gather as weight_gather
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
+from halo.models.moe.family_specs import MoEFamilySpec
+from halo.runtime.collectives import gather_cat_to_rank
+from halo.runtime.dtensor import materialize_dtensor
+from halo.trainers.grpo.rollout.weight_gather import (
+    _gather_ep_dict_to_rank,
+    _pre_transform_local_experts,
+    broadcast_cat_to_rank,
+    iter_gathered_dense_weights,
+    plan_streaming_manifest,
+)
+from tests.common.gloo import new_groups, run_gloo_ranks
+
+PG_TIMEOUT = datetime.timedelta(seconds=90)
+
+
+def _broadcast_equiv_worker(rank: int, out_dir: str, world_size: int, dst: int) -> None:
+    group = new_groups(rank, [list(range(world_size))], PG_TIMEOUT)
+    torch.manual_seed(100 + rank)
+    local = torch.randn(3, 5, 4, dtype=torch.bfloat16)
+
+    calls = 0
+    real_bcast = weight_gather.nccl_safe_broadcast
+
+    def counting_bcast(tensor, src, group=None):
+        nonlocal calls
+        calls += 1
+        real_bcast(tensor, src=src, group=group)
+
+    weight_gather.nccl_safe_broadcast = counting_bcast
+    try:
+        fast = broadcast_cat_to_rank(local, group, world_size, dst=dst, receive=True)
+    finally:
+        weight_gather.nccl_safe_broadcast = real_bcast
+
+    ref = gather_cat_to_rank(local, group, world_size, dst=dst, receive=True)
+    if rank == dst:
+        assert fast is not None and ref is not None
+        assert torch.equal(fast, ref), "broadcast_cat_to_rank differed from gather_cat_to_rank"
+    else:
+        assert fast is None and ref is None
+    with open(os.path.join(out_dir, f"calls_{rank}.txt"), "w") as fh:
+        fh.write(str(calls))
+
+
+@pytest.mark.parametrize(("world_size", "dst"), [(2, 0), (2, 1), (4, 0)], ids=["ws2-dst0", "ws2-dst1", "ws4-dst0"])
+def test_broadcast_cat_to_rank_is_bit_identical_and_skips_dst_shard(tmp_path, world_size, dst):
+    run_gloo_ranks(_broadcast_equiv_worker, world_size, str(tmp_path), world_size, dst, pg_timeout=PG_TIMEOUT)
+    for rank in range(world_size):
+        calls = int((tmp_path / f"calls_{rank}.txt").read_text())
+        assert calls == world_size - 1, f"rank {rank} ran {calls} broadcasts, expected {world_size - 1}"
+
+
+@pytest.mark.parametrize("kind", [ExpertLayoutKind.INTERLEAVED_GLU, ExpertLayoutKind.FUSED])
+def test_pre_transform_commutes_bit_identically_with_dim0_concat(kind):
+    layout = ExpertLayout(kind, key_prefix="experts.")
+    torch.manual_seed(7)
+    rank_locals = []
+    for _ in range(2):
+        if kind is ExpertLayoutKind.INTERLEAVED_GLU:
+            rank_locals.append(
+                {
+                    "gate_proj_gmm": torch.randn(4, 6, 8, dtype=torch.bfloat16),
+                    "up_proj_gmm": torch.randn(4, 6, 8, dtype=torch.bfloat16),
+                    "gate_proj_gmm_bias": torch.randn(4, 8, dtype=torch.bfloat16),
+                    "up_proj_gmm_bias": torch.randn(4, 8, dtype=torch.bfloat16),
+                    "down_proj": torch.randn(4, 8, 6, dtype=torch.bfloat16),
+                    "down_proj_bias": torch.randn(4, 6, dtype=torch.bfloat16),
+                }
+            )
+        else:
+            rank_locals.append(
+                {
+                    "gate_proj": torch.randn(4, 6, 8, dtype=torch.bfloat16),
+                    "up_proj": torch.randn(4, 6, 8, dtype=torch.bfloat16),
+                    "down_proj": torch.randn(4, 8, 6, dtype=torch.bfloat16),
+                }
+            )
+
+    # Reference: concat along dim 0 first, then to_hub_expert_tensors.
+    full_local = {k: torch.cat([r[k] for r in rank_locals], dim=0) for k in rank_locals[0]}
+    expected = to_hub_expert_tensors(layout, full_local, device="cpu")
+
+    # Fast path: pre-transform each rank locally, then concat along dim 0.
+    per_rank_hub = []
+    for loc in rank_locals:
+        hub_loc, already_hub = _pre_transform_local_experts(layout, loc)
+        assert already_hub is True
+        per_rank_hub.append(hub_loc)
+    actual = {k: torch.cat([r[k] for r in per_rank_hub], dim=0) for k in per_rank_hub[0]}
+
+    assert list(actual) == list(expected)
+    for key in expected:
+        assert torch.equal(actual[key], expected[key]), f"mismatch on {key} for {kind}"
+
+
+def _dense_batch_worker(rank: int, out_dir: str) -> None:
+    mesh = init_device_mesh("cpu", (2,))
+    torch.manual_seed(42)
+    params: list[tuple[str, nn.Parameter]] = []
+    for i in range(6):
+        full = torch.randn(8, 4, dtype=torch.bfloat16 if i % 2 == 0 else torch.float32)
+        params.append((f"layers.{i}.weight", nn.Parameter(distribute_tensor(full, mesh, [Shard(0)]))))
+    # Odd dim-0 falls back cleanly to materialize_dtensor without failing.
+    odd = torch.randn(5, 4, dtype=torch.float32)
+    params.append(("layers.odd.weight", nn.Parameter(distribute_tensor(odd, mesh, [Shard(0)]))))
+
+    expected = {name: materialize_dtensor(param.data).clone() for name, param in params}
+    bcast_calls = 0
+    real_bcast = weight_gather.broadcast_cat_to_rank
+
+    def counting_bcast(*args, **kwargs):
+        nonlocal bcast_calls
+        bcast_calls += 1
+        return real_bcast(*args, **kwargs)
+
+    weight_gather.broadcast_cat_to_rank = counting_bcast
+    try:
+        got = {
+            name: tensor
+            for name, tensor, _owned in iter_gathered_dense_weights(params, {}, dst=0, retain=(rank == 0), stream=None)
+            if tensor is not None
+        }
+    finally:
+        weight_gather.broadcast_cat_to_rank = real_bcast
+
+    if rank == 0:
+        assert list(got) == list(expected)
+        for name in expected:
+            assert torch.equal(got[name], expected[name]), f"batched dense gather mismatch on {name}"
+    else:
+        assert got == {}
+    with open(os.path.join(out_dir, f"bcasts_{rank}.txt"), "w") as fh:
+        fh.write(str(bcast_calls))
+
+
+def test_batched_dense_gather_coalesces_collectives_and_matches_full_tensor(tmp_path):
+    run_gloo_ranks(_dense_batch_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    for rank in range(2):
+        bcasts = int((tmp_path / f"bcasts_{rank}.txt").read_text())
+        assert bcasts == 1, f"expected 6 even Shard(0) tensors to coalesce into 1 collective, got {bcasts}"
+
+
+def _oom_recovery_worker(rank: int, out_dir: str) -> None:
+    group = new_groups(rank, [[0, 1]], PG_TIMEOUT)
+    layer = types.SimpleNamespace(ep_config=types.SimpleNamespace(dispatch_ep_group=group, ep_size=2))
+    tensors = {
+        "a": torch.full((2, 4), float(rank + 1)),
+        "b": torch.full((2, 4), float(rank + 2)),
+        "c": torch.full((2, 4), float(rank + 3)),
+    }
+    real_bcast = weight_gather.broadcast_cat_to_rank
+    seen = {"count": 0}
+
+    def oom_on_second(tensor, grp, world_size, *, dst, receive=True):
+        if rank == 0 and receive:
+            seen["count"] += 1
+            if seen["count"] == 2:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory: injected on second tensor")
+        return real_bcast(tensor, grp, world_size, dst=dst, receive=receive)
+
+    weight_gather.broadcast_cat_to_rank = oom_on_second
+    try:
+        try:
+            _gather_ep_dict_to_rank(layer, tensors, retain=(rank == 0), dst=0)
+            outcome = "NO RAISE"
+        except torch.cuda.OutOfMemoryError:
+            outcome = "OOM"
+    finally:
+        weight_gather.broadcast_cat_to_rank = real_bcast
+    dist.barrier(group=group)
+    with open(os.path.join(out_dir, f"outcome_{rank}.txt"), "w") as fh:
+        fh.write(outcome)
+
+
+def test_fast_ep_gather_oom_recovery_keeps_peers_in_step(tmp_path):
+    run_gloo_ranks(_oom_recovery_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    assert (tmp_path / "outcome_0.txt").read_text() == "OOM"
+    assert (tmp_path / "outcome_1.txt").read_text() == "NO RAISE"
+
+
+class _PlanStubLayer(EPMoELayerBase):
+    FAMILY = MoEFamilySpec(
+        model_types=("plan_stub",),
+        expert_layout=ExpertLayout(ExpertLayoutKind.INTERLEAVED_GLU, key_prefix="experts."),
+    )
+
+    def __init__(self):
+        nn.Module.__init__(self)
+        self.ep_config = types.SimpleNamespace(ep_size=2)
+        self.expert_tp_size = 1
+        self._expert_lora_attrs = frozenset()
+        self.gate_proj_gmm = nn.Parameter(torch.zeros(4, 6, 8, dtype=torch.bfloat16))
+        self.up_proj_gmm = nn.Parameter(torch.zeros(4, 6, 8, dtype=torch.bfloat16))
+        self.down_proj = nn.Parameter(torch.zeros(4, 8, 6, dtype=torch.bfloat16))
+
+    def forward(self, hidden_states, **kwargs):  # pragma: no cover - never called
+        return hidden_states
+
+    def _base_expert_named_params(self):
+        return [
+            ("gate_proj_gmm", self.gate_proj_gmm),
+            ("up_proj_gmm", self.up_proj_gmm),
+            ("down_proj", self.down_proj),
+        ]
+
+
+def test_plan_streaming_manifest_returns_none_on_cpu_and_predicts_interleaved_shapes():
+    layer = _PlanStubLayer()
+    # Non-CUDA sync device cleanly declines streaming.
+    assert plan_streaming_manifest({"mlp": layer}, [], None, peft_prefix=None, sync_device=torch.device("cpu")) is None
+    # Directly verify shape prediction helper against INTERLEAVED_GLU layout (EP=2 doubles experts 4 -> 8).
+    predicted = weight_gather._predict_ep_layer_manifest(
+        "mlp", layer, peft_prefix=None, sync_device=torch.device("cpu")
+    )
+    assert predicted == [
+        ("mlp.experts.gate_up_proj", torch.bfloat16, (8, 6, 16)),
+        ("mlp.experts.down_proj", torch.bfloat16, (8, 8, 6)),
+    ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

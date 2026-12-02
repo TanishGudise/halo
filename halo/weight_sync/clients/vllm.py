@@ -3,16 +3,17 @@ packed broadcasts into a layerwise reload. The vllm package is never imported.""
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import NoReturn
 
 import requests
 import torch
+from torch.distributed.tensor import DTensor
 
 from halo.env import parse_flag
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS
-from halo.weight_sync.chunking import describe_chunk
+from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
     GENERATION_PROBE_TIMEOUT_S,
@@ -20,6 +21,7 @@ from halo.weight_sync.clients.base import (
     HTTP_PROBE_TIMEOUT_S,
     RESCORE_TIMEOUT_S,
     RUNTIME_ADAPTER_ROUTES_FACT,
+    SERVER_ERROR_GRACE_S,
     EngineImage,
     ServedBase,
     ServerFlags,
@@ -30,11 +32,21 @@ from halo.weight_sync.clients.base import (
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
-from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    PACKED_NUM_BUFFERS,
+    broadcast_packed,
+    broadcast_packed_buffer,
+    hold_for_stream,
+)
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
 
 logger = logging.getLogger(__name__)
+
+# Cap per streaming /update_weights declaration so even 400B+ pushes stay well below CHUNK_SYNC_TIMEOUT_S while
+# medium models (<=64 GiB) ride one single RPC with full double-buffered overlap.
+_STREAM_MAX_DECLARED_BYTES = 64 * PACKED_BUFFER_BYTES
 
 # The oldest wire this client speaks; the packed geometry rides /init_weight_transfer_engine, never an update.
 _MIN_SERVER_VERSION = (0, 32, 0)
@@ -328,6 +340,233 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        self._reset_streaming_state()
+
+    def _reset_streaming_state(self) -> None:
+        self._stream_active = False
+        self._stream_pending_open: AsyncCall | None = None
+        self._stream_slices: list[list[tuple[str, torch.dtype, tuple[int, ...]]]] = []
+        self._stream_slice_index = 0
+        self._stream_slice_pos = 0
+        self._stream_declared: AsyncCall | None = None
+        self._stream_group: list[torch.Tensor] = []
+        self._stream_group_bytes = 0
+        self._stream_buf_index = 0
+
+    def supports_streaming_manifest(self) -> bool:
+        """Whether this client can stream a pre-declared tensor manifest over multi-buffer packed RPCs."""
+        return (
+            WEIGHT_SYNC_CHUNK_BYTES >= PACKED_BUFFER_BYTES
+            and self._unusable_reason is None
+            and self._transport is not None
+            and not self._transport.aborted
+        )
+
+    @staticmethod
+    def _split_manifest_slices(
+        manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]],
+    ) -> list[list[tuple[str, torch.dtype, tuple[int, ...]]]]:
+        """Partition ``manifest`` into super-chunks capped at :data:`_STREAM_MAX_DECLARED_BYTES`."""
+        slices: list[list[tuple[str, torch.dtype, tuple[int, ...]]]] = []
+        current: list[tuple[str, torch.dtype, tuple[int, ...]]] = []
+        current_bytes = 0
+        for name, dtype, shape in manifest:
+            numel = 1
+            for dim in shape:
+                numel *= dim
+            nbytes = numel * dtype.itemsize
+            if current and current_bytes + nbytes > _STREAM_MAX_DECLARED_BYTES:
+                slices.append(current)
+                current, current_bytes = [], 0
+            current.append((name, dtype, shape))
+            current_bytes += nbytes
+        if current:
+            slices.append(current)
+        return slices
+
+    def _declare_manifest_slice(self, entries: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> AsyncCall:
+        names = [name for name, _, _ in entries]
+        dtype_names = [str(dtype).split(".")[-1] for _, dtype, _ in entries]
+        shapes = [list(shape) for _, _, shape in entries]
+        return self._start_collective_rpc(
+            "/update_weights",
+            timeout=CHUNK_SYNC_TIMEOUT_S,
+            json={"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}},
+        )
+
+    def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
+        """Start opening the engine update concurrently with layer-0 gather for a pre-declared tensor manifest."""
+        if not manifest:
+            return
+        if self._unusable_reason is not None:
+            raise RuntimeError(self._unusable_reason)
+        self.verify_transport()
+        self._reset_streaming_state()
+        self._stream_slices = self._split_manifest_slices(manifest)
+        self._stream_active = True
+        self._stream_pending_open = AsyncCall(self._open_update, name="open weight update")
+
+    def _ensure_packed_streams(self) -> None:
+        communicator = self._require_communicator()
+        device = communicator.device
+        if self._packed_streams is None and torch.device(device).type == "cuda":
+            with torch.cuda.device(device):
+                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
+
+    def _join_pending_open(self) -> None:
+        if self._stream_pending_open is None:
+            return
+        pending, self._stream_pending_open = self._stream_pending_open, None
+        pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+
+    def _flush_stream_group(self) -> None:
+        if not self._stream_group:
+            return
+        if self._stream_declared is not None and self._stream_declared.error is not None:
+            self._fail_stream(self._stream_declared.error)
+        group = self._stream_group
+        self._stream_group = []
+        self._stream_group_bytes = 0
+        device = group[0].device
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+        stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        if stream is not None:
+            for tensor in group:
+                hold_for_stream(tensor, stream)
+        buffer = group[0] if len(group) == 1 else torch.cat(group, dim=0)
+        ready = None
+        if stream is not None:
+            ready = torch.cuda.Event()
+            ready.record(stream)
+        declared = self._stream_declared
+        try:
+            broadcast_packed_buffer(
+                buffer,
+                self._stream_buf_index,
+                group=self._transport,
+                streams=self._packed_streams,
+                ready=ready,
+                cancel=(lambda: declared is not None and declared.error is not None),
+            )
+        except Exception as e:
+            self._fail_stream(e)
+        self._stream_buf_index += 1
+
+    def _finish_current_slice(self) -> None:
+        self._flush_stream_group()
+        declared, self._stream_declared = self._stream_declared, None
+        if declared is not None:
+            try:
+                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+            except Exception as e:
+                self.abort_transport()
+                self._mark_unusable()
+                self._fail_chunk(e, declared)
+        self._stream_slice_index += 1
+        self._stream_slice_pos = 0
+        self._stream_buf_index = 0
+
+    def _fail_stream(self, error: Exception) -> NoReturn:
+        declared, self._stream_declared = self._stream_declared, None
+        self._stream_group = []
+        self._stream_group_bytes = 0
+        self._stream_active = False
+        self.abort_transport()
+        self._mark_unusable()
+        if declared is not None:
+            self._fail_chunk(error, declared)
+        raise error
+
+    def stream_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
+        """Stream one gathered tensor into the active multi-buffer vLLM update, alternating packed broadcast streams."""
+        if not self._stream_active:
+            self.update_named_param(name, weights, owned=owned)
+            return
+        if isinstance(weights, DTensor):
+            raise TypeError(f"Parameter {name!r} is a DTensor; materialize it before streaming.")
+        if weights.ndim == 0:
+            raise ValueError(f"Parameter {name!r} is 0-dimensional; give it an explicit shape.")
+        if self._stream_slice_index >= len(self._stream_slices):
+            raise RuntimeError(f"Weight-sync stream received unexpected extra parameter {name!r}.")
+        current_slice = self._stream_slices[self._stream_slice_index]
+        expected = current_slice[self._stream_slice_pos]
+        actual = (name, weights.dtype, tuple(weights.shape))
+        if actual != expected:
+            raise RuntimeError(
+                f"Weight-sync stream manifest mismatch at index {self._stream_slice_pos}: "
+                f"expected {expected!r}, got {actual!r}."
+            )
+        device = self._sync_device
+        if device is not None and weights.device != device:
+            raise RuntimeError(f"Weight-sync tensor {name!r} is on {weights.device}, expected sync device {device}.")
+        if self._stream_slice_pos == 0:
+            if self._stream_slice_index == 0:
+                self._join_pending_open()
+                if not self._update_open:
+                    self._open_update()
+            self._ensure_packed_streams()
+            self._stream_buf_index = 0
+            self._stream_declared = self._declare_manifest_slice(current_slice)
+            self._chunks_sent += 1
+        if owned and weights.is_contiguous():
+            flat = weights.detach().view(torch.uint8).view(-1)
+        else:
+            copy = torch.empty_like(weights, memory_format=torch.contiguous_format, device=device)
+            copy.copy_(weights.detach(), non_blocking=True)
+            flat = copy.view(torch.uint8).view(-1)
+        self._stream_group.append(flat)
+        self._stream_group_bytes += flat.numel()
+        self._stream_slice_pos += 1
+        if self._stream_group_bytes > PACKED_BUFFER_BYTES:
+            self._flush_stream_group()
+        if self._stream_slice_pos == len(current_slice):
+            self._finish_current_slice()
+
+    def finish_weight_update(self) -> None:
+        if not self._stream_active:
+            super().finish_weight_update()
+            return
+        try:
+            self._join_pending_open()
+            if self._stream_slice_index != len(self._stream_slices) or self._stream_slice_pos != 0:
+                raise RuntimeError(
+                    f"Weight-sync stream ended early at slice {self._stream_slice_index}/{len(self._stream_slices)} "
+                    f"(position {self._stream_slice_pos})."
+                )
+            self.release_send_buffers()
+            self.end_engine_update(flushed=True)
+        except BaseException:
+            if self._stream_declared is not None:
+                self.abort_transport()
+                self._stream_declared.join(SERVER_ERROR_GRACE_S)
+                self._mark_unusable()
+            elif self._chunks_sent:
+                self._mark_unusable()
+            elif self._update_open:
+                self.abandon_update_session()
+            raise
+        finally:
+            self._reset_streaming_state()
+            self._update_open = False
+            self.resume_engine()
+        self._chunks_sent = 0
+        self.require_resumed()
+
+    def abort_weight_update(self) -> None:
+        if self._stream_pending_open is not None:
+            self._stream_pending_open.join(CLEANUP_TIMEOUT_S)
+            self._stream_pending_open = None
+        if self._stream_active:
+            declared = self._stream_declared
+            self._reset_streaming_state()
+            if declared is not None:
+                self.abort_transport()
+                declared.join(SERVER_ERROR_GRACE_S)
+                self._update_open = False
+                self._mark_unusable()
+                return
+        super().abort_weight_update()
 
     def verify_transport(self) -> None:
         self._require_communicator()

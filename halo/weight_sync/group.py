@@ -11,8 +11,9 @@ from functools import partial
 from typing import NoReturn
 
 import torch
+from torch.distributed.tensor import DTensor
 
-from halo.weight_sync.chunking import resolve_sync_device
+from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
     GROUP_FORMATION_TIMEOUT_S,
@@ -34,6 +35,11 @@ from halo.weight_sync.group_layout import (
     resolve_group_layout,
 )
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    broadcast_packed_buffer,
+    hold_for_stream,
+)
 from halo.weight_sync.transport.rendezvous import is_local_address, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
 
@@ -74,6 +80,185 @@ class WeightSyncGroup(UpdateStream):
         self._engine_worlds: list[int] = []
         self._pipeline_stages: list[int] = []
         self._world_size = 0
+        self._reset_streaming_state()
+
+    def _reset_streaming_state(self) -> None:
+        self._stream_active = False
+        self._stream_pending_open: AsyncCall | None = None
+        self._stream_slices: list[list[tuple[str, torch.dtype, tuple[int, ...]]]] = []
+        self._stream_slice_index = 0
+        self._stream_slice_pos = 0
+        self._stream_declared: list[AsyncCall] = []
+        self._stream_group: list[torch.Tensor] = []
+        self._stream_group_bytes = 0
+        self._stream_buf_index = 0
+
+    def supports_streaming_manifest(self) -> bool:
+        """Whether this group's leader supports pre-declared multi-buffer streaming."""
+        checker = getattr(self.leader, "supports_streaming_manifest", None)
+        return (
+            self._unusable_reason is None
+            and WEIGHT_SYNC_CHUNK_BYTES >= PACKED_BUFFER_BYTES
+            and callable(checker)
+            and bool(checker())
+        )
+
+    def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
+        """Start opening the group's update concurrently with layer-0 gather for a pre-declared manifest. If any
+        member restarted, re-form synchronously so NCCL communicator rebuilds never race GPU gather collectives."""
+        if not manifest:
+            return
+        if self._unusable_reason is not None:
+            raise RuntimeError(self._unusable_reason)
+        self.leader.verify_transport()
+        self._reset_streaming_state()
+        self._stream_slices = self.leader._split_manifest_slices(manifest)
+        self._stream_active = True
+        stale = self._stale_members(lambda member: member.verify_engine_identity())
+        if stale:
+            self._open_update()
+        else:
+            self._stream_pending_open = AsyncCall(self._open_live_update, name="open group weight update")
+
+    def _open_live_update(self) -> None:
+        """Quiesce a live group (already identity-verified); runs on a background thread beside layer-0 gather."""
+        if self._update_open:
+            return
+        self._chunks_sent = 0
+        self._quiesce_members()
+        self._update_open = True
+
+    def _join_pending_open(self) -> None:
+        if self._stream_pending_open is None:
+            return
+        pending, self._stream_pending_open = self._stream_pending_open, None
+        pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+
+    def _flush_stream_group(self) -> None:
+        if not self._stream_group:
+            return
+        for call in self._stream_declared:
+            if call.error is not None:
+                self._fail_stream_group(call.error)
+        group = self._stream_group
+        self._stream_group = []
+        self._stream_group_bytes = 0
+        device = group[0].device
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+        stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        if stream is not None:
+            for tensor in group:
+                hold_for_stream(tensor, stream)
+        buffer = group[0] if len(group) == 1 else torch.cat(group, dim=0)
+        ready = None
+        if stream is not None:
+            ready = torch.cuda.Event()
+            ready.record(stream)
+        declared = self._stream_declared
+        try:
+            broadcast_packed_buffer(
+                buffer,
+                self._stream_buf_index,
+                group=self.leader._transport,
+                streams=self.leader._packed_streams,
+                ready=ready,
+                cancel=(lambda: any(call.error is not None for call in declared)),
+            )
+        except BaseException as e:
+            self._fail_stream_group(e)
+        self._stream_buf_index += 1
+
+    def _fail_stream_group(self, error: BaseException) -> NoReturn:
+        declared = self._stream_declared
+        self._reset_streaming_state()
+        self._fail_group(error, declared)
+
+    def stream_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
+        """Stream one gathered tensor across the single-group communicator."""
+        if not self._stream_active:
+            raise RuntimeError("WeightSyncGroup.stream_named_param called without an active streaming update.")
+        if isinstance(weights, DTensor):
+            raise TypeError(f"Parameter {name!r} is a DTensor; materialize it before streaming.")
+        if weights.ndim == 0:
+            raise ValueError(f"Parameter {name!r} is 0-dimensional; give it an explicit shape.")
+        if self._stream_slice_index >= len(self._stream_slices):
+            raise RuntimeError(f"Weight-sync group stream received unexpected extra parameter {name!r}.")
+        current_slice = self._stream_slices[self._stream_slice_index]
+        expected = current_slice[self._stream_slice_pos]
+        actual = (name, weights.dtype, tuple(weights.shape))
+        if actual != expected:
+            raise RuntimeError(
+                f"Weight-sync group stream manifest mismatch at index {self._stream_slice_pos}: "
+                f"expected {expected!r}, got {actual!r}."
+            )
+        device = self.leader.sync_device
+        if device is not None and weights.device != device:
+            raise RuntimeError(f"Weight-sync tensor {name!r} is on {weights.device}, expected sync device {device}.")
+        if self._stream_slice_pos == 0:
+            if self._stream_slice_index == 0:
+                self._join_pending_open()
+                if not self._update_open:
+                    self._open_update()
+            self.leader._ensure_packed_streams()
+            self._stream_buf_index = 0
+            self._stream_declared = [member._declare_manifest_slice(current_slice) for member in self._members]
+            self._chunks_sent += 1
+        if owned and weights.is_contiguous():
+            flat = weights.detach().view(torch.uint8).view(-1)
+        else:
+            copy = torch.empty_like(weights, memory_format=torch.contiguous_format, device=device)
+            copy.copy_(weights.detach(), non_blocking=True)
+            flat = copy.view(torch.uint8).view(-1)
+        self._stream_group.append(flat)
+        self._stream_group_bytes += flat.numel()
+        self._stream_slice_pos += 1
+        if self._stream_group_bytes > PACKED_BUFFER_BYTES:
+            self._flush_stream_group()
+        if self._stream_slice_pos == len(current_slice):
+            self._flush_stream_group()
+            declared, self._stream_declared = self._stream_declared, []
+            try:
+                wait_for_calls(declared, timeout=CHUNK_SYNC_TIMEOUT_S)
+            except BaseException as e:
+                self._reset_streaming_state()
+                self._fail_group(e, declared)
+            self._stream_slice_index += 1
+            self._stream_slice_pos = 0
+            self._stream_buf_index = 0
+
+    def finish_weight_update(self) -> None:
+        if not self._stream_active:
+            super().finish_weight_update()
+            return
+        try:
+            self._join_pending_open()
+            if self._stream_slice_index != len(self._stream_slices) or self._stream_slice_pos != 0:
+                raise RuntimeError(
+                    f"Weight-sync group stream ended early at slice "
+                    f"{self._stream_slice_index}/{len(self._stream_slices)} (position {self._stream_slice_pos})."
+                )
+            self.leader.release_send_buffers()
+            self._require_all(
+                self._run_on_members(lambda member: member.end_engine_update(flushed=True)), "close its update"
+            )
+        except BaseException:
+            if self._stream_declared:
+                self.leader.abort_transport()
+                for call in self._stream_declared:
+                    call.join(SERVER_ERROR_GRACE_S)
+                self._mark_unusable("the streaming sync ended before completing all declared parameters")
+            elif self._chunks_sent:
+                self._mark_unusable()
+            elif self._update_open:
+                self._run_on_members(lambda member: member.abandon_update_session())
+            raise
+        finally:
+            self._reset_streaming_state()
+            self._update_open = False
+            self.resume_engine()
+        self._chunks_sent = 0
+        self.require_resumed()
 
     @property
     def world_size(self) -> int:
@@ -95,6 +280,11 @@ class WeightSyncGroup(UpdateStream):
         """The client that owns the transport."""
         return self._members[0]
 
+    @property
+    def sync_device(self) -> torch.device | None:
+        """The GPU the group's transport was formed on."""
+        return self.leader.sync_device
+
     def init_communicator(self, device: torch.device | str | int = 0) -> None:
         """Form one group over every server, the trainer's half on ``device``; any failure leaves nothing held."""
         sync_device = resolve_sync_device(device)
@@ -111,6 +301,19 @@ class WeightSyncGroup(UpdateStream):
         )
 
     def abort_weight_update(self) -> None:
+        if self._stream_pending_open is not None:
+            self._stream_pending_open.join(CLEANUP_TIMEOUT_S)
+            self._stream_pending_open = None
+        if self._stream_active:
+            declared = self._stream_declared
+            self._reset_streaming_state()
+            if declared:
+                self.leader.abort_transport()
+                for call in declared:
+                    call.join(SERVER_ERROR_GRACE_S)
+                self._update_open = False
+                self._mark_unusable("the streaming sync was interrupted")
+                return
         self.drain_param_buffer()
         if not self._update_open:
             return
@@ -336,6 +539,7 @@ class WeightSyncGroup(UpdateStream):
         device = self.leader.sync_device
         if device is not None and device.type == "cuda":
             torch.cuda.set_device(device)
+            self._order_snapshots_on_device()
         self.leader.send_chunk(chunk)
 
     def _fail_group(self, error: BaseException, declared: list[AsyncCall]) -> NoReturn:
