@@ -295,8 +295,8 @@ def _batched_alone_and_exact(shape, window, dtype, batch, generator):
 def check_batched_call_matches_each_row() -> None:
     """One call over rows that share a mask against one call per row, both against the float64 eager attention: the
     batched call compiles its own graph (a dynamic batch, where one row's graph specializes it to 1), whose generated
-    reductions can sum in another order than one row's, so the two agree to rounding, not to the bit. On an H200 an fp32
-    query gradient differed by 3.0e-7. Two orders of one fp32 or bf16 computation are each off from the exact result by
+    reductions can sum in another order than one row's, so the two agree to rounding, not always to the bit: in one H200
+    run an fp32 query gradient differed by 3.0e-7. Two orders of one fp32 or bf16 computation are each off from the exact result by
     at most the same worst-case rounding envelope, so the batched call's error from float64 is held to twice one row's,
     plus one unit in the last place of the tensor's peak for a tensor that one row's call gets exactly."""
     generator = torch.Generator(device=DEV).manual_seed(5)
