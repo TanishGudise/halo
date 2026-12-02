@@ -33,7 +33,9 @@ python -m bugfix_rl.generator mint --newer-than-split bugfix_rl/data/split.json 
 python -m bugfix_rl.env.verify_canaries <dir>/tasks.jsonl --out <dir>/tasks.verified.jsonl
 ```
 
-`--newer-than-split` keeps only fixes strictly after the latest train and eval fix in the split file. With it, `--until` defaults to 3 days before the run date: a commit can reach the default branch a while after its date, so a window that ends at the run date can differ between two runs. A window ending in the past gives the same task ids and contents on every run (candidates are tried in a fixed order and validation keeps only behaviour that is stable over three runs).
+On the Halo image the sandbox is bubblewrap (`--runner bwrap`, or `auto`); the container needs `--cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined` and a fresh proc (`mkdir -p /run/fullproc && mount -t proc proc /run/fullproc`), as for training ([../train.sh](../train.sh)).
+
+`--newer-than-split` keeps only fixes strictly after the latest train and eval fix in the split file, and clones and scans only from that date on (keeping 60 days of history before it for parent commits); a repository with no commit in that span fails its shallow clone (`error processing shallow info`) and is skipped, which loses nothing. With it, `--until` defaults to 3 days before the run date: a commit can reach the default branch a while after its date, so a window that ends at the run date can differ between two runs. A window ending in the past gives the same task ids and contents on every run (candidates are tried in a fixed order and validation keeps only behaviour that is stable over three runs).
 
 ## Sandboxes
 
