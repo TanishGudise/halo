@@ -222,8 +222,9 @@ def _attend(query, key, value, relative, sinks, window, position_ids) -> torch.T
 def test_rows_that_share_a_mask_run_as_one_call_equal_to_each_row_alone(dtype, length, window, shared_positions):
     """Outputs and the gradients of query, key, value and sinks, to the dtype's default tolerance: on CPU the call
     reaches FlexAttention's unfused fallback, whose batched matmuls can sum in another order than one row's (one fp32
-    case was 1 ulp apart), while the GPU row holds the compiled kernel to the bit. Under aot_eager on CPU FlexAttention
-    gives a captured non-leaf tensor no gradient, so the relative logits' gradient is held to eager by the GPU row."""
+    case was 1 ulp apart); on GPU the batched call compiles its own graph and agrees to rounding too, which the GPU row
+    holds to float64. Under aot_eager on CPU FlexAttention gives a captured non-leaf tensor no gradient, so the relative
+    logits' gradient is held to eager by the GPU row."""
     batch = 3
     inputs = _attention_inputs(batch, length, dtype)
     grad_out = torch.randn(batch, length, 4, 16, generator=torch.Generator().manual_seed(9)).to(dtype)
