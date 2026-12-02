@@ -11,3 +11,5 @@ rewards:
     weight: 1.0
     max_concurrency: 1
     on_error: invalid
+    max_events_per_request: 5
+    max_events_per_second: 5
