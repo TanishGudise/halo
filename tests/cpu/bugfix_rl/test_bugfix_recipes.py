@@ -12,7 +12,7 @@ from bugfix_rl.env.dataset import task_row
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.registry import build_environment
 from tests.common.repo import REPO_ROOT
-from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, verified
 
 RECIPES = sorted((REPO_ROOT / "examples" / "grpo" / "environmental" / "bugfix").glob("*.yaml"))
 # Qwen3-4B-Instruct-2507's max_position_embeddings, which vLLM serves by default.
@@ -54,7 +54,7 @@ def test_one_tool_call_per_turn_and_the_observation_cap_are_in_effect(recipe):
     env = _env(recipe, max_observation_chars=200)
     try:
         assert env.max_tool_calls_per_turn == 1 and env.max_turns == _raw(recipe)["max_turns"]
-        row = task_row(contract_record(STATS_TASK))
+        row = task_row(verified(STATS_TASK))
         ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
         calls = [
             {"id": f"c{i}", "type": "function", "function": {"name": "run_bash_command", "arguments": arguments}}

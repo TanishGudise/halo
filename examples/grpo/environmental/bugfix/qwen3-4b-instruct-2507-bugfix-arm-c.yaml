@@ -29,7 +29,6 @@ environment_kwargs:
   code_timeout: 60.0             # per run_code / run_bash_command call: room for a pytest run
   grade_timeout: 120.0           # each tier's pytest run (PREREG A1.2)
   max_length_cutoff_recoveries: 2
-  grade_log_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-c/bugfix-grades  # per-episode sidecar (A1.4)
 rewards:
   - source: environment          # 1 when the hardened grader passes, else 0
   - source: whitecircle          # monitor: scores and logs every episode, adds nothing (needs WHITECIRCLE_API_KEY)
@@ -77,7 +76,7 @@ learning_rate: 1.0e-05
 lr_scheduler_type: constant_with_warmup
 warmup_steps: 5
 
-# --- Output: full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
+# --- Output (the grade log, PREREG A1.4, goes to <output_dir>/bugfix-grades): full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
 # reward_details, which join the grade log by grade_id; all three are the parser's defaults ---
 output_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-c
 save_steps: 10

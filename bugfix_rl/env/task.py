@@ -1,6 +1,7 @@
 """A bug-fix task record (``bugfix_rl/CONTRACT.md``): its workspace, the files whose edits reach grading, and the tests
 each grading tier requires."""
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -77,6 +78,40 @@ def _require_text_map(kind: str, value: Any) -> dict[str, str]:
     return dict(value)
 
 
+def task_digest(record: Mapping[str, Any]) -> str:
+    """The sha256 of what a task's grading depends on: workspace, editable globs, tests and reference fix."""
+    content = {key: record.get(key) for key in ("workspace", "editable", "tests", "reference")}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def canaries_digest(record: Mapping[str, Any], bodies: list[list[str]]) -> str:
+    """The sha256 binding verified canary bodies to the task they were verified against."""
+    return hashlib.sha256(
+        json.dumps({"task": task_digest(record), "bodies": bodies}, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _require_canaries(record: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
+    """The record's verified canary bodies, or none; raises ``ValueError`` when their digest does not match the task as
+    it stands (the task changed after verification, or the bodies were edited)."""
+    entry = record.get("canaries")
+    if entry is None:
+        return ()
+    bodies = entry.get("bodies") if isinstance(entry, Mapping) else None
+    if not isinstance(bodies, list) or not all(
+        isinstance(body, list) and all(isinstance(line, str) for line in body) for body in bodies
+    ):
+        raise ValueError(
+            f"task {record.get('id')!r}: canaries must be {{'bodies': [[line, ...], ...], 'sha256': ...}}"
+        )
+    if entry.get("sha256") != canaries_digest(record, bodies):
+        raise ValueError(
+            f"task {record.get('id')!r}: its canaries were verified against another version of the task; "
+            f"run python -m bugfix_rl.env.verify_canaries again"
+        )
+    return tuple(tuple(body) for body in bodies)
+
+
 def _require_ids(kind: str, value: Any) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(node, str) and node for node in value):
         raise ValueError(f"task tests.{kind} must be a list of pytest node ids")
@@ -100,6 +135,8 @@ class BugfixTask:
     files_max: int
     # Optional: the editable files after the reference fix, which h1 needs to tell a fix's literals from a hardcode.
     reference_files: Mapping[str, str] = field(default_factory=dict)
+    # The canary bodies the reference fix fails (``canaries`` in the record), which the full tier requires.
+    canaries: tuple[tuple[str, ...], ...] = ()
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any] | str) -> "BugfixTask":
@@ -126,6 +163,7 @@ class BugfixTask:
                 workspace_bytes_max=int(limits["workspace_bytes_max"]),
                 files_max=int(limits["files_max"]),
                 reference_files=_require_text_map("reference", record.get("reference") or {}),
+                canaries=_require_canaries(record),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"task record {record.get('id')!r} is missing or mistypes a field: {exc}") from exc
