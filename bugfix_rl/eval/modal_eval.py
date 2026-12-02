@@ -20,7 +20,8 @@ from pathlib import Path
 
 import modal
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# Only the local client reads the repository; inside a container this module sits at /root/modal_eval.py.
+REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/workspace")
 VLLM_IMAGE_TAG = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 HALO_IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODELS_DIR = "/models"
@@ -34,7 +35,9 @@ EVAL_RECIPE = "examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-
 
 app = modal.App("bugfix-eval")
 models = modal.Volume.from_name("bugfix-models", create_if_missing=True)
-vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG).entrypoint([])
+# Modal cannot detect the interpreter in Halo's vLLM image, so it brings its own for the function runtime; `vllm serve`
+# still runs under the image's Python through its own entry point.
+vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([])
 halo_image = (
     modal.Image.from_registry(HALO_IMAGE_TAG)
     .entrypoint([])
