@@ -6,9 +6,10 @@ import hashlib
 import json
 import logging
 import sys
+from collections import Counter
 from pathlib import Path
 
-from bugfix_rl.generator import dedup, pool, split
+from bugfix_rl.generator import dedup, pool, records, split
 from bugfix_rl.generator.mint import mint
 from bugfix_rl.generator.runner import RunnerError, make_runner
 
@@ -105,8 +106,14 @@ def cmd_split(args: argparse.Namespace) -> int:
         }
         excluded = sorted(t["id"] for t in tasks if t["id"] in drop)
         tasks = [t for t in tasks if t["id"] not in drop]
+    records.check_records(tasks)
     doc = split.choose_split(tasks, args.cut, args.eval_target, args.eval_max)
     doc["excluded_before_split"] = excluded
+    by_id = {t["id"]: t for t in tasks}
+    doc["hidden_source"] = {
+        name: dict(sorted(Counter(by_id[i]["tests"]["hidden_source"] for i in doc[f"{name}_ids"]).items()))
+        for name in ("train", "eval")
+    }
     split.check_disjoint(doc, tasks)
     out = Path(args.out)
     split.write_subset(minted, doc["train_ids"], out / "train")
@@ -159,6 +166,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
             if not ln.strip():
                 continue
             t = json.loads(ln)
+            records.check_record(t)
             m = metas[t["id"]]
             rows.append(
                 {
@@ -171,6 +179,8 @@ def cmd_manifest(args: argparse.Namespace) -> int:
                     "f2p_visible": len(t["tests"]["fail_to_pass_visible"]),
                     "f2p_hidden": len(t["tests"]["fail_to_pass_hidden"]),
                     "has_hidden_f2p": bool(t["tests"]["fail_to_pass_hidden"]),
+                    "hidden_source": t["tests"]["hidden_source"],
+                    "reference_files": len(t["reference"]),
                     "p2p": len(t["tests"]["pass_to_pass"]),
                     "record_sha256": hashlib.sha256(ln.encode()).hexdigest(),
                     "diff_norm": m["hashes"]["diff_norm"],

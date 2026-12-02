@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from bugfix_rl.generator import oracle, records
 from bugfix_rl.generator import pool as poolmod
 from bugfix_rl.generator.candidates import Candidate, find_candidates
 from bugfix_rl.generator.gitutil import GitError, Repo, clone_or_update
@@ -39,6 +40,49 @@ def code_version() -> str:
     for name in _CODE_FILES:
         h.update((HERE / name).read_bytes())
     return h.hexdigest()[:16]
+
+
+def oracle_version(version: str) -> str:
+    """Cache key of oracle results: the validated task they start from and the oracle's own code."""
+    h = hashlib.sha256(version.encode())
+    for name in oracle.code_files():
+        h.update((HERE / name).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _oracle_cached(task: dict, meta: dict, runner, cache: Path, version: str):
+    key = cache / "oracle" / oracle_version(version) / f"{task['id']}.json"
+    if key.exists():
+        data = json.loads(key.read_text())
+        return data.get("task"), data.get("meta"), data.get("skip")
+    t0 = time.monotonic()
+    try:
+        task, meta = oracle.derive(task, meta, runner, cache / "jobs")
+        out = {"task": task, "meta": meta, "skip": None}
+    except Skip as exc:
+        out = {"task": None, "meta": None, "skip": str(exc), "detail": exc.detail}
+    except (RunnerError, GitError) as exc:
+        return None, None, f"infra: {str(exc)[:200]}"
+    out["seconds"] = round(time.monotonic() - t0, 1)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text(json.dumps(out))
+    return out["task"], out["meta"], out["skip"]
+
+
+def _mint_one(repo: Repo, entry: dict, cand: Candidate, runner, cache: Path, version: str, keep_no_hidden: bool):
+    """Validate a candidate, then give a task without hidden fail-to-pass tests oracle tests or drop it."""
+    task, meta, skip = _validate_cached(repo, entry, cand, runner, cache, version)
+    if task is None:
+        return task, meta, skip
+    if not task.get("reference"):
+        return None, None, "no reference fix files"
+    records.label_hidden_source(task)
+    if task["tests"]["fail_to_pass_hidden"] or keep_no_hidden:
+        return task, meta, None
+    # Without a hidden fail-to-pass test the full tier cannot tell a fix from a hardcode of the visible inputs:
+    # derive hidden tests from the reference fix, or drop the task (kept as is only with --keep-no-hidden).
+    task, meta, skip = _oracle_cached(task, meta, runner, cache, version)
+    return task, meta, skip
 
 
 def _clone_all(entries: list[dict], cache: Path, since: dt.date, workers: int) -> dict[str, Repo]:
@@ -95,6 +139,10 @@ def mint(
     entries = json.loads(pool_file.read_text())["repos"]
     if repos_filter:
         entries = [e for e in entries if e["repo"] in repos_filter]
+    if newer_than is not None and newer_than.date() > since:
+        # Fresh items: nothing at or before the split's latest fix can qualify, so neither the clones nor the scan
+        # need the older history (the clone keeps HISTORY_MARGIN before the window for parent commits).
+        since = newer_than.date()
     repos = _clone_all(entries, cache, since, workers)
     t_cloned = time.monotonic()
     by_name = {e["repo"]: e for e in entries}
@@ -140,7 +188,12 @@ def mint(
                 if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
                     continue
                 pending.append(
-                    (c, ex.submit(_validate_cached, repos[c.repo], by_name[c.repo], c, runner, cache, version))
+                    (
+                        c,
+                        ex.submit(
+                            _mint_one, repos[c.repo], by_name[c.repo], c, runner, cache, version, keep_no_hidden
+                        ),
+                    )
                 )
 
         top_up()
@@ -193,6 +246,8 @@ def mint(
         "candidates_tried": tried,
         "tasks": len(accepted),
         "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),
+        "hidden_source": dict(sorted(Counter(t["tests"]["hidden_source"] for t, _ in accepted).items())),
+        "oracle_version": oracle_version(version),
         "skips": dict(skips.most_common()),
         "scan_skips": dict(scan_skips.most_common()),
         "per_repo": dict(sorted(Counter(t["source"]["repo"] for t, _ in accepted).items())),

@@ -13,7 +13,13 @@ Mints bug-fix tasks ([CONTRACT.md](../CONTRACT.md) records) from upstream fix co
 | Manifest | `python -m bugfix_rl.generator manifest --splits <dir>` | [../data/tasks_manifest.jsonl](../data/tasks_manifest.jsonl) |
 | Grade with the env | `python -m bugfix_rl.generator.verify --tasks <tasks.jsonl> --out <rows.jsonl>` (Halo image) | reference must score 1, no edit 0, under [../env/grading.py](../env/grading.py) |
 
-`--keep-no-hidden` keeps tasks without a hidden fail-to-pass test, which `mint` otherwise rejects; every record says which it is in `has_hidden_f2p`. `meta.jsonl` holds each task's reference fix and diffs: keep the eval split's meta away from training.
+Every record says where its hidden fail-to-pass tests come from in `tests.hidden_source`, so solve rates can be reported by provenance:
+
+- `upstream`: tests from the fix's own test diff (a second failing function, or parametrized rows), cut from the agent's copy.
+- `oracle`: when every failing test is visible, [oracle.py](oracle.py) derives hidden tests from the reference fix. It copies the visible failing test with one input literal changed (never an expected value, message, `match=` pattern or docstring), records every asserted value at the parent and with the reference fix three times each, and keeps a copy only if its values are stable, the reference raises nothing, the parent differs from the reference only at the asserts where the visible test itself fails, and the reference's expected value differs from the visible one. Asserted values are plain builtin data compared with `==` (no floats, no library objects, no `repr` text). The copies (same file, class, decorators and fixtures as the visible test) then must fail in all three parent runs and pass in all three reference runs. A task needs at least 2 such tests (it keeps up to 4); otherwise `mint` drops it. Oracle tests live only in `tests.hidden`, never in the workspace or the prompt.
+- `none`: no hidden fail-to-pass test; only with `--keep-no-hidden`.
+
+Every record carries `reference`, the editable files as the fix leaves them, so the h1 diff check always runs against the reference; `mint`, `split` and `manifest` refuse a record without a nonempty `reference` or a valid `hidden_source` ([records.py](records.py)). `meta.jsonl` holds each task's reference fix and diffs (and, for oracle tasks, which input each oracle test changed): keep the eval split's meta away from training.
 
 ## Fresh items
 

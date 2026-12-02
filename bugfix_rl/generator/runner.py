@@ -31,7 +31,7 @@ class RunnerError(RuntimeError):
 def stage_runner(job_dir: Path) -> None:
     dest = job_dir / "_runner"
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ("job.py", "bugfix_report.py"):
+    for name in ("job.py", "bugfix_report.py", "oracle_probe.py"):
         shutil.copyfile(SANDBOX_SRC / name, dest / name)
 
 
@@ -81,7 +81,7 @@ class DockerRunner:
         )
         return {"runner": "docker", "image": self.image, "image_id": image_id}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
         cname = "bugfixgen-" + hashlib.sha256(str(job_dir).encode()).hexdigest()[:16]
         cmd = [
@@ -90,7 +90,7 @@ class DockerRunner:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--cpus", str(self.cpus), "--memory", self.memory, "--pids-limit", "512",
             "-v", f"{job_dir}:/job:ro", self.image,
-            "python", "/job/_runner/job.py", "/job", "/tmp/w",
+            "python", f"/job/_runner/{script}", "/job", "/tmp/w",
         ]  # fmt: skip
 
         def kill():
@@ -127,9 +127,9 @@ class BwrapRunner:
     def describe(self) -> dict:
         return {"runner": "bwrap", "python": sys.version.split()[0]}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
-        cmd = [*self._prefix(job_dir), sys.executable, "/job/_runner/job.py", "/job", "/tmp/w"]
+        cmd = [*self._prefix(job_dir), sys.executable, f"/job/_runner/{script}", "/job", "/tmp/w"]
         return _parse(_run_group(cmd, timeout))
 
 
@@ -146,10 +146,10 @@ class LocalRunner:
     def describe(self) -> dict:
         return {"runner": "local (unsandboxed)", "python": sys.version.split()[0]}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
         work = job_dir.parent / (job_dir.name + ".work")
-        cmd = [sys.executable, str(job_dir / "_runner" / "job.py"), str(job_dir), str(work)]
+        cmd = [sys.executable, str(job_dir / "_runner" / script), str(job_dir), str(work)]
         try:
             return _parse(_run_group(cmd, timeout))
         finally:
