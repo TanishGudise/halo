@@ -8,6 +8,8 @@ import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+import triton
+import triton.language as tl
 
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
 from halo.kernels import fused_glu
@@ -88,7 +90,9 @@ def test_the_combine_hands_the_kernel_its_two_caps_in_both_forms(monkeypatch):
     separate, packed = _RecordedKernel(), _RecordedKernel()
     monkeypatch.setattr(fused_glu, "_FusedGLU", separate)
     monkeypatch.setattr(fused_glu, "_FusedPackedGLU", packed)
-    gate, up = _grid()
+    # fp32, the precision the eager form computes in: on a float64 grid it would round to fp32 where the recorded
+    # kernel's float64 math does not, a gap of up to 6e-6 that says nothing about which combine ran.
+    gate, up = (t.float() for t in _grid())
     combine = GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP)
     expected = GluCombine(fused_glu._SOFTCAPPED_SWIGLU, alpha=GATE_CAP, limit=UP_CAP)
     got = combine(gate.as_subclass(CudaLike), up.as_subclass(CudaLike))
@@ -96,8 +100,8 @@ def test_the_combine_hands_the_kernel_its_two_caps_in_both_forms(monkeypatch):
     assert separate.calls == packed.calls == [expected]
     assert combine.name == "softcapped_swiglu"
     reference = softcapped_swiglu_mul_eager(gate, up, GATE_CAP, UP_CAP)
-    torch.testing.assert_close(got, reference, rtol=0, atol=1e-12)
-    torch.testing.assert_close(got_packed, reference, rtol=0, atol=1e-12)
+    torch.testing.assert_close(got, reference, rtol=0, atol=0)
+    torch.testing.assert_close(got_packed, reference, rtol=0, atol=0)
 
 
 def test_off_cuda_the_combine_is_the_eager_form():
@@ -139,9 +143,21 @@ def test_the_ep_layer_refuses_an_activation_computing_another_function_at_its_ca
         _adopted(_module(_ClampedInsteadOfCapped))
 
 
+@triton.jit
+def _interpreter_tanh(x):
+    """tanh for Triton's interpreter, whose libdevice ``tanh`` returns None: odd, through ``exp(-2|x|)``, which stays
+    finite at every input."""
+    e = tl.exp(-2.0 * tl.abs(x))
+    magnitude = (1.0 - e) / (1.0 + e)
+    return tl.where(x >= 0, magnitude, -magnitude)
+
+
 def interpreted_kernel_mismatches() -> list[str]:
     """The Triton forward and backward under the interpreter, in fp32, against the float64 formulas; ragged rows and
-    width, both tails of both caps. Call with ``TRITON_INTERPRET=1`` set before ``fused_glu`` is imported."""
+    width, both tails of both caps. Call with ``TRITON_INTERPRET=1`` set before ``fused_glu`` is imported. The kernel's
+    ``tanh`` is swapped for :func:`_interpreter_tanh`, so this checks the kernel's formulas, masks and strides; the
+    compiled kernel's libdevice ``tanh`` is held to the eager form in ``tests/gpu/kernels/test_fused_glu.py``."""
+    fused_glu.tanh = _interpreter_tanh
     generator = torch.Generator().manual_seed(0)
     gate = torch.randn(37, 40, generator=generator, dtype=torch.float64) * 12
     up = torch.randn(37, 40, generator=generator, dtype=torch.float64) * 40
