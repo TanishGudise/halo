@@ -82,6 +82,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         newer_than,
         args.max_candidates_per_repo,
         args.keep_no_hidden,
+        args.candidate_timeout or None,
     )
     sys.stdout.write(
         json.dumps({k: report[k] for k in ("tasks", "tasks_with_hidden", "candidates", "candidates_tried", "seconds")})
@@ -230,6 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-no-hidden",
         action="store_true",
         help="keep tasks with no hidden fail-to-pass test (rejected by default; has_hidden_f2p marks them)",
+    )
+    sm.add_argument(
+        "--candidate-timeout",
+        type=float,
+        default=240.0,
+        help="seconds one candidate may take before it is skipped and its sandbox jobs killed (0: no limit)",
     )
     sm.add_argument("--repos", default=None, help="comma-separated owner/name subset of the pool")
     sm.add_argument(

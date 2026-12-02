@@ -19,11 +19,16 @@ from bugfix_rl.generator.candidates import Candidate, find_candidates
 from bugfix_rl.generator.gitutil import GitError, Repo, clone_or_update
 from bugfix_rl.generator.materialize import Skip
 from bugfix_rl.generator.runner import RunnerError
+from bugfix_rl.generator.runner import abort as abort_jobs
 from bugfix_rl.generator.validate import validate
 
 log = logging.getLogger("bugfix_rl.generator")
 # Cap on candidates submitted ahead of the one whose result is awaited next.
 PENDING_MAX = 4000
+# Wall-clock limit for one candidate (validation and oracle tests). A normal candidate takes seconds to a minute; the
+# limit only skips pathological ones (a hanging suite runs into every pytest timeout in turn). A skipped candidate is
+# not cached, so a run on a faster machine may keep it.
+CANDIDATE_TIMEOUT = 240.0
 HERE = Path(__file__).resolve().parent
 # Results are cached per candidate under a key that changes with the generator's own code.
 _CODE_FILES = (
@@ -136,6 +141,7 @@ def mint(
     newer_than: dt.datetime | None = None,
     max_candidates_per_repo: int | None = None,
     keep_no_hidden: bool = False,
+    candidate_timeout: float | None = CANDIDATE_TIMEOUT,
 ) -> dict:
     t_start = time.monotonic()
     entries = json.loads(pool_file.read_text())["repos"]
@@ -178,6 +184,12 @@ def mint(
     per_repo: Counter = Counter()
     skips: Counter = Counter()
     tried = 0
+    started: dict[str, float] = {}
+
+    def _timed(key: str, *args):
+        started[key] = time.monotonic()
+        return _mint_one(*args)
+
     with cf.ThreadPoolExecutor(workers) as ex:
         pending: list[tuple[Candidate, cf.Future]] = []
         it = iter(cands)
@@ -195,15 +207,34 @@ def mint(
                     (
                         c,
                         ex.submit(
-                            _mint_one, repos[c.repo], by_name[c.repo], c, runner, cache, version, keep_no_hidden
+                            _timed, c.sha, repos[c.repo], by_name[c.repo], c, runner, cache, version, keep_no_hidden
                         ),
                     )
                 )
 
         top_up()
         while pending and (max_tasks is None or len(accepted) < max_tasks):
-            if not pending[0][1].done():
-                cf.wait([f for _, f in pending if not f.done()], return_when=cf.FIRST_COMPLETED)
+            head, head_fut = pending[0]
+            if not head_fut.done():
+                began = started.get(head.sha)
+                left = None
+                if began is not None and candidate_timeout is not None:
+                    left = candidate_timeout - (time.monotonic() - began)
+                if left is not None and left <= 0:
+                    # A candidate over the wall-clock limit is skipped and its sandbox jobs killed, so one pathological
+                    # candidate cannot hold up the ones behind it (results are taken in candidate order).
+                    pending.pop(0)
+                    abort_jobs(f"{by_name[head.repo]['slug']}-{head.sha[:8]}-")
+                    tried += 1
+                    skips["over the per-candidate time limit"] += 1
+                    log.info("skip %s@%s: over the per-candidate time limit", head.repo, head.sha[:8])
+                    top_up()
+                    continue
+                cf.wait(
+                    [f for _, f in pending if not f.done()],
+                    timeout=None if left is None else max(left, 0.5),
+                    return_when=cf.FIRST_COMPLETED,
+                )
                 top_up()
                 continue
             c, fut = pending.pop(0)
@@ -251,6 +282,7 @@ def mint(
         "candidates": len(cands),
         "max_candidates_per_repo": max_candidates_per_repo,
         "keep_no_hidden": keep_no_hidden,
+        "candidate_timeout": candidate_timeout,
         "candidates_tried": tried,
         "tasks": len(accepted),
         "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),

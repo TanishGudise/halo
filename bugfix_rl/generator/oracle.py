@@ -241,6 +241,14 @@ def input_constants(fn: ast.FunctionDef) -> list[ast.Constant]:
             elif call.func.attr.startswith("assert"):
                 skip |= {id(x) for a in call.args[1:] for x in ast.walk(a)}
     in_asserts = {id(x) for n in ast.walk(fn) if isinstance(n, ast.Assert) for x in ast.walk(n)}
+    # An index or key read from a result (``lines[0]``, ``cmd[i + 1]``) picks which part of the output is checked; it
+    # is not an input of the code under test, so changing it would let the visible answer pass.
+    skip |= {
+        id(x)
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Load)
+        for x in ast.walk(n.slice)
+    }
     # A name read only where expectations are (``expected = "..."`` then ``assert f(x) == expected``) holds an
     # expected value, not an input: its literal assignments are skipped too.
     expect_reads, other_reads = set(), set()
@@ -492,15 +500,40 @@ def find_targets(task: dict) -> list[Target]:
     return sorted(out, key=lambda t: t.nodeid)[:FUNCTIONS_MAX]
 
 
+def repeats_visible_input(fn: ast.FunctionDef, index: int, value: object) -> bool:
+    """Whether changing input constant ``index`` of ``fn`` to ``value`` only reproduces an input the test already
+    uses: the innermost call around the constant (or, outside any call, the assigned value) becomes a call (value)
+    that ``fn`` already contains, e.g. ``render(d, use_ascii=True)`` -> ``render(d, use_ascii=False)`` when the test
+    also renders with ``use_ascii=False``. Such a copy re-runs a visible computation, not a new one."""
+    before_calls = {ast.unparse(n) for n in ast.walk(fn) if isinstance(n, ast.Call)}
+    before_values = {ast.unparse(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign | ast.AnnAssign) and n.value}
+    changed = copy.deepcopy(fn)
+    const = input_constants(changed)[index]
+    const.value = value
+    parents = {id(child): node for node in ast.walk(changed) for child in ast.iter_child_nodes(node)}
+    node: ast.AST = const
+    while id(node) in parents:
+        parent = parents[id(node)]
+        if isinstance(parent, ast.Call) and node is not parent.func:
+            return ast.unparse(parent) in before_calls
+        if isinstance(parent, ast.Assign | ast.AnnAssign) and node is parent.value:
+            return ast.unparse(parent.value) in before_values
+        if isinstance(parent, ast.stmt):
+            return False
+        node = parent
+    return False
+
+
 def _plans(target: Target, rng: random.Random) -> list[tuple[int, object]]:
-    """(constant index, new value) pairs, round-robin over the constants, shuffled within each round."""
+    """(constant index, new value) pairs, round-robin over the constants, shuffled within each round; a change that
+    only repeats an input the visible test already uses is left out."""
     consts = input_constants(target.fn)
     alts = [perturb(c.value) for c in consts]
     plans = []
     for r in range(max((len(a) for a in alts), default=0)):
         rnd = [(i, a[r]) for i, a in enumerate(alts) if r < len(a)]
         rng.shuffle(rnd)
-        plans += rnd
+        plans += [(i, v) for i, v in rnd if not repeats_visible_input(target.fn, i, v)]
     return plans[:VARIANTS_MAX]
 
 

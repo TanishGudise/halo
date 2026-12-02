@@ -250,3 +250,38 @@ def test_records_without_a_reference_are_refused(tmp_path: Path):
             records.check_record(bad)
     with pytest.raises(ValueError, match="hidden_source"):
         records.check_record({**task, "tests": {**task["tests"], "hidden_source": "made-up"}})
+
+
+def test_indices_into_results_are_not_inputs():
+    # Changing lines[0] -> lines[1] or cmd[i + 1] -> cmd[i + 2] picks another part of the same output: a hardcode of
+    # the visible answer would still pass, so those literals are never varied.
+    fn = ast.parse(
+        "def test_z():\n"
+        "    lines = render('in1').splitlines()\n"
+        "    assert lines[0] == 'a'\n"
+        "    cmd = build(['x', 'in2'])\n"
+        "    i = cmd.index('--flag')\n"
+        "    assert cmd[i + 1] == 'v'\n"
+        "    assert table['key'] == 3\n"
+    ).body[0]
+    # '--flag' only feeds the index, so it is not an input either.
+    assert [c.value for c in oracle.input_constants(fn)] == ["in1", "x", "in2"]
+
+
+def test_a_change_that_repeats_a_visible_call_is_not_a_variant():
+    fn = ast.parse(
+        "def test_r():\n"
+        "    assert render(d, use_ascii=False) == 'u'\n"
+        "    assert render(d, use_ascii=True) == 'a'\n"
+        "    x = 'p'\n"
+        "    y = 'q'\n"
+        "    assert f(x) + f(y) == 'pq'\n"
+    ).body[0]
+    consts = oracle.input_constants(fn)
+    assert [c.value for c in consts] == [False, True, "p", "q"]
+    assert oracle.repeats_visible_input(fn, 1, False)  # use_ascii=True -> False is the first call again
+    assert oracle.repeats_visible_input(fn, 2, "q")  # x = 'q' is y's input again
+    assert not oracle.repeats_visible_input(fn, 2, "r")
+    target = oracle.Target("t.py::test_r", "t.py", ["test_r"], "", fn, 0)
+    plans = oracle._plans(target, __import__("random").Random(0))
+    assert (1, False) not in plans and (0, True) not in plans and (2, "q") not in plans and (3, "p") not in plans
