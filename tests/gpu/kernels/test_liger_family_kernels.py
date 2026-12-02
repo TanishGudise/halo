@@ -80,11 +80,15 @@ def _flags(applier, **requested) -> dict:
     return {name: requested.get(name, False) for name in parameters}
 
 
-def _fwd_bwd(module, x: torch.Tensor):
+def _fwd_bwd(module, x: torch.Tensor, dy: torch.Tensor | None = None):
+    """``dy`` drives the backward when given; otherwise the loss is the output's squared sum."""
     module.zero_grad(set_to_none=True)
     x = x.clone().requires_grad_(True)
     out = module(x)
-    out.float().pow(2).sum().backward()
+    if dy is None:
+        out.float().pow(2).sum().backward()
+    else:
+        out.backward(dy)
     return out.detach(), x.grad, [p.grad for p in module.parameters()]
 
 
@@ -135,9 +139,12 @@ def _check_norms(spec, originals, device) -> None:
         for dtype, tol in ((torch.float32, TOL_FP32), (torch.bfloat16, TOL_BF16)):
             torch.manual_seed(SEED)
             reference_norm, patched_norm = original(NORM_EPS), patched(NORM_EPS)
-            # The block residuals normalize a [batch, seq, blocks, hidden] stack.
+            # The block residuals normalize a [batch, seq, blocks, hidden] stack. A fixed upstream gradient, as a
+            # weightless norm's output has a squared sum of hidden * mean / (mean + eps) whatever its input: that
+            # loss leaves an input gradient of rounding noise near 1e-6, on which two correct kernels disagree.
             x = torch.randn(BATCH, SEQ, 3, HIDDEN, device=device, dtype=dtype) * 3
-            _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
+            dy = torch.randn_like(x)
+            _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x, dy), _fwd_bwd(patched_norm, x, dy), tol)
 
 
 def _gated_norm_outputs(norm, x, gate, dy, dtype):
