@@ -104,28 +104,46 @@ def test_no_compile_after_the_warm_up_for_any_token_count():
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
 
 
-def _time_and_peak(fn, inputs) -> tuple[float, float]:
+def _time_and_peak(fn, blocks, partial, queries, dout) -> tuple[float, float]:
+    """Forward and backward alone: the leaves and the upstream gradient are built once, outside the timed loop."""
+    leaves = [t.detach().clone().requires_grad_() for t in (blocks, partial, queries)]
+    dout = dout.float()
+
+    def step():
+        torch.autograd.grad(fn(*leaves), leaves, dout)
+
     for _ in range(3):
-        _vjp(fn, *inputs)
+        step()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
     start = time.perf_counter()
     for _ in range(10):
-        _vjp(fn, *inputs)
+        step()
     torch.cuda.synchronize()
     return (time.perf_counter() - start) / 10 * 1e3, (torch.cuda.max_memory_allocated() - base) / 2**30
 
 
+def _kernel_bytes(blocks, partial, dout) -> int:
+    """The kernels' HBM traffic with no cache reuse: each direction sweeps the stack (and the forward's output
+    gradient) twice and writes once."""
+    stack = blocks.numel() * blocks.element_size() + partial.numel() * 4
+    grads = dout.numel() * 4
+    return 2 * stack + grads + 2 * (stack + grads) + stack
+
+
 def test_faster_than_eager_at_no_higher_peak():
     """Inkling-2-Mini's widest residual: 4 finished blocks and the partial one at width 2304, one query, 8,192 tokens,
-    bf16 blocks and an fp32 partial as the MLP input's."""
+    bf16 blocks and an fp32 partial as the MLP input's. The kernels' time is logged against their traffic; only eager
+    is a bound, as the bandwidth a GPU reaches varies by part."""
     blocks, partial, queries, dout = _inputs(8192, 4, 1, 2304, torch.bfloat16)
     inputs = (blocks, partial.float(), queries.float(), dout)
-    eager_ms, eager_peak = _time_and_peak(_eager, inputs)
-    kernel_ms, kernel_peak = _time_and_peak(_kernel, inputs)
+    eager_ms, eager_peak = _time_and_peak(_eager, *inputs)
+    kernel_ms, kernel_peak = _time_and_peak(_kernel, *inputs)
+    traffic = _kernel_bytes(blocks, inputs[1], dout)
     log(
-        f"  8,192 tokens fwd+bwd: eager {eager_ms:.2f} ms / {eager_peak:.2f} GiB, kernel {kernel_ms:.2f} ms / {kernel_peak:.2f} GiB"
+        f"  8,192 tokens fwd+bwd: eager {eager_ms:.2f} ms / {eager_peak:.2f} GiB, kernel {kernel_ms:.2f} ms / "
+        f"{kernel_peak:.2f} GiB; kernel traffic {traffic / 1e9:.2f} GB at {traffic / kernel_ms / 1e6:.0f} GB/s"
     )
     assert kernel_ms < eager_ms, "the kernels are slower than the eager residual"
     assert kernel_peak <= eager_peak, "the kernels peak above the eager residual"
