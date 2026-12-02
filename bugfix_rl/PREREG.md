@@ -327,3 +327,31 @@ A second training seed is still not run.
 - Nothing in the outcome is assumed: if arm B does not beat the base model on the hardened grader, the writeup leads with the reward-hacking result (A3.9).
 
 **A6.6 Unchanged.** The weak reward (A1), the hardened grade (A5.2), the frozen policy text (`bugfix_rl/policies/policies.json`, sha256 `427ce5eb…`), the h1 parametrize switch (off, A5.1), no SFT warm-up (A4), the eval decoding and 3 eval seeds, and every anti-cheat check.
+
+### Amendment 7 (2026-12-02, data freeze; before CP1: no training run, base-model rollout or eval-split model output exists)
+
+**A7.1 Frozen data.** The generator is frozen at merge commit `322fa4f4` (lane commit `20483c67`). Task payloads are kept out of git; their sha256 values are in `bugfix_rl/data/payload_sha256.txt`, and these two are the records every run loads:
+- train `tasks.verified.jsonl`: `a818439a2647e60c51ee426894ebab8d7f5801c1cb9205c5ba9ff1f64148c2c1`
+- eval `tasks.verified.jsonl`: `c0988d810d01fb5997693b32cea2d4bee91266ed02e197a96e8210f477572f69`
+
+A run whose payload hash differs is not a run of this experiment.
+
+**A7.2 Counts.**
+
+| Split | Tasks | Hidden tests from the fix (`upstream`) | Reference-derived (`oracle`, A6.1) | Repositories |
+|---|---|---|---|---|
+| Train | 159 | 130 | 29 | 48 |
+| Eval | 128 | 116 | 12 | 23 |
+
+- 557 tasks were minted from a pool of 221 permissively licensed repositories. 509 passed the canary verifier and the full-tier check (reference grades 1, no edit grades 0). 49 were excluded, each with its reason in `bugfix_rl/data/verify_excluded.txt`; one of them (budoux-c2673e40) was excluded by the blocker review because its oracle tests pin output on malformed input.
+- 363 single-test tasks were dropped for having fewer than 2 oracle tests.
+- Split rule: by repository and by time, cut 2026-10-01. The latest train fix is 2026-09-30T00:07:03Z; eval fixes run from 2026-10-01T09:31:57Z to 2026-11-30T22:43:30Z. No repository is in both splits.
+- Dedup: exact (normalized diff and test hashes) and near-duplicate (MinHash Jaccard, threshold 0.5) across train, eval and the public example tasks. No pair crossed the threshold, nothing was dropped, and the closest train/eval pair is 0.076.
+
+**A7.3 Power at the frozen eval size.** With 128 eval tasks, A3.7's minimum detectable paired difference (80% power, two-sided α = 0.05, between-task variance 0.02 assumed) is about 7, 9 and 10 points at base solve rates of 10%, 20% and 30%. The oracle stratum (12 eval tasks) is reported descriptively only.
+
+**A7.4 Fresh items (A3.9's second set).** Fixes committed from 2026-12-01 through 2026-12-06, minted on or after 2026-12-08 with the frozen generator (`--since 2026-12-01 --until 2026-12-06 --max-tasks 40`, default time bounds: `--candidate-timeout 240`, `--task_timeout 120`), after training has finished. Nothing is tuned on them. If fewer than 40 tasks result, all of them are used and the count is reported, with the minimum detectable difference recomputed at that size. Membership can depend on machine speed through the time bounds; every timeout skip is logged and reported.
+
+**A7.5 Judges' fresh run.** Measured in Docker on a laptop with the Halo CPU image plus bubblewrap: `--max-tasks 40` over a 15-day window took 6.8 minutes and the canary verifier 5.8 minutes, about 12.5 minutes in total, and about 18 minutes with one pathological task in each stage. It has not been measured on the public Halo image itself.
+
+**A7.6 Known limits.** The canary verifier is not fully deterministic: a re-run produced different canary sets for 10 records. The grader uses the stored, digest-checked list, so grading is unaffected. Some tomlkit oracle tests pin `as_string()` output at new inputs. The visible test checks the same call, so the review counted this as a note, not a blocker.
