@@ -207,6 +207,19 @@ def test_selection_rules():
         runs_p, runs_r, dict.fromkeys(range(7), 2), dict.fromkeys(range(7), 0), {1: {0}}, {1: 5}
     )
     assert keep == [] and why[1] == "the asserted value is the changed literal itself"
+    # The parent raises before any assert; a literal changed inside the first assert (a lookup on the result)
+    # never reaches the failing computation.
+    for runs in (runs_p,):
+        for r in runs:
+            r[0] = _rec("raises KeyError", {})
+            r[1] = _rec("raises KeyError", {})
+    runs_r[1] = {**runs_r[1], 1: _rec("ok", {0: lit(5), 1: lit("n=7")})}
+    keep, why = oracle.select_variants(
+        runs_p, runs_r, {0: 2, 1: 2}, {0: 0, 1: 0}, None, None, {1: [False, False]}
+    )
+    assert keep == [] and why[1] == "the changed literal comes after the point where the parent fails"
+    keep, _ = oracle.select_variants(runs_p, runs_r, {0: 2, 1: 2}, {0: 0, 1: 0}, None, None, {1: [True, True]})
+    assert keep == [1]
     # A value that changes between runs is flaky.
     runs_r[1] = {**runs_r[1], 1: _rec("ok", {0: lit(99), 1: lit("n=7")})}
     keep, why = oracle.select_variants(runs_p, runs_r, dict.fromkeys(range(7), 2), dict.fromkeys(range(7), 0))

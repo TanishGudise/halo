@@ -158,6 +158,7 @@ class Site:
 
     def __init__(self, index: int, kind: str, actual: ast.expr):
         self.index, self.kind, self.actual = index, kind, actual
+        self.pos = (0, 0)
 
 
 def _sites(fn: ast.FunctionDef) -> tuple[list[Site], dict[int, ast.AST]]:
@@ -185,8 +186,9 @@ def _sites(fn: ast.FunctionDef) -> tuple[list[Site], dict[int, ast.AST]]:
         if site is not None:
             where[id(node)] = site
     ordered = sorted(where.items(), key=lambda kv: _pos(_node_by_id(fn, kv[0])))
-    for i, (_, site) in enumerate(ordered):
+    for i, (sid, site) in enumerate(ordered):
         site.index = i
+        site.pos = _pos(_node_by_id(fn, sid))
         sites.append(site)
     return sites, {k: v for k, v in where.items()}
 
@@ -616,12 +618,14 @@ def select_variants(
     originals: dict[int, int],
     computed_eq: dict[int, set[int]] | None = None,
     inputs: dict[int, object] | None = None,
+    changed_before: dict[int, list[bool]] | None = None,
 ) -> tuple[list[int], dict[int, str]]:
     """Variant ks that qualify as oracle tests, and why each other one did not.
 
     ``n_sites[k]`` is the number of assert sites of copy ``k``; ``originals[k]`` is the unchanged copy whose
     target ``k`` was derived from; ``computed_eq[k]`` the equality sites whose compared side is computed (not a
-    bare name); ``inputs[k]`` the changed literal's new value. Runs are the per-run ``_records_by_k`` maps.
+    bare name); ``inputs[k]`` the changed literal's new value; ``changed_before[k][i]`` whether the changed literal
+    sits before assert ``i`` in the source. Runs are the per-run ``_records_by_k`` maps.
     """
     keep, why = [], {}
     for k in sorted(n_sites):
@@ -644,6 +648,13 @@ def select_variants(
         if p["status"] != "ok" and p["status"] != p0["status"]:
             why[k] = "the parent fails differently from the visible test"
             continue
+        if p["status"] != "ok" and changed_before is not None:
+            # The parent stops at an exception after its last recorded assert. A literal changed only after that
+            # point never reaches the failing computation: the copy would pass with the visible test's answer.
+            reached = max(p["sites"], default=-1) + 1
+            if reached < n_sites[k] and not changed_before[k][reached]:
+                why[k] = "the changed literal comes after the point where the parent fails"
+                continue
         if not dk:
             why[k] = "parent and reference agree"
             continue
@@ -737,7 +748,12 @@ def derive(task: dict, meta: dict, runner, work: Path) -> tuple[dict, dict]:
         lits = literal_names(c["fn"])
         computed_eq[c["k"]] = {st.index for st in c["sites"] if st.kind == "eq" and _computed_score(st.actual, lits) >= 0}
     inputs = {c["k"]: c["plan"][1] for c in copies if c["plan"] is not None}
-    keep, why = select_variants(parent_runs, ref_runs, n_sites, originals, computed_eq, inputs)
+    changed_before = {}
+    for c in copies:
+        if c["plan"] is not None:
+            at = _pos(input_constants(c["fn"])[c["plan"][0]])
+            changed_before[c["k"]] = [at < st.pos for st in c["sites"]]
+    keep, why = select_variants(parent_runs, ref_runs, n_sites, originals, computed_eq, inputs, changed_before)
     if len(keep) < ORACLE_MIN:
         raise Skip(f"oracle: fewer than {ORACLE_MIN} oracle tests", json.dumps(_count(why))[:1500])
 
