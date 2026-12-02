@@ -177,6 +177,53 @@ def test_a_cuda_message_read_runs_the_kernels_at_its_layers_queries(recorded):
     torch.testing.assert_close(routed.as_subclass(torch.Tensor), eager, rtol=1e-6, atol=1e-6)
 
 
+class _RecordedApply:
+    """Stands in for the kernels' autograd function where Triton is absent: records the flat shapes the public function
+    hands it and returns the eager residual over them."""
+
+    def __init__(self):
+        self.shapes = []
+
+    def apply(self, blocks, partial, queries, eps, scale):
+        self.shapes.append((tuple(blocks.shape), tuple(partial.shape), tuple(queries.shape)))
+        plain = [t.as_subclass(torch.Tensor) for t in (blocks, partial, queries)]
+        return _eager(*plain, eps=eps)
+
+
+def test_a_stack_with_no_finished_block_reaches_the_kernels(monkeypatch):
+    """The first block of every forward: block states of no block, through the patch, at explicit flat shapes, with the
+    gradients the eager residual gives."""
+    recorded = _RecordedApply()
+    monkeypatch.setattr(kernels, "_AttentionResidual", recorded)
+    module = _block_residual()
+    blocks, partial = torch.randn(2, 5, 0, HIDDEN), torch.randn(2, 5, HIDDEN)
+    leaves = [t.clone().requires_grad_() for t in (blocks, partial)]
+    (out,) = family._block_attention_residual_forward(
+        module, leaves[0].as_subclass(CudaLike), leaves[1].as_subclass(CudaLike)
+    )
+    assert recorded.shapes == [((10, 0, HIDDEN), (10, HIDDEN), (1, HIDDEN))]
+    out.as_subclass(torch.Tensor).sum().backward()
+    eager_leaves = [t.clone().requires_grad_() for t in (blocks, partial)]
+    (eager,) = family._block_attention_residual_forward(module, *eager_leaves)
+    eager.sum().backward()
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), eager, rtol=1e-6, atol=1e-6)
+    assert leaves[0].grad.shape == (2, 5, 0, HIDDEN)
+    torch.testing.assert_close(leaves[1].grad, eager_leaves[1].grad, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("finished", [0, 3])
+def test_no_token_runs_forward_and_backward_without_a_launch(finished):
+    """An empty batch never launches a kernel, so the real autograd function runs here, query gradient included."""
+    blocks = torch.zeros(0, 5, finished, HIDDEN, requires_grad=True)
+    partial = torch.zeros(0, 5, HIDDEN, requires_grad=True)
+    queries = torch.zeros(3, HIDDEN, requires_grad=True)
+    out = kernels.attention_residual(blocks, partial, queries, EPS, HIDDEN**-0.5)
+    assert out.shape == (0, 5, 3, HIDDEN)
+    grads = torch.autograd.grad(out, (blocks, partial, queries), torch.ones_like(out))
+    assert [tuple(g.shape) for g in grads] == [(0, 5, finished, HIDDEN), (0, 5, HIDDEN), (3, HIDDEN)]
+    assert not grads[2].any()
+
+
 def test_the_knob_keeps_a_cuda_residual_eager(recorded, monkeypatch):
     monkeypatch.setenv("HALO_ATTENTION_RESIDUAL_KERNELS", "0")
     module = _block_residual()
