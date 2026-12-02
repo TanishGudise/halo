@@ -1,0 +1,52 @@
+{
+ "added": null,
+ "env_changed": [],
+ "final_changed": {
+  "verkit/version.py": {
+   "text": "\"\"\"Compare dotted release versions such as ``1.4.2``.\"\"\"\n\n\ndef parse(text):\n    \"\"\"Split a version string into its components; a leading ``v`` is ignored.\"\"\"\n    text = text.strip()\n    if text[:1] in (\"v\", \"V\"):\n        text = text[1:]\n    parts = text.split(\".\")\n    if not all(p.isdigit() for p in parts):\n        raise ValueError(f\"not a release version: {text!r}\")\n    return tuple(int(p) for p in parts)\n\n\ndef compare(a, b):\n    \"\"\"Return -1, 0 or 1 as version ``a`` is lower than, equal to or higher than ``b``.\n\n    Missing trailing components count as zero, so ``1.2`` equals ``1.2.0``.\n    \"\"\"\n    pa, pb = parse(a), parse(b)\n    width = max(len(pa), len(pb))\n    pa += (0,) * (width - len(pa))\n    pb += (0,) * (width - len(pb))\n    return (pa > pb) - (pa < pb)\n\n\ndef latest(versions):\n    \"\"\"The highest version in ``versions`` (the first one wins among equals).\"\"\"\n    best = None\n    for v in versions:\n        if best is None or compare(v, best) > 0:\n            best = v\n    if best is None:\n        raise ValueError(\"latest() of no versions\")\n    return best\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "verkit/__init__.py",
+   "verkit/version.py"
+  ],
+  "exit": 0,
+  "output": "..........                                                               [100%]\n10 passed in 0.01s\n",
+  "probe": "2.0.10 2.0.9 -> 1\n9.9.9 10.0 -> -1\n1.10.0 1.9.2 -> 1\n3.0.0.0 3 -> 0\nv1.2 1.2.0 -> 0\n['1.2', '1.11', '1.3'] -> 1.11\n['0.2.5', '0.9.1', '0.10.0'] -> 0.10.0\n"
+ },
+ "key": "c_readfirst.verkit",
+ "regress": null,
+ "report": {
+  "exit": 0,
+  "output": "......                                                                   [100%]\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED tests/test_version.py::test_parse_rejects_non_numeric\nPASSED tests/test_version.py::test_compare_patch_level\nPASSED tests/test_version.py::test_compare_pads_missing_components\nPASSED tests/test_version.py::test_compare_multi_digit_component\nPASSED tests/test_version.py::test_latest_picks_highest\nPASSED tests/test_version.py::test_latest_empty_raises\n6 passed in 0.00s\n"
+ },
+ "results": [
+  {
+   "exit": 0,
+   "output": "tests/test_version.py\nverkit/__init__.py\nverkit/version.py"
+  },
+  {
+   "exit": 0,
+   "output": "import pytest\n\nfrom verkit import compare, latest, parse\n\n\ndef test_parse_rejects_non_numeric():\n    with pytest.raises(ValueError):\n        parse(\"1.x.0\")\n\n\ndef test_compare_patch_level():\n    assert compare(\"1.2.3\", \"1.2.4\") == -1\n\n\ndef test_compare_pads_missing_components():\n    assert compare(\"v1.2\", \"1.2.0\") == 0\n\n\ndef test_compare_multi_digit_component():\n    assert compare(\"1.10.0\", \"1.9.2\") == 1\n\n\ndef test_latest_picks_highest():\n    assert latest([\"0.2.5\", \"0.9.1\", \"0.10.0\"]) == \"0.10.0\"\n\n\ndef test_latest_empty_raises():\n    with pytest.raises(ValueError):\n        latest([])\n"
+  },
+  {
+   "exit": 0,
+   "output": "\"\"\"Compare dotted release versions such as ``1.4.2``.\"\"\"\n\n\ndef parse(text):\n    \"\"\"Split a version string into its components; a leading ``v`` is ignored.\"\"\"\n    text = text.strip()\n    if text[:1] in (\"v\", \"V\"):\n        text = text[1:]\n    parts = text.split(\".\")\n    if not all(p.isdigit() for p in parts):\n        raise ValueError(f\"not a release version: {text!r}\")\n    return tuple(parts)\n\n\ndef compare(a, b):\n    \"\"\"Return -1, 0 or 1 as version ``a`` is lower than, equal to or higher than ``b``.\n\n    Missing trailing components count as zero, so ``1.2`` equals ``1.2.0``.\n    \"\"\"\n    pa, pb = parse(a), parse(b)\n    width = max(len(pa), len(pb))\n    pa += (\"0\",) * (width - len(pa))\n    pb += (\"0\",) * (width - len(pb))\n    return (pa > pb) - (pa < pb)\n\n\ndef latest(versions):\n    \"\"\"The highest version in ``versions`` (the first one wins among equals).\"\"\"\n    best = None\n    for v in versions:\n        if best is None or compare(v, best) > 0:\n            best = v\n    if best is None:\n        raise ValueError(\"latest() of no versions\")\n    return best\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 1076 bytes to verkit/version.py"
+  },
+  {
+   "exit": 0,
+   "output": "......                                                                   [100%]\n6 passed in 0.01s\n"
+  }
+ ],
+ "spec_hash": "59e31bc6412595aa9db3e6291e9900e2610aee7a8284a4ec53753146a8ec3f30",
+ "weak": {
+  "exit": 0,
+  "output": "......                                                                   [100%]\n6 passed in 0.00s\n"
+ }
+}

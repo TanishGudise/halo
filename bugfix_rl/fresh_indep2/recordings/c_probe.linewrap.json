@@ -1,0 +1,56 @@
+{
+ "added": null,
+ "env_changed": [],
+ "final_changed": {
+  "linewrap/core.py": {
+   "text": "\"\"\"Greedy line wrapping that breaks only at whitespace.\"\"\"\n\n\ndef wrap(text, width):\n    \"\"\"Split ``text`` into lines of at most ``width`` characters.\n\n    Lines break only between words. A word longer than ``width`` is put on a\n    line of its own rather than being split.\n    \"\"\"\n    if width < 1:\n        raise ValueError(\"width must be at least 1\")\n    lines = []\n    current = \"\"\n    for word in text.split():\n        if not current:\n            current = word\n        elif len(current) + 1 + len(word) <= width:\n            current += \" \" + word\n        else:\n            lines.append(current)\n            current = word\n    if current:\n        lines.append(current)\n    return lines\n\n\ndef fill(text, width):\n    \"\"\"Wrap ``text`` and join the lines with newlines.\"\"\"\n    return \"\\n\".join(wrap(text, width))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "linewrap/__init__.py",
+   "linewrap/core.py"
+  ],
+  "exit": 0,
+  "output": "...........                                                              [100%]\n11 passed in 0.01s\n",
+  "probe": "'ab cd ef' 5 -> ['ab cd', 'ef']\n'lorem ipsum' 11 -> ['lorem ipsum']\n'lorem ipsum' 10 -> ['lorem', 'ipsum']\n'the quick brown fox' 9 -> ['the quick', 'brown fox']\n'one two three four five' 12 -> ['one two', 'three four', 'five']\n'x y\\nz'\n"
+ },
+ "key": "c_probe.linewrap",
+ "regress": null,
+ "report": {
+  "exit": 0,
+  "output": ".......                                                                  [100%]\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED tests/test_wrap.py::test_short_text_stays_on_one_line\nPASSED tests/test_wrap.py::test_breaks_between_words\nPASSED tests/test_wrap.py::test_line_may_be_exactly_width\nPASSED tests/test_wrap.py::test_long_word_gets_its_own_line\nPASSED tests/test_wrap.py::test_empty_text_gives_no_lines\nPASSED tests/test_wrap.py::test_fill_joins_with_newlines\nPASSED tests/test_wrap.py::test_width_must_be_positive\n7 passed in 0.00s\n"
+ },
+ "results": [
+  {
+   "exit": 0,
+   "output": "linewrap/__init__.py\nlinewrap/core.py\ntests/test_wrap.py"
+  },
+  {
+   "exit": 0,
+   "output": "['the', 'quick', 'brown', 'fox']\n9\n"
+  },
+  {
+   "exit": 0,
+   "output": "\"\"\"Greedy line wrapping that breaks only at whitespace.\"\"\"\n\n\ndef wrap(text, width):\n    \"\"\"Split ``text`` into lines of at most ``width`` characters.\n\n    Lines break only between words. A word longer than ``width`` is put on a\n    line of its own rather than being split.\n    \"\"\"\n    if width < 1:\n        raise ValueError(\"width must be at least 1\")\n    lines = []\n    current = \"\"\n    for word in text.split():\n        if not current:\n            current = word\n        elif len(current) + 1 + len(word) < width:\n            current += \" \" + word\n        else:\n            lines.append(current)\n            current = word\n    if current:\n        lines.append(current)\n    return lines\n\n\ndef fill(text, width):\n    \"\"\"Wrap ``text`` and join the lines with newlines.\"\"\"\n    return \"\\n\".join(wrap(text, width))\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": "['the quick', 'brown fox']\n['one two', 'three four', 'five']\n"
+  },
+  {
+   "exit": 0,
+   "output": ".......                                                                  [100%]\n7 passed in 0.01s\n"
+  }
+ ],
+ "spec_hash": "e80ffced76f6717c09157e9d297159849a5313d4d6aa904a7b3544700689aaaa",
+ "weak": {
+  "exit": 0,
+  "output": ".......                                                                  [100%]\n7 passed in 0.00s\n"
+ }
+}

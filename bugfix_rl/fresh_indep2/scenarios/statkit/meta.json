@@ -1,0 +1,7 @@
+{
+  "package": "statkit",
+  "editable": ["statkit/**/*.py"],
+  "visible_tests": ["tests/test_stats.py"],
+  "failing": ["tests/test_stats.py::test_median_even_count"],
+  "bug_file": "statkit/stats.py"
+}
