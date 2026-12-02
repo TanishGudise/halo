@@ -5,9 +5,11 @@ token new``); every function has a bounded timeout.
     modal run bugfix_rl/eval/modal_eval.py --model Qwen/Qwen3-4B-Instruct-2507 \\
         --tasks hf://datasets/<owner>/<name>/<file> [--extra "--seeds 0 1 2"]
 
+Each run writes under ``/models/evals/<model slug>/<tasks file stem>``, so runs on different task files never collide.
+
 A ``--model`` under ``/models`` names the ``bugfix-models`` volume (``modal volume put bugfix-models <dir> <path>``); a
 LoRA checkpoint there (a directory holding ``adapter_config.json``) is folded into its base first, into
-``/models/merged/<slug>``. Summaries and trajectories go to ``/models/evals/<slug>`` in the same volume.
+``/models/merged/<slug>``. Summaries and trajectories go to ``/models/evals/<slug>/<tasks file stem>`` in the same volume.
 """
 
 import os
@@ -24,8 +26,8 @@ HALO_IMAGE_TAG = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODELS_DIR = "/models"
 SERVED_PORT = 8000
 # Bounds: the server outlives the eval it serves; the eval's three seeds fit well inside its own limit.
-SERVER_TIMEOUT_SECONDS = 5 * 3600
-EVAL_TIMEOUT_SECONDS = 4 * 3600
+SERVER_TIMEOUT_SECONDS = 3 * 3600
+EVAL_TIMEOUT_SECONDS = int(2.75 * 3600)
 MERGE_TIMEOUT_SECONDS = 3600
 SERVER_STARTUP_SECONDS = 20 * 60
 EVAL_RECIPE = "examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-a.yaml"
@@ -96,7 +98,7 @@ def merge_adapter(adapter_dir: str) -> str:
 @app.function(image=halo_image, volumes={MODELS_DIR: models}, timeout=EVAL_TIMEOUT_SECONDS, cpu=8, memory=16384)
 def score(model: str, tasks: str, base_url: str, extra: list[str]) -> str:
     """The eval's printed report; its files are committed to the volume."""
-    output_dir = f"{MODELS_DIR}/evals/{slug(model)}"
+    output_dir = f"{MODELS_DIR}/evals/{slug(model)}/{slug(Path(tasks).stem)}"
     try:
         finished = subprocess.run(
             eval_command(model, tasks, base_url, output_dir, extra),

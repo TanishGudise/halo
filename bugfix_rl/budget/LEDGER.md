@@ -43,3 +43,6 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 | Date (UTC) | Provider | Item (CP, job) | Job id | Cap for this job | High estimate | Actual spend | Stopped by | Notes |
 |---|---|---|---|---|---|---|---|---|
 | 2026-12-02 | White Circle | CP0 policy validation: create the five policies, pilot (10 + 1 probe), independent held-out set (108 + 1) | n/a (API) | lane cap 400 requests (LEDGER-policies.md) | 120 requests | see LEDGER-policies.md | score.py cap check | owner ruling 2026-12-02: run now; API credits, not GPU |
+| 2026-12-02 | Modal | CP1 wave cap (owner, 2026-12-02): all CP1 GPU jobs together | n/a | $40 | n/a | | | owner directive: Modal pool, no White Circle calls |
+| 2026-12-02 | Modal | CP1 (a) base eval, frozen eval split (128 tasks × 3 seeds = 384 episodes), H100 vLLM + 8-CPU eval + Modal sandboxes | app bugfix-eval (eval-128) | $13 | $13 (3 h server × ~$3.95 + CPU + sandboxes) | | function timeouts: server 3 h, eval 2.75 h; `modal run` without --detach stops the app if the local client disconnects | |
+| 2026-12-02 | Modal | CP1 (c) base rollouts, train split (159 tasks × 3 seeds = 477 episodes), same setup | app bugfix-eval (train-159) | $13 | $13 | | same | for A4.2 and A1.9; White Circle scoring later, offline |
