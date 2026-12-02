@@ -1,0 +1,194 @@
+"""Mint tasks for a date window over the repo pool: clone, find candidates, validate in order, write JSONL.
+
+Candidates are tried in a fixed pseudo-random order (a hash of repo and fix commit), so a run with
+``--max-tasks N`` takes the first N candidates that validate in that order, whatever the parallelism.
+"""
+
+import concurrent.futures as cf
+import datetime as dt
+import hashlib
+import json
+import logging
+import time
+from collections import Counter
+from pathlib import Path
+
+from bugfix_rl.generator import pool as poolmod
+from bugfix_rl.generator.candidates import Candidate, find_candidates
+from bugfix_rl.generator.gitutil import GitError, Repo, clone_or_update
+from bugfix_rl.generator.materialize import Skip
+from bugfix_rl.generator.runner import RunnerError
+from bugfix_rl.generator.validate import validate
+
+log = logging.getLogger("bugfix_rl.generator")
+HERE = Path(__file__).resolve().parent
+# Results are cached per candidate under a key that changes with the generator's own code.
+_CODE_FILES = (
+    "materialize.py",
+    "validate.py",
+    "prompt.py",
+    "project.py",
+    "licenses.py",
+    "sandbox/job.py",
+    "sandbox/bugfix_report.py",
+)
+
+
+def code_version() -> str:
+    h = hashlib.sha256()
+    for name in _CODE_FILES:
+        h.update((HERE / name).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _clone_all(entries: list[dict], cache: Path, since: dt.date, workers: int) -> dict[str, Repo]:
+    def one(e: dict) -> tuple[str, Repo | None]:
+        try:
+            path = clone_or_update(
+                e["repo"], poolmod.clone_dir(cache / "repos", e["repo"]), since - poolmod.HISTORY_MARGIN
+            )
+            return e["repo"], Repo(path)
+        except (GitError, OSError) as exc:
+            log.warning("clone %s failed: %s", e["repo"], str(exc)[:200])
+            return e["repo"], None
+
+    with cf.ThreadPoolExecutor(workers) as ex:
+        return {name: repo for name, repo in ex.map(one, entries) if repo is not None}
+
+
+def _validate_cached(repo: Repo, entry: dict, cand: Candidate, runner, cache: Path, version: str):
+    key = cache / "results" / version / f"{entry['slug']}-{cand.sha}.json"
+    if key.exists():
+        data = json.loads(key.read_text())
+        return data.get("task"), data.get("meta"), data.get("skip")
+    t0 = time.monotonic()
+    try:
+        task, meta = validate(repo, entry, cand, runner, cache / "jobs")
+        out = {"task": task, "meta": meta, "skip": None}
+    except Skip as exc:
+        out = {"task": None, "meta": None, "skip": str(exc), "detail": exc.detail}
+    except (RunnerError, GitError) as exc:
+        # Infrastructure trouble is not a property of the candidate: report it and do not cache it.
+        return None, None, f"infra: {str(exc)[:200]}"
+    out["seconds"] = round(time.monotonic() - t0, 1)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text(json.dumps(out))
+    return out["task"], out["meta"], out["skip"]
+
+
+def mint(
+    pool_file: Path,
+    since: dt.date,
+    until: dt.date,
+    out: Path,
+    cache: Path,
+    runner,
+    max_tasks: int | None,
+    max_per_repo: int | None,
+    workers: int,
+    repos_filter: list[str] | None = None,
+    newer_than: dt.datetime | None = None,
+    max_candidates_per_repo: int | None = None,
+) -> dict:
+    t_start = time.monotonic()
+    entries = json.loads(pool_file.read_text())["repos"]
+    if repos_filter:
+        entries = [e for e in entries if e["repo"] in repos_filter]
+    repos = _clone_all(entries, cache, since, workers)
+    t_cloned = time.monotonic()
+    by_name = {e["repo"]: e for e in entries}
+    cands: list[Candidate] = []
+    scan_skips: Counter = Counter()
+    for e in entries:
+        if e["repo"] not in repos:
+            scan_skips["clone failed"] += 1
+            continue
+        found, skipped = find_candidates(repos[e["repo"]], e["repo"], e["package_paths"], since, until)
+        if newer_than is not None:
+            scan_skips["not newer than the train split"] += sum(1 for c in found if c.committed_at <= newer_than)
+            found = [c for c in found if c.committed_at > newer_than]
+        cands += found
+        scan_skips.update(skipped)
+    cands.sort(key=lambda c: c.order_key)
+    if max_candidates_per_repo is not None:
+        # Keeps the first K of each repository in the fixed order, so a few very active repositories with
+        # unrunnable tests (a missing test dependency) cannot take most of the time budget.
+        seen: Counter = Counter()
+        capped = []
+        for c in cands:
+            seen[c.repo] += 1
+            if seen[c.repo] <= max_candidates_per_repo:
+                capped.append(c)
+        scan_skips["over the per-repository candidate cap"] += len(cands) - len(capped)
+        cands = capped
+    log.info("mint: %d repos, %d candidates in %s..%s", len(repos), len(cands), since, until)
+    version = code_version()
+    accepted: list[tuple[dict, dict]] = []
+    per_repo: Counter = Counter()
+    skips: Counter = Counter()
+    tried = 0
+    with cf.ThreadPoolExecutor(workers) as ex:
+        pending: list[tuple[Candidate, cf.Future]] = []
+        it = iter(cands)
+
+        def top_up():
+            while len(pending) < workers * 2:
+                c = next(it, None)
+                if c is None:
+                    return
+                if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
+                    continue
+                pending.append(
+                    (c, ex.submit(_validate_cached, repos[c.repo], by_name[c.repo], c, runner, cache, version))
+                )
+
+        top_up()
+        while pending and (max_tasks is None or len(accepted) < max_tasks):
+            c, fut = pending.pop(0)
+            if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
+                fut.cancel()
+                top_up()
+                continue
+            task, meta, skip = fut.result()
+            tried += 1
+            if task is not None:
+                accepted.append((task, meta))
+                per_repo[c.repo] += 1
+                log.info("ok   %s (%d/%s)", task["id"], len(accepted), max_tasks or "all")
+            else:
+                skips[skip] += 1
+                log.info("skip %s@%s: %s", c.repo, c.sha[:8], skip)
+            top_up()
+        for _, fut in pending:
+            fut.cancel()
+    accepted.sort(key=lambda tm: tm[0]["id"])
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "tasks.jsonl").open("w") as fh:
+        for task, _ in accepted:
+            fh.write(json.dumps(task) + "\n")
+    with (out / "meta.jsonl").open("w") as fh:
+        for _, meta in accepted:
+            fh.write(json.dumps(meta) + "\n")
+    report = {
+        "window": {
+            "since": since.isoformat(),
+            "until": until.isoformat(),
+            "newer_than": newer_than.isoformat() if newer_than else None,
+        },
+        "pool": str(pool_file.name),
+        "pool_sha256": hashlib.sha256(pool_file.read_bytes()).hexdigest(),
+        "runner": runner.describe(),
+        "code_version": version,
+        "repos": len(repos),
+        "candidates": len(cands),
+        "max_candidates_per_repo": max_candidates_per_repo,
+        "candidates_tried": tried,
+        "tasks": len(accepted),
+        "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),
+        "skips": dict(skips.most_common()),
+        "scan_skips": dict(scan_skips.most_common()),
+        "per_repo": dict(sorted(Counter(t["source"]["repo"] for t, _ in accepted).items())),
+        "seconds": {"clone": round(t_cloned - t_start, 1), "total": round(time.monotonic() - t_start, 1)},
+    }
+    (out / "mint_report.json").write_text(json.dumps(report, indent=1) + "\n")
+    return report
