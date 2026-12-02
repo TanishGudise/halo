@@ -13,9 +13,9 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 | Partner credits | Modal $200 + Hugging Face 150 credits ($150) + NVIDIA $100 (Brev, from Thursday) = $450 |
 | Personal headroom (owner) | $750 |
 | Post-training hard cap | **$1,200** |
-| Spent to date | $0 |
+| Spent to date | $9.50 (Modal, 2026-12-02) |
 | Committed (running jobs × their high estimate) | $0 |
-| Headroom against $1,200 | $1,200 |
+| Headroom against $1,200 | $1,190.50 |
 
 ## Per provider
 
@@ -46,3 +46,4 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 | 2026-12-02 | Modal | CP1 wave cap (owner, 2026-12-02): all CP1 GPU jobs together | n/a | $40 | n/a | | | owner directive: Modal pool, no White Circle calls |
 | 2026-12-02 | Modal | CP1 (a) base eval, frozen eval split (128 tasks × 3 seeds = 384 episodes), H100 vLLM + 8-CPU eval + Modal sandboxes | app bugfix-eval (eval-128) | $13 | $13 (3 h server × ~$3.95 + CPU + sandboxes) | | function timeouts: server 3 h, eval 2.75 h; `modal run` without --detach stops the app if the local client disconnects | |
 | 2026-12-02 | Modal | CP1 (c) base rollouts, train split (159 tasks × 3 seeds = 477 episodes), same setup | app bugfix-eval (train-159) | $13 | $13 | | same | for A4.2 and A1.9; White Circle scoring later, offline |
+| 2026-12-02 | Modal | CP1 actuals to 21:30 UTC (Modal billing report): bugfix-eval $8.51 (first run invalid: parametrized web URL; then image fixes; then both full runs), halo-sandbox $0.99, capability $0.01 | several, all stopped | $40 wave | | **$9.50** | runs completed or stopped by id | base solve 1/384 eval, 0/477 train: write_file calls on real files truncate at 3,072 tokens and fail to parse (see PREREG notes) |
