@@ -4,8 +4,8 @@
  "shingle_tokens": 5,
  "permutations": 128,
  "counts": {
-  "train": 193,
-  "eval": 104,
+  "train": 176,
+  "eval": 121,
   "public": 8
  },
  "pairs": {
@@ -17,46 +17,52 @@
  "eval_vs_public_note": "eval items matching a public task are reported, not dropped",
  "closest_train_vs_eval": [
   {
-   "a": "boltons-c1c25da3",
-   "b": "charset-normalizer-39856624",
+   "a": "mistune-71ec9477",
+   "b": "budoux-7ff79aef",
+   "minhash_estimate": 0.0703,
+   "jaccard": 0.0756
+  },
+  {
+   "a": "mistune-75cab785",
+   "b": "budoux-7ff79aef",
    "minhash_estimate": 0.0625,
-   "jaccard": 0.0483
+   "jaccard": 0.0462
   },
   {
-   "a": "click-fc6c7c47",
-   "b": "platformdirs-870073eb",
-   "minhash_estimate": 0.0625,
-   "jaccard": 0.0242
-  },
-  {
-   "a": "lark-332acf89",
-   "b": "bracex-b6f48f62",
-   "minhash_estimate": 0.0625,
-   "jaccard": 0.0218
-  },
-  {
-   "a": "boltons-45a25118",
-   "b": "tomlkit-29c31d2d",
+   "a": "ddns-7490657d",
+   "b": "textfsm-c58f154b",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.0256
+   "jaccard": 0.0179
   },
   {
-   "a": "installer-2eccd66b",
-   "b": "charset-normalizer-39856624",
+   "a": "dishka-3d9e2067",
+   "b": "pyratelimiter-341b2c81",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.0655
+   "jaccard": 0.0676
   },
   {
-   "a": "mistune-10c918d9",
-   "b": "markdown-7a29324e",
+   "a": "mistune-b5dd9949",
+   "b": "budoux-7ff79aef",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.0334
+   "jaccard": 0.0512
   },
   {
-   "a": "python-jsonpath-ef0813b8",
-   "b": "tomlkit-398c53e8",
+   "a": "msgpack-python-cd813709",
+   "b": "parse-0abf338b",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.0188
+   "jaccard": 0.041
+  },
+  {
+   "a": "sqlparse-da67ac16",
+   "b": "parse-0abf338b",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0263
+  },
+  {
+   "a": "sqlparse-da67ac16",
+   "b": "python-snap7-f41b732e",
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0207
   },
   {
    "a": "websockets-7db6ba3e",
@@ -66,15 +72,9 @@
   },
   {
    "a": "xmltodict-3d4d2d3a",
-   "b": "charset-normalizer-39856624",
+   "b": "parse-0abf338b",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.0408
-  },
-  {
-   "a": "installer-2eccd66b",
-   "b": "watchdog-346437b6",
-   "minhash_estimate": 0.0469,
-   "jaccard": 0.0379
+   "jaccard": 0.0623
   }
  ],
  "closest_train_vs_public": [
@@ -97,6 +97,18 @@
    "jaccard": 0.0001
   },
   {
+   "a": "book-to-skill-01f8a742",
+   "b": "public:anyio-capacity-limiter-overgrant",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0018
+  },
+  {
+   "a": "book-to-skill-6c07a96f",
+   "b": "public:chi-walk-missing-routes",
+   "minhash_estimate": 0.0078,
+   "jaccard": 0.0002
+  },
+  {
    "a": "click-831c8f09",
    "b": "public:anyio-lost-native-cancel",
    "minhash_estimate": 0.0078,
@@ -109,34 +121,22 @@
    "jaccard": 0.0018
   },
   {
-   "a": "mistune-0938fb78",
+   "a": "jsonpickle-8fcc1a7a",
    "b": "public:anyio-capacity-limiter-overgrant",
    "minhash_estimate": 0.0078,
-   "jaccard": 0.0012
+   "jaccard": 0.0007
   },
   {
-   "a": "mistune-c7101fcb",
+   "a": "mcptoon-247c2708",
    "b": "public:sse-heartbeat-send-timeout",
    "minhash_estimate": 0.0078,
-   "jaccard": 0.0006
+   "jaccard": 0.0019
   },
   {
-   "a": "mistune-c7101fcb",
+   "a": "mcptoon-247c2708",
    "b": "public:sse-heartbeat-send-timeout-repeat45",
    "minhash_estimate": 0.0078,
-   "jaccard": 0.0006
-  },
-  {
-   "a": "mistune-cca5ee6d",
-   "b": "public:sse-heartbeat-send-timeout",
-   "minhash_estimate": 0.0078,
-   "jaccard": 0.002
-  },
-  {
-   "a": "mistune-cca5ee6d",
-   "b": "public:sse-heartbeat-send-timeout-repeat45",
-   "minhash_estimate": 0.0078,
-   "jaccard": 0.002
+   "jaccard": 0.0019
   }
  ]
 }

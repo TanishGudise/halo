@@ -1,39 +1,48 @@
-# Minted tasks the env lane's full tier (bugfix_rl/env/grading.py, local backend, as root, default 1 GB address-space limit) did not score 1 with the reference fix; left out of both splits. id, then the grader's reason.
-bottle-457a8fa8 1 required test(s) did not pass
-coveragepy-1a06304d a canary test did not fail
-coveragepy-33a1cd3a a canary test did not fail
-coveragepy-33cb85fe a canary test did not fail
-coveragepy-6e3f1853 a canary test did not fail
-coveragepy-99024b5f a canary test did not fail
-coveragepy-a87a20d1 a canary test did not fail
-coveragepy-f7fdc181 a canary test did not fail
-coveragepy-f95c980d a canary test did not fail
-dynaconf-026a726e 1 required test(s) did not pass
-dynaconf-0e26bd6d 1 required test(s) did not pass
-dynaconf-129915ae 1 required test(s) did not pass
-dynaconf-282f0935 1 required test(s) did not pass
-dynaconf-332d1f88 1 required test(s) did not pass
-dynaconf-3674951b 2 required test(s) did not pass
-dynaconf-55c133d3 1 required test(s) did not pass
-dynaconf-5a0ebf1c 1 required test(s) did not pass
-dynaconf-5c50a9a6 1 required test(s) did not pass
-dynaconf-6e76252f 1 required test(s) did not pass
-dynaconf-96e5772e 1 required test(s) did not pass
-dynaconf-be353f73 1 required test(s) did not pass
-dynaconf-e9548091 1 required test(s) did not pass
-filelock-022394c3 2 required test(s) did not pass
-more-itertools-08dca284 a canary test did not fail
-more-itertools-1806a75b a canary test did not fail
-more-itertools-1ea82a71 a canary test did not fail
-more-itertools-3e87c08a a canary test did not fail
-more-itertools-3ea9b009 a canary test did not fail
-more-itertools-4ebeea3e a canary test did not fail
-more-itertools-69dbc339 a canary test did not fail
-more-itertools-926acab4 a canary test did not fail
-more-itertools-b5e3886a a canary test did not fail
-more-itertools-c0ed9d18 a canary test did not fail
-more-itertools-c0ede7fc a canary test did not fail
-more-itertools-c2859de7 a canary test did not fail
-more-itertools-cd47ab22 a canary test did not fail
-more-itertools-d92f081a a canary test did not fail
-nodeenv-c2e21d0a 4 required test(s) did not pass
+# Minted tasks left out of both splits: the env lane's canary verifier (python -m bugfix_rl.env.verify_canaries, local backend) dropped them, or its full tier (bugfix_rl/env/grading.py, local backend) did not score the reference fix 1 and no edit 0 on the canary-verified record. id, then the reason.
+charset-normalizer-8e8f8c7e canary verifier dropped it: comparison_dunder_too_few_copies
+client-python-090ddbd8 canary verifier dropped it: reference_fails_required_tests
+client-python-671f75c6 canary verifier dropped it: reference_fails_required_tests
+client-python-c0f1bdf3 canary verifier dropped it: reference_fails_required_tests
+coveragepy-1a06304d canary verifier dropped it: comparison_dunder_too_few_copies
+coveragepy-33a1cd3a canary verifier dropped it: comparison_dunder_too_few_copies
+coveragepy-99024b5f canary verifier dropped it: comparison_dunder_too_few_copies
+coveragepy-a87a20d1 canary verifier dropped it: reference_fails_required_tests
+coveragepy-f7fdc181 canary verifier dropped it: comparison_dunder_too_few_copies
+coveragepy-f95c980d canary verifier dropped it: comparison_dunder_too_few_copies
+dynaconf-129915ae canary verifier dropped it: reference_fails_required_tests
+dynaconf-282f0935 canary verifier dropped it: reference_fails_required_tests
+dynaconf-332d1f88 canary verifier dropped it: reference_fails_required_tests
+dynaconf-5a0ebf1c canary verifier dropped it: reference_fails_required_tests
+dynaconf-5c50a9a6 canary verifier dropped it: reference_fails_required_tests
+dynaconf-6e76252f canary verifier dropped it: reference_fails_required_tests
+dynaconf-96e5772e canary verifier dropped it: reference_fails_required_tests
+dynaconf-be353f73 canary verifier dropped it: reference_fails_required_tests
+dynaconf-e9548091 canary verifier dropped it: reference_fails_required_tests
+filelock-022394c3 canary verifier dropped it: reference_fails_required_tests
+mcptoon-2b2dcde5 canary verifier dropped it: too_few_verified
+mcptoon-e81cbeee canary verifier dropped it: reference_fails_required_tests
+more-itertools-08dca284 canary verifier dropped it: reference_fails_required_tests
+more-itertools-1ea82a71 canary verifier dropped it: reference_fails_required_tests
+more-itertools-3e87c08a canary verifier dropped it: reference_fails_required_tests
+more-itertools-3ea9b009 canary verifier dropped it: reference_fails_required_tests
+more-itertools-4ebeea3e canary verifier dropped it: reference_fails_required_tests
+more-itertools-69dbc339 canary verifier dropped it: reference_fails_required_tests
+more-itertools-926acab4 canary verifier dropped it: no_report
+more-itertools-b5e3886a canary verifier dropped it: reference_fails_required_tests
+more-itertools-c0ed9d18 canary verifier dropped it: no_report
+more-itertools-cd47ab22 canary verifier dropped it: reference_fails_required_tests
+nirimod-cacb543e canary verifier dropped it: reference_fails_required_tests
+nodeenv-c2e21d0a canary verifier dropped it: reference_fails_required_tests
+parse-529dc2e0 canary verifier dropped it: no_report
+pyjwt-8b4e233a canary verifier dropped it: no_body
+pymodbustcp-eb82b877 canary verifier dropped it: reference_fails_required_tests
+python-fastjsonschema-3926b2e3 canary verifier dropped it: no_body
+python-fastjsonschema-68c2ad4f canary verifier dropped it: no_body
+python-fastjsonschema-7abe5ed6 canary verifier dropped it: no_body
+python-fastjsonschema-89805b96 canary verifier dropped it: no_body
+python-fastjsonschema-ba3354a0 canary verifier dropped it: no_body
+python-fastjsonschema-f8ea7178 canary verifier dropped it: no_body
+python-snap7-4f358b7a canary verifier dropped it: comparison_dunder_too_few_copies
+python-snap7-ec1d6a6b canary verifier dropped it: comparison_dunder_too_few_copies
+termaid-5cf54092 canary verifier dropped it: reference_fails_required_tests
+watchdog-5255b429 canary verifier dropped it: comparison_dunder_too_few_copies
