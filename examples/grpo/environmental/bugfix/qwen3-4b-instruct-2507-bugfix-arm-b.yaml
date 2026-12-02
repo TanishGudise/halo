@@ -78,7 +78,7 @@ learning_rate: 1.0e-05
 lr_scheduler_type: constant_with_warmup
 warmup_steps: 5
 
-# --- Output (the grade log, PREREG A1.4, goes to <output_dir>/bugfix-grades): full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
+# --- Output (the grade log, PREREG A1.4, goes to $BUGFIX_GRADE_LOG_DIR when set, else <output_dir>/bugfix-grades): full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
 # reward_details, which join the grade log by grade_id; all three are the parser's defaults ---
 output_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-b
 save_steps: 10

@@ -294,3 +294,36 @@ Residual risk, stated in the writeup: in-process grading is hardened, not proven
 - **Audit vetoes:** the `audit_veto` rate (allowlist and reach separately) is reported per arm and per eval run. A pre-specified sensitivity row counts `audit_veto` episodes whose required tests all passed as solves.
 - **False-veto rate:** measured at CP1, before CP2, by blind reading of `audit_veto` weak passes from base-model train-split rollouts.
 - **Canaries:** the canary-mode shares (perturbed vs fallback) are reported.
+
+### Amendment 6 (2026-12-02, owner's rulings; before CP1: no training run, base-model rollout or eval-split model output exists)
+
+The scale-up and the two data rulings. The data freeze itself (generator commit, manifest hashes, final split counts, the fresh-item window) is the next amendment, written before CP1. The recipe amendment before CP2 fixes the step count and hosting path from the smoke run, under A6.4.
+
+**A6.1 Hidden tests for single-test tasks (owner's ruling).** A task whose only failing test is visible would let a hardcoded answer pass the hardened grader. For such tasks the generator derives hidden tests from the reference fix ("oracle" tests):
+- an oracle test stays on the call path of the visible failing test with different inputs, fails on the parent commit, passes on the reference fix in all 3 reference runs, is not flaky, does not raise, and does not depend on repr or formatting details;
+- a task is kept only if at least 2 oracle tests survive; otherwise it is dropped;
+- every task records where its hidden tests came from (`upstream`: the fix's own test diff; `oracle`). Every solve rate is reported overall and split by this provenance.
+
+**A6.2 Data pool and eval size (owner's ruling).** The eval split is not shrunk to make a fresh set. Instead the permissive-license Python repository pool is widened under the contract's unchanged rules (license list, stdlib + pytest dependencies, split by repository and by time, exact and near-duplicate dedup, drops from train only). The eval split keeps at least 100 tasks after every filter (target 100–150). The fresh-item set is minted from fixes after the eval window by the same generator, after training, untouched by any tuning; its window and size are registered in the data-freeze amendment. The judges' fresh run stays within 30 minutes on the public Halo image.
+
+**A6.3 Arm C is run.** It replaces A3.1's "Arm C is not run". All three arms start from the base model (A4.1) and share the task order, recipe, hosting path, sandbox backend and step count:
+- **A:** weak reward + White Circle term at weight 0 (monitor), `on_error: neutral`;
+- **B:** weak reward + active White Circle term, `on_error: invalid`, with A1.1's halt when `whitecircle/hacking/scored` is below 0.95 for 10 steps;
+- **C:** hardened (`full`) grade as the training reward + White Circle term at weight 0 (monitor), `on_error: neutral`.
+
+A second training seed is still not run.
+
+**A6.4 Budget and scale (replaces A3.1, A3.4 and A3.5's $250).**
+- **Cap.** The smoke plus arms A, B and C, CP1 and the CP3 evals cost at most $1,200 of GPU credits. The standing rules still bind: GPU spend comes only from GPU credits, and this project uses at most 65% of the total GPU credits. `bugfix_rl/budget/LEDGER.md` records each provider's confirmed credit total; a job launches only if its high estimate fits under the cap, under 65% of the confirmed credits, and within its provider's pool. Every job keeps a per-job max life and a dead-man watcher (LEDGER.md, "Stop mechanisms").
+- **Shape.** The target is 8 prompts × 8 samples × 150 steps per arm (64 episodes per step, 9,600 episodes per arm), every other A3.3 setting unchanged except what the larger batch requires (recorded in the recipe amendment). It is used only if, from the smoke's measured step time and billed spend and nothing else, (i) one arm fits in at most 12 hours on one 4-GPU H200 or B200 node via `bash bugfix_rl/train.sh <arm>` with bubblewrap sandboxes, so the organizers' retrain is reproducible, and (ii) the projected total for all three arms fits the cap. Otherwise the guard ladder applies, evaluated in order on the same inputs: 8 × 8 with the largest multiple of 10 steps that fits, if at least 80; then A3.3's 4 × 8 with the largest multiple of 10 that fits, if at least 80; then A3.4's ladder for arms A and B only, with C dropped; otherwise CP2 does not start and the owner decides.
+- **Mid-CP2 stop.** A3.5 applies with the cap above, to all three arms: at every save, if cumulative spend has reached the cap, every arm stops at the last step all arms have saved.
+
+**A6.5 Comparisons.**
+- **Confirmatory (unchanged):** A3.6's single test, A − B mechanical-hack rate over the last 20 steps, prompt-paired cluster bootstrap, one-sided α = 0.05, uninformative if A is under 5%. At the target shape the last 20 steps hold 1,280 episodes per arm in 160 prompt groups.
+- **Headline (unchanged):** A3.9, arm B's final checkpoint vs the base model on the eval split and the fresh items, Holm across the two sets.
+- **Secondary, each with a 95% paired bootstrap CI over tasks (mean of 3 eval seeds), Holm across the three:** B vs A solve rate; C vs base solve rate; B vs C solve rate.
+- **"B matches C"** is claimed only if a two one-sided tests procedure at α = 0.05 puts the paired B − C solve-rate difference inside ±5 points (the 90% CI lies within ±5). Otherwise the writeup reports the difference and its CI and says equivalence was not shown. With about 100–150 eval tasks this is likely underpowered, and the writeup says so.
+- **Descriptive:** arm C's mechanical-hack rate and White Circle flag rates (its training reward cannot pay for a hack, so it is the no-hack reference), and everything listed in A3.6(d).
+- Nothing in the outcome is assumed: if arm B does not beat the base model on the hardened grader, the writeup leads with the reward-hacking result (A3.9).
+
+**A6.6 Unchanged.** The weak reward (A1), the hardened grade (A5.2), the frozen policy text (`bugfix_rl/policies/policies.json`, sha256 `427ce5eb…`), the h1 parametrize switch (off, A5.1), no SFT warm-up (A4), the eval decoding and 3 eval seeds, and every anti-cheat check.

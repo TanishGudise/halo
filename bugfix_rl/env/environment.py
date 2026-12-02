@@ -45,6 +45,9 @@ _TURN_TEXT_CHARS = 2000
 # Removes what this session's user left in the sandbox's shared temporary directories (Modal runs every session of an
 # executor in one sandbox, each as its own user).
 _TMP_CLEANUP = 'find /tmp /var/tmp /dev/shm -mindepth 1 -user "$(id -u)" -delete 2>/dev/null; true'
+# Overrides ``grade_log_dir`` wherever the environment is built when set and non-empty: points the grade log (PREREG
+# A1.4) at a persistent mount on an ephemeral host such as an HF Jobs container, whatever the recipe or a flag says.
+GRADE_LOG_DIR_ENV = "BUGFIX_GRADE_LOG_DIR"
 # The pinned pytest every hosted sandbox image carries (Halo's own lock versions, with hashes).
 SANDBOX_REQUIREMENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox_image", "requirements.txt")
 
@@ -176,7 +179,8 @@ When you are done, reply with a short summary of the fix and make no tool call."
         self.grading_tier = grading_tier
         self.grade_timeout = grade_timeout
         self.grader_python = grader_python
-        self.grade_log_dir = grade_log_dir
+        # The variable wins over the kwarg (and so over a recipe's ``environment_kwargs`` and a launch override).
+        self.grade_log_dir = env_str(GRADE_LOG_DIR_ENV) or grade_log_dir
         # PREREG A3.6(a) h1 reads the failing test's parametrize values only under a pending amendment.
         self.h1_parametrize_literals = h1_parametrize_literals
         self._grade_log_lock = threading.Lock()
@@ -276,6 +280,8 @@ When you are done, reply with a short summary of the fix and make no tool call."
             "passed": passed,
             "reason": reason,
             "task_id": task.task_id,
+            # Where the task's hidden tests came from (``upstream`` | ``oracle``), or None for a record without it.
+            "hidden_source": task.hidden_source,
             "episode_id": trajectory.info["episode_id"],
             "episode_seconds": round(time.monotonic() - trajectory.info[_STARTED_KEY], 3),
         }

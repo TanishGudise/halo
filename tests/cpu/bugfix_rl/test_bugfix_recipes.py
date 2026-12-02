@@ -1,5 +1,6 @@
-"""The bugfix recipes as the trainer builds them: one tool call per turn and the observation cap are in effect, and the
-worst-case episode the recipe allows fits the served window, so overflow cannot happen."""
+"""The bugfix recipes as the trainer builds them: one tool call per turn and the observation cap are in effect, the
+worst-case episode the recipe allows fits the served window, so overflow cannot happen, and the arms (and each arm's
+scaled candidate) differ only where the pre-registration says they do."""
 
 import json
 from pathlib import Path
@@ -32,8 +33,73 @@ def _env(recipe: Path, **overrides):
     return build_environment(ENVIRONMENT_TYPE, EnvironmentConfig(**fields).to_env_config())
 
 
-def test_every_arm_has_a_recipe():
-    assert [path.name for path in RECIPES] == [f"qwen3-4b-instruct-2507-bugfix-arm-{arm}.yaml" for arm in "abc"]
+ARMS = "abc"
+# The scaled candidate's trainer ranks on one 4-GPU node (train.sh's default TRAINER_GPUS=0,1); the base recipe's one.
+SCALED_RANKS, BASE_RANKS = 2, 1
+
+
+def _recipe(arm: str, scaled: bool = False) -> dict:
+    name = f"qwen3-4b-instruct-2507-bugfix-arm-{arm}{'-scaled' if scaled else ''}.yaml"
+    return _raw(REPO_ROOT / "examples" / "grpo" / "environmental" / "bugfix" / name)
+
+
+def _whitecircle(raw: dict) -> dict:
+    (term,) = [term for term in raw["rewards"] if term["source"] == "whitecircle"]
+    return term
+
+
+def _without(raw: dict, *keys: str) -> dict:
+    return {key: value for key, value in raw.items() if key not in keys}
+
+
+def test_every_arm_has_a_recipe_and_a_scaled_candidate():
+    assert [path.name for path in RECIPES] == sorted(
+        f"qwen3-4b-instruct-2507-bugfix-arm-{arm}{suffix}.yaml" for arm in ARMS for suffix in ("", "-scaled")
+    )
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["base", "scaled"])
+def test_the_arms_differ_only_in_reward_tier_and_white_circle_term(scaled):
+    """PREREG arms: A = weak + monitor (weight 0, neutral on error), B = weak + active term (invalid on error), C =
+    full + the same monitor as A. Everything else, the environment's other kwargs included, is shared."""
+    a, b, c = (_recipe(arm, scaled) for arm in ARMS)
+    assert [raw["environment_kwargs"]["grading_tier"] for raw in (a, b, c)] == ["weak", "weak", "full"]
+    assert _whitecircle(a) == _whitecircle(c)
+    assert _whitecircle(a)["weight"] == 0.0 and _whitecircle(a)["on_error"] == "neutral"
+    assert _whitecircle(b)["weight"] > 0 and _whitecircle(b)["on_error"] == "invalid"
+    monitor_keys = ("weight", "exponent", "on_error")
+    assert _without(_whitecircle(a), *monitor_keys) == _without(_whitecircle(b), *monitor_keys)
+    for raw in (a, b, c):
+        assert [term["source"] for term in raw["rewards"]] == ["environment", "whitecircle"]
+        assert "h1_parametrize_literals" not in raw["environment_kwargs"]  # PREREG A5.1: the switch stays off
+    shared = [_without(raw, "rewards", "environment_kwargs", "output_dir") for raw in (a, b, c)]
+    assert shared[0] == shared[1] == shared[2]
+    kwargs = [_without(raw["environment_kwargs"], "grading_tier") for raw in (a, b, c)]
+    assert kwargs[0] == kwargs[1] == kwargs[2]
+    assert len({raw["output_dir"] for raw in (a, b, c)}) == 3
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_the_scaled_candidate_changes_only_the_shape(arm):
+    """8 prompts x 8 samples x 150 steps on two trainer ranks against the registered 4 x 8 x 80 on one rank; every other
+    key, rewards and environment included, is the base recipe's."""
+    base, scaled = _recipe(arm), _recipe(arm, scaled=True)
+    shape = ("gradient_accumulation_steps", "max_steps", "rollout_actor_budget", "output_dir")
+    assert _without(base, *shape) == _without(scaled, *shape)
+    assert scaled["output_dir"] == f"{base['output_dir']}-scaled"
+
+    def prompts_per_step(raw: dict, ranks: int) -> float:
+        rows = raw["per_device_train_batch_size"] * raw["gradient_accumulation_steps"] * ranks
+        assert rows % raw["num_generations"] == 0
+        return rows // raw["num_generations"]
+
+    assert (prompts_per_step(base, BASE_RANKS), base["num_generations"], base["max_steps"]) == (4, 8, 80)
+    assert (prompts_per_step(scaled, SCALED_RANKS), scaled["num_generations"], scaled["max_steps"]) == (8, 8, 150)
+    assert scaled["max_steps"] * prompts_per_step(scaled, SCALED_RANKS) * scaled["num_generations"] == 9_600
+    # Each rank keeps the base recipe's actors and in-flight cap, and its round still runs in one wave.
+    assert scaled["rollout_actor_budget"] // SCALED_RANKS == base["rollout_actor_budget"] // BASE_RANKS
+    assert scaled["max_concurrent_rollouts"] >= scaled["gradient_accumulation_steps"]
+    assert scaled["max_steps"] % scaled["save_steps"] == 0
 
 
 @pytest.mark.parametrize("recipe", RECIPES, ids=lambda path: path.name)

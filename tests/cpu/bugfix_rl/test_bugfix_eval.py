@@ -10,7 +10,14 @@ import halo.environments.rollouts.eval_runner as eval_runner
 from bugfix_rl.eval.metrics import bootstrap_ci, whitecircle_rates
 from bugfix_rl.eval.run_eval import main, parse_args, run_eval
 from tests.common.fake_chat_client import chat_reply
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, SLUG_TASK, STATS_TASK, WORDS_TASK, verified
+from tests.cpu.bugfix_rl.fixture_tasks import (
+    FIXTURE_TASKS,
+    SLUG_TASK,
+    STATS_TASK,
+    WORDS_TASK,
+    verified,
+    with_hidden_source,
+)
 
 
 def _write_call(path: str, content: str):
@@ -78,6 +85,28 @@ def test_eval_reports_each_seed_and_their_mean(monkeypatch, tasks_file, tmp_path
         for line in lines[1:]:
             episode = json.loads(line)
             assert "bugfix_grade" in episode["info"] and "test_stats_more" not in json.dumps(episode["messages"])
+
+
+def test_eval_splits_the_solve_rate_by_hidden_source(monkeypatch, tmp_path):
+    sources = {STATS_TASK["id"]: "upstream", SLUG_TASK["id"]: "oracle", WORDS_TASK["id"]: None}
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(
+        "".join(json.dumps(with_hidden_source(task, sources[task["id"]])) + "\n" for task in FIXTURE_TASKS)
+    )
+    chat, _ = _scripted_policy({0: {STATS_TASK["id"], WORDS_TASK["id"]}, 1: {STATS_TASK["id"]}})
+    monkeypatch.setattr(eval_runner, "chat_completion", chat)
+    summary = run_eval(_args(str(path), "--seeds", "0", "1", "--bootstrap_resamples", "200"))
+    split = summary["by_hidden_source"]
+    assert split["upstream"]["per_seed_solve_rate"] == {0: 1.0, 1: 1.0} and split["upstream"]["tasks"] == 1
+    assert split["oracle"]["mean_solve_rate"] == 0.0
+    assert split["unrecorded"]["per_seed_solve_rate"] == {0: 1.0, 1: 0.0}
+    assert summary["mean_solve_rate"] == pytest.approx(0.5)
+
+
+def test_eval_refuses_to_start_with_a_training_grade_log_variable(monkeypatch, tasks_file):
+    monkeypatch.setenv("BUGFIX_GRADE_LOG_DIR", "/outputs/arm-b/bugfix-grades")
+    with pytest.raises(SystemExit, match="BUGFIX_GRADE_LOG_DIR"):
+        run_eval(_args(tasks_file))
 
 
 def test_eval_refuses_a_tier_in_env_kwargs(tasks_file):

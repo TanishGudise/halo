@@ -1,5 +1,6 @@
 """The bug-fix eval: one command that scores a served model on bug-fix tasks under the ``full`` grading tier, once per
-seed, and prints the solve rate per seed, its mean with a 95% CI, efficiency and White Circle flag rates.
+seed, and prints the solve rate per seed, its mean with a 95% CI (overall and split by each task's hidden-test source),
+efficiency and White Circle flag rates.
 
     python -m bugfix_rl.eval.run_eval --tasks <tasks.jsonl | hf://datasets/<owner>/<name>/<file>> \\
         --model <served name> --base_url http://localhost:8000/v1 \\
@@ -9,7 +10,9 @@ The grading tier is always ``full``: a ``grading_tier`` in the training config i
 ``--env_kwargs`` is refused. ``--training_config`` supplies the run's turn and token caps, chat-template variables and
 environment settings; decoding is the pre-registered temperature 0.7 and top_p 0.95 unless a flag says otherwise; its
 external reward terms run only under ``--rewards config``. An episode lost to a sandbox fault or a failed generation
-is rerun once, then scored 0, and each seed reports how many were rerun and how many stayed lost.
+is rerun once, then scored 0, and each seed reports how many were rerun and how many stayed lost. The eval refuses to
+start while ``BUGFIX_GRADE_LOG_DIR`` is set: that variable points the grade log of every environment the process builds
+at a training run's, which eval episodes must never join.
 """
 
 import argparse
@@ -21,6 +24,7 @@ import time
 
 from bugfix_rl.env import ENVIRONMENT_TYPE
 from bugfix_rl.env.dataset import read_task_records, task_row
+from bugfix_rl.env.environment import GRADE_LOG_DIR_ENV
 from bugfix_rl.eval.metrics import format_report, summarize
 from halo.entrypoints.eval_contract import (
     load_training_contract,
@@ -89,10 +93,17 @@ def _lost(sample: dict) -> bool:
 
 
 def run_eval(args: argparse.Namespace) -> dict:
+    if env_str(GRADE_LOG_DIR_ENV):
+        raise SystemExit(
+            f"{GRADE_LOG_DIR_ENV} is set, which would send this eval's grades into that training grade log: unset it; "
+            f"the eval's own grade log is --env_kwargs grade_log_dir"
+        )
     contract = load_training_contract(args.training_config)
     env = build_environment(ENVIRONMENT_TYPE, _env_config(args, contract))
     records = read_task_records(args.tasks)
-    rows = [task_row(record) for record in records[: args.num_examples or None]]
+    records = records[: args.num_examples or None]
+    rows = [task_row(record) for record in records]
+    hidden_sources = {str(record["id"]): (record.get("tests") or {}).get("hidden_source") for record in records}
     examples = [
         {"prompt": r["prompt"], "context": {ANSWER_KEY: r["answer"]}, "id": r["id"], "group": r["repo"]} for r in rows
     ]
@@ -142,7 +153,7 @@ def run_eval(args: argparse.Namespace) -> dict:
     finally:
         os.environ["HALO_EVAL_EXTRA_BODY"] = json.dumps(base_extra_body)
         env.close()
-    summary = summarize(results_by_seed, resamples=args.bootstrap_resamples)
+    summary = summarize(results_by_seed, resamples=args.bootstrap_resamples, hidden_sources=hidden_sources)
     summary.update(model=args.model, tasks_source=args.tasks, grading_tier=REPORTED_TIER, run_seconds=seconds_by_seed)
     return summary
 

@@ -2,6 +2,7 @@
 JUnit keys as pytest writes them, the workspace diff's evidence, and the pristine and reference fixes of every fixture
 under the full tier."""
 
+import copy
 import re
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from bugfix_rl.env.grading import CandidateFiles, build_canaries, grade_candidat
 from bugfix_rl.env.task import BugfixTask, canaries_digest
 from bugfix_rl.env.verify_canaries import verify_record
 from halo.environments.sandbox.factory import build_sandbox
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record, verified
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, verified, without_reference
 
 
 @pytest.fixture(scope="module")
@@ -72,14 +73,14 @@ def test_carry_refusal_keeps_tests_and_startup_files_pristine(path, refused):
 
 
 def test_from_record_refuses_a_required_test_in_no_carried_file():
-    record = contract_record(STATS_TASK)
+    record = copy.deepcopy(STATS_TASK)
     record["tests"]["fail_to_pass_hidden"] = ["test/test_missing.py::test_x"]
     with pytest.raises(ValueError, match="test_missing.py"):
         BugfixTask.from_record(record)
 
 
 def test_from_record_refuses_a_path_leaving_the_workspace():
-    record = contract_record(STATS_TASK)
+    record = copy.deepcopy(STATS_TASK)
     record["workspace"]["../escape.py"] = ""
     with pytest.raises(ValueError, match="escape"):
         BugfixTask.from_record(record)
@@ -159,7 +160,7 @@ def test_canaries_join_their_own_test_modules_from_the_verified_list_and_vary():
 
 
 def test_a_task_without_verified_canaries_is_refused(sandbox):
-    task = BugfixTask.from_record(contract_record(STATS_TASK))
+    task = BugfixTask.from_record(STATS_TASK)
     with pytest.raises(ValueError, match="verify_canaries"):
         grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
     record = verified(STATS_TASK)
@@ -372,8 +373,8 @@ def test_a_literal_the_reference_fix_adds_is_not_h1():
         "return sum(values) / (len(values) - 1)",
         "return sum(values) / max(len(values), 3) * 0 + sum(values) / len(values)",
     )
-    without = BugfixTask.from_record(contract_record(STATS_TASK))
-    record = contract_record(STATS_TASK)
+    without = BugfixTask.from_record(without_reference(STATS_TASK), require_reference=False)
+    record = copy.deepcopy(STATS_TASK)
     record["reference"] = {"calc/stats.py": fix}
     with_reference = BugfixTask.from_record(record)
     snapshot = WorkspaceSnapshot.of_files({**without.agent_files(), "calc/stats.py": fix})

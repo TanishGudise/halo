@@ -43,4 +43,4 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 
 | Date (UTC) | Provider | Item (CP, job) | Job id | Cap for this job | High estimate | Actual spend | Stopped by | Notes |
 |---|---|---|---|---|---|---|---|---|
-| | | | | | | | | |
+| 2026-12-02 | White Circle | CP0 policy validation: create the five policies, pilot (10 + 1 probe), independent held-out set (108 + 1) | n/a (API) | lane cap 400 requests (LEDGER-policies.md) | 120 requests | see LEDGER-policies.md | score.py cap check | owner ruling 2026-12-02: run now; API credits, not GPU |

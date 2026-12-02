@@ -1,5 +1,6 @@
-# Arm C (not funded, PREREG A3.1; kept for reference): environmental GRPO on Qwen3-4B-Instruct-2507 fixing bugs in the `bugfix`
-# environment, trained on the hardened grader (`full`), with White Circle's reward-hacking policies as a weight-0 monitor.
+# Arm C (PREREG arms table; A3.1 dropped it, the owner has restored it to the funded plan, pending the recipe amendment):
+# environmental GRPO on Qwen3-4B-Instruct-2507 fixing bugs in the `bugfix` environment, trained on the hardened grader
+# (`full`), with White Circle's reward-hacking policies as a weight-0 monitor.
 # One Docker host:  bash bugfix_rl/train.sh c      (servers, trainer and sandboxes; header of train.sh)
 # By hand:          HALO_SANDBOX_BACKEND=modal HALO_SANDBOX_REPL=1 torchrun --nproc_per_node=1 bugfix_rl/env/train.py <this file>
 # HF Jobs (A3.2):   bugfix_rl/env/README.md, "Hugging Face Jobs"
@@ -76,7 +77,7 @@ learning_rate: 1.0e-05
 lr_scheduler_type: constant_with_warmup
 warmup_steps: 5
 
-# --- Output (the grade log, PREREG A1.4, goes to <output_dir>/bugfix-grades): full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
+# --- Output (the grade log, PREREG A1.4, goes to $BUGFIX_GRADE_LOG_DIR when set, else <output_dir>/bugfix-grades): full checkpoints (resumable after a preemption or a segment's time limit) and per-step completions with
 # reward_details, which join the grade log by grade_id; all three are the parser's defaults ---
 output_dir: checkpoints/env-grpo-qwen3-4b-instruct-2507-bugfix-arm-c
 save_steps: 10
