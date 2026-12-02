@@ -152,6 +152,8 @@ def mint(
                 continue
             task, meta, skip = fut.result()
             tried += 1
+            if task is not None and poolmod.stdlib_collisions(by_name[c.repo]["package_paths"]):
+                task, meta, skip = None, None, "package shares a name with a standard-library module"
             if task is not None and not task["has_hidden_f2p"] and not keep_no_hidden:
                 # Without a hidden fail-to-pass test the full tier cannot tell a fix from a hardcode of the
                 # visible inputs; such tasks are kept only on request.

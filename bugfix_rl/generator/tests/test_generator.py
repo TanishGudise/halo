@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bugfix_rl.generator import dedup, licenses, materialize, project, split
+from bugfix_rl.generator import dedup, licenses, materialize, pool, project, split
 from bugfix_rl.generator.candidates import find_candidates, is_fix_message
 from bugfix_rl.generator.gitutil import Repo
 from bugfix_rl.generator.prompt import build_prompt, leaks, normalize_output
@@ -326,3 +326,9 @@ def test_synthetic_row_task_gets_hidden_rows(tmp_path: Path):
         row = node.split("[")[1].rstrip("]")
         assert f'"{row}"' not in task["workspace"]["tests/test_rows.py"]
         assert row not in task["prompt"].split("Output")[0]
+
+
+def test_stdlib_named_packages_are_refused():
+    assert pool.stdlib_collisions(["src/json", "calc"]) == {"json"}
+    assert pool.stdlib_collisions(["imghdr.py"]) == {"imghdr"}
+    assert not pool.stdlib_collisions(["src/calc", "markdown"])

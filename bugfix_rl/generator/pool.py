@@ -3,6 +3,7 @@
 import concurrent.futures as cf
 import datetime as dt
 import re
+import sys
 from pathlib import Path
 
 from bugfix_rl.generator import licenses, project
@@ -13,6 +14,23 @@ HISTORY_MARGIN = dt.timedelta(days=60)
 # Room left in the contract's workspace limits for config and test files.
 PACKAGE_BYTES_MAX = 1_900_000
 PACKAGE_FILES_MAX = 300
+
+
+# Modules CPython 3.12 still ships that later versions removed, so the check below does not depend on the
+# interpreter the generator itself runs on.
+_STDLIB_312_REMOVED_LATER = frozenset(
+    {
+        "aifc", "audioop", "cgi", "cgitb", "chunk", "crypt", "imghdr", "mailcap", "msilib", "nis", "nntplib",
+        "ossaudiodev", "pipes", "sndhdr", "spwd", "sunau", "telnetlib", "uu", "xdrlib", "lib2to3", "distutils",
+    }
+)  # fmt: skip
+
+
+def stdlib_collisions(package_paths: list[str]) -> set[str]:
+    """Top-level package names that are also standard-library modules: the graders put the standard library before
+    the workspace on ``sys.path``, so such a package could never be the one the tests import."""
+    names = {p.split("/")[-1].removesuffix(".py") for p in package_paths}
+    return names & (set(sys.stdlib_module_names) | _STDLIB_312_REMOVED_LATER)
 
 
 def slug(repo: str) -> str:
@@ -87,6 +105,8 @@ def screen_one(repo_name: str, override: dict, cache: Path, since: dt.date, unti
         row["reject"] = "package layout not recognized"
     elif {p.split("/")[-1].removesuffix(".py") for p in pkgs} & project.PYTEST_OWN_MODULES:
         row["reject"] = "package shares a name with a module pytest imports"
+    elif stdlib_collisions(pkgs):
+        row["reject"] = "package shares a name with a standard-library module"
     elif size > PACKAGE_BYTES_MAX or nfiles > PACKAGE_FILES_MAX:
         row["reject"] = "package tree over the workspace budget"
     cands, skipped = find_candidates(repo, repo_name, pkgs, since, until) if pkgs else ([], {})
