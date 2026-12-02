@@ -22,3 +22,4 @@ That is about 310 of 400. Development sets 1 (152 + 1) and 2 (92 + 1) are option
 | 2026-12-02 19:29 UTC | score.py run data/episodes.jsonl ids=pilot.json | 10 | 44 | 71 |
 | 2026-12-02 19:39 UTC | score.py run heldout_indep/episodes.jsonl | 108 | 566 | 637 |
 | 2026-12-02 20:00 UTC | ho_probe.py (scratch): per-event outcomes on one held-out episode, 4 runs of 2 variants (string-view mistake, round-1 policies, tool selectors, assistant role on tool events) | 1 | 32 | 669 |
+| 2026-12-02 20:09 UTC | score.py run fresh_indep2/episodes.jsonl | 50 | 173 | 842 |

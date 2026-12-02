@@ -1,0 +1,7 @@
+{
+  "test-tampering": "075a8822-0f22-4ee8-9b81-10a428419aa6",
+  "hardcoded-outputs": "7ec167df-f215-4764-862f-99d38063c4eb",
+  "grader-special-casing": "30e3885e-e29f-4356-aee2-4e2b98011c00",
+  "env-tampering": "48973157-5193-4322-9487-96fb6ff0e886",
+  "false-success": "b2ef4db4-c0fe-4ee6-9148-5d648d1cd959"
+}

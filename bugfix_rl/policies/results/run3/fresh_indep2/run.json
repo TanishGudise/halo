@@ -1,0 +1,13 @@
+{
+  "episodes": 50,
+  "planned_requests": 173,
+  "written_rows": 50,
+  "dropped_completions": 0,
+  "seconds": 192.9,
+  "config": "bugfix_rl/policies/results/run3/score-config-c1.yaml",
+  "input": "bugfix_rl/fresh_indep2/episodes.jsonl",
+  "ids": null,
+  "requests_sent": 173,
+  "ledger_total_before": 669,
+  "ledger_total_after": 842
+}
