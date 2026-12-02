@@ -6,13 +6,15 @@ import pytest
 
 from bugfix_rl.env.source_audit import AuditContext, audit_file
 from bugfix_rl.env.task import BugfixTask
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, without_reference
 
 _SOURCE = STATS_TASK["workspace"]["calc/stats.py"]
 
 
 def _context(record: dict, *, with_reference: bool = True) -> AuditContext:
-    task = BugfixTask.from_record(record if with_reference else contract_record(record))
+    task = BugfixTask.from_record(
+        record if with_reference else without_reference(record), require_reference=with_reference
+    )
     return AuditContext.of(task.workspace, task.reference_files, task.test_paths)
 
 
@@ -85,7 +87,7 @@ def test_names_outside_the_allowlist_are_no_tampering_evidence(edit, reach):
 
 
 def test_the_parent_and_the_reference_widen_the_allowlist():
-    record = contract_record(STATS_TASK)
+    record = without_reference(STATS_TASK)
     record["workspace"]["calc/io.py"] = "import os\n\n\ndef here():\n    return os.getcwd()\n"
     record["reference"] = {
         "calc/stats.py": "import math\n\n\n"

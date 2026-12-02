@@ -34,7 +34,8 @@ def _task(failing: str, tests: str = _TESTS, reference: str | None = _FIXED) -> 
             "editable": ["calc/**/*.py"],
             "tests": {"visible": {"test/test_grade.py": tests}, "fail_to_pass_visible": [failing]},
             "reference": {"calc/grade.py": reference} if reference else {},
-        }
+        },
+        require_reference=reference is not None,
     )
 
 

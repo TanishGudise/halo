@@ -1,6 +1,6 @@
 # Smoke run checklist
 
-The smoke run is one arm-B-shaped stack on the CP2 path (PREREG A3.2: an h200 vLLM job and an h200 trainer job in one HF network group, Modal sandboxes), up to 20 steps. The checks below run in order; a failed check stops the smoke until it is fixed. Commands use the variables of the HF Jobs launch in [env/README.md](env/README.md#hugging-face-jobs-prereg-a32-not-run-no-credits-yet): `arm=b`, the bucket mounted at `/outputs`, the trainer's output directory `/outputs/arm-b`, and its run log `/outputs/arm-b/log/run.log`.
+The smoke run is one arm-B-shaped stack on the CP2 path (PREREG A3.2: an h200 vLLM job and an h200 trainer job in one HF network group, Modal sandboxes), up to 20 steps. The checks below run in order; a failed check stops the smoke until it is fixed. Commands use the variables of the HF Jobs launch in [env/README.md](env/README.md#hugging-face-jobs-prereg-a32-not-run-no-credits-yet): `arm=b`, the bucket mounted at `/outputs`, the trainer's output directory `/outputs/arm-b`, its grade log `/outputs/arm-b/bugfix-grades` (the job's `BUGFIX_GRADE_LOG_DIR`, which wins over the recipe and any flag), and its run log `/outputs/arm-b/log/run.log`.
 
 ## 1. Reachability from the trainer job, before training
 
@@ -76,3 +76,21 @@ With `--max_steps=20 --save_steps=10`, cancel the trainer job after the step-10 
 - `ls /outputs/arm-b/completions` shows each step once, and the sidecar check of section 4 passes again over all 20 steps (the grade log appends across segments).
 
 A failure here means a preemption loses more than one segment; fix it before CP2.
+
+## 8. Scaled single-node shape (only if the retrain recipe is to be the 8 x 8 x 150 candidate)
+
+The scaled candidate (`BUGFIX_RECIPE=scaled`, [env/README.md](env/README.md#training)) is kept only if one arm retrains on one 4-GPU node (4x H200 or 4x B200, 2 trainer ranks and 2 vLLM servers, bubblewrap sandboxes) in at most 12 hours through `bash bugfix_rl/train.sh <arm>`. The HF smoke above trains 32 episodes per step on one H200 rank with Modal sandboxes, so it cannot answer this; one short run on such a node does:
+
+```bash
+HALO_SCRATCH=<large volume> BUGFIX_RECIPE=scaled GPU_TYPE=<h200|b200> \
+  bash bugfix_rl/train.sh b --max_steps=10 --save_steps=10 --log_phase_times=true
+```
+
+(arm b carries the White Circle term, the heaviest arm; without a key, run arm a). Watch `nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5` on GPUs 0 and 1 and `uptime` on the host while it runs. Pass, all of:
+
+- **Step time:** startup to the first step, plus 150 x the mean wall time of steps 2 to 10, is at most 12 h (at a 0.5 h startup, a mean step of at most 276 s).
+- **Peak memory:** each trainer GPU stays at or below 85% of the memory `nvidia-smi` reports for it (114,688 MiB on an H200). Each rank holds 32 rows per step, as the one HF rank does, so section 3's result should carry over; this checks it under 2-rank FSDP.
+- **Sandbox throughput at 64 episodes per step:** `episode/grade_seconds` and the per-episode sandbox wait stay near the HF smoke's, no episode ends on `episode_timeout`, and the host load average stays under its core count. If grading queues, set `HALO_SANDBOX_MAX_CONCURRENCY` so actors (16) x slots is about the cores left after vLLM and the trainer, and rerun.
+- Sections 4 and 5 pass on this run's grade log (`$HALO_SCRATCH/bugfix-runs/b-scaled-grades`) and run log.
+
+If the projection exceeds 12 h, the registered 4 x 8 x 80 recipe stays the retrain recipe.

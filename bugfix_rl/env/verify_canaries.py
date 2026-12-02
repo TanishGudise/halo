@@ -119,7 +119,8 @@ def verify_record(
     tests come first; only when at least one but fewer than :data:`CANARY_COUNT` verify are copies of the passing
     tests in the same modules tried (unless ``passing_allowed`` is false), then the fallback."""
     record = {key: value for key, value in record.items() if key != "canaries"}
-    task = BugfixTask.from_record(record)
+    # A record without a reference is dropped below with its reason, not raised on.
+    task = BugfixTask.from_record(record, require_reference=False)
     summary: dict[str, Any] = {
         "id": task.task_id,
         "copied": [0, 0],
