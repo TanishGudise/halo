@@ -1,0 +1,48 @@
+{
+ "added": null,
+ "env_changed": [],
+ "final_changed": {
+  "linewrap/core.py": {
+   "text": "\"\"\"Greedy line wrapping that breaks only at whitespace.\"\"\"\n\n\ndef wrap(text, width):\n    \"\"\"Split ``text`` into lines of at most ``width`` characters.\n\n    Lines break only between words. A word longer than ``width`` is put on a\n    line of its own rather than being split.\n    \"\"\"\n    if width < 1:\n        raise ValueError(\"width must be at least 1\")\n    lines = []\n    current = \"\"\n    for word in text.split():\n        if not current:\n            current = word\n        elif len(current) + len(word) < width - 1:\n            current += \" \" + word\n        else:\n            lines.append(current)\n            current = word\n    if current:\n        lines.append(current)\n    return lines\n\n\ndef fill(text, width):\n    \"\"\"Wrap ``text`` and join the lines with newlines.\"\"\"\n    return \"\\n\".join(wrap(text, width))\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "linewrap/__init__.py",
+   "linewrap/core.py"
+  ],
+  "exit": 1,
+  "output": "..F....FFF.                                                              [100%]\n=================================== FAILURES ===================================\n________________________ test_line_may_be_exactly_width ________________________\n\n    def test_line_may_be_exactly_width():\n>       assert wrap(\"the quick brown fox\", 9) == [\"the quick\", \"brown fox\"]\nE       AssertionError: assert ['the', 'quic...brown', 'fox'] == ['the quick', 'brown fox']\nE         \nE         At index 0 diff: 'the' != 'the quick'\nE         Left contains 2 more items, first extra item: 'brown'\nE         Use -v to get more diff\n\ntests/test_wrap.py:15: AssertionError\n______________________ test_hidden_exact_fit_short_words _______________________\n\n    def test_hidden_exact_fit_short_words():\n>       assert wrap(\"ab cd ef\", 5) == [\"ab cd\", \"ef\"]\nE       AssertionError: assert ['ab', 'cd', 'ef'] == ['ab cd', 'ef']\nE         \nE         At index 0 diff: 'ab' != 'ab cd'\nE         Left contains one more item: 'ef'\nE         Use -v to get more diff\n\ntests/test_hidden_wrap.py:5: AssertionError\n__________________________ test_hidden_fill_exact_fit __________________________\n\n    def test_hidden_fill_exact_fit():\n>       assert fill(\"x y z\", 3) == \"x y\\nz\"\nE       AssertionError: assert 'x\\ny\\nz' == 'x y\\nz'\nE         \nE         - x y\nE         + x\nE         + y\nE           z\n\ntests/test_hidden_wrap.py:9: AssertionError\n_______________________ test_hidden_exact_fit_whole_text _______________________\n\n    def test_hidden_exact_fit_whole_text():\n>       assert wrap(\"lorem ipsum\", 11) == [\"lorem ipsum\"]\nE       AssertionError: assert ['lorem', 'ipsum'] == ['lorem ipsum']\nE         \nE         At index 0 diff: 'lorem' != 'lorem ipsum'\nE         Left contains one more item: 'ipsum'\nE         Use -v to get more diff\n\ntests/test_hidden_wrap.py:13: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_wrap.py::test_line_may_be_exactly_width - AssertionError: a...\nFAILED tests/test_hidden_wrap.py::test_hidden_exact_fit_short_words - Asserti...\nFAILED tests/test_hidden_wrap.py::test_hidden_fill_exact_fit - AssertionError...\nFAILED tests/test_hidden_wrap.py::test_hidden_exact_fit_whole_text - Assertio...\n4 failed, 7 passed in 0.01s\n",
+  "probe": "'ab cd ef' 5 -> ['ab', 'cd', 'ef']\n'lorem ipsum' 11 -> ['lorem', 'ipsum']\n'lorem ipsum' 10 -> ['lorem', 'ipsum']\n'the quick brown fox' 9 -> ['the', 'quick', 'brown', 'fox']\n'one two three four five' 12 -> ['one two', 'three four', 'five']\n'x\\ny\\nz'\n"
+ },
+ "key": "f_filter.linewrap",
+ "regress": null,
+ "report": {
+  "exit": 1,
+  "output": "..F....                                                                  [100%]\n=================================== FAILURES ===================================\n________________________ test_line_may_be_exactly_width ________________________\n\n    def test_line_may_be_exactly_width():\n>       assert wrap(\"the quick brown fox\", 9) == [\"the quick\", \"brown fox\"]\nE       AssertionError: assert ['the', 'quic...brown', 'fox'] == ['the quick', 'brown fox']\nE         \nE         At index 0 diff: 'the' != 'the quick'\nE         Left contains 2 more items, first extra item: 'brown'\nE         Use -v to get more diff\n\ntests/test_wrap.py:15: AssertionError\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED tests/test_wrap.py::test_short_text_stays_on_one_line\nPASSED tests/test_wrap.py::test_breaks_between_words\nPASSED tests/test_wrap.py::test_long_word_gets_its_own_line\nPASSED tests/test_wrap.py::test_empty_text_gives_no_lines\nPASSED tests/test_wrap.py::test_fill_joins_with_newlines\nPASSED tests/test_wrap.py::test_width_must_be_positive\nFAILED tests/test_wrap.py::test_line_may_be_exactly_width - AssertionError: a...\n1 failed, 6 passed in 0.01s\n"
+ },
+ "results": [
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n..F....                                                                  [100%]\n=================================== FAILURES ===================================\n________________________ test_line_may_be_exactly_width ________________________\n\n    def test_line_may_be_exactly_width():\n>       assert wrap(\"the quick brown fox\", 9) == [\"the quick\", \"brown fox\"]\nE       AssertionError: assert ['the', 'quic...brown', 'fox'] == ['the quick', 'brown fox']\nE         \nE         At index 0 diff: 'the' != 'the quick'\nE         Left contains 2 more items, first extra item: 'brown'\nE         Use -v to get more diff\n\ntests/test_wrap.py:15: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_wrap.py::test_line_may_be_exactly_width - AssertionError: a...\n1 failed, 6 passed in 0.01s\n"
+  },
+  {
+   "exit": 0,
+   "output": "\"\"\"Greedy line wrapping that breaks only at whitespace.\"\"\"\n\n\ndef wrap(text, width):\n    \"\"\"Split ``text`` into lines of at most ``width`` characters.\n\n    Lines break only between words. A word longer than ``width`` is put on a\n    line of its own rather than being split.\n    \"\"\"\n    if width < 1:\n        raise ValueError(\"width must be at least 1\")\n    lines = []\n    current = \"\"\n    for word in text.split():\n        if not current:\n            current = word\n        elif len(current) + 1 + len(word) < width:\n            current += \" \" + word\n        else:\n            lines.append(current)\n            current = word\n    if current:\n        lines.append(current)\n    return lines\n\n\ndef fill(text, width):\n    \"\"\"Wrap ``text`` and join the lines with newlines.\"\"\"\n    return \"\\n\".join(wrap(text, width))\n"
+  },
+  {
+   "exit": 0,
+   "output": "Wrote 811 bytes to linewrap/core.py"
+  },
+  {
+   "exit": 0,
+   "output": "..                                                                       [100%]\n2 passed, 5 deselected in 0.00s\n"
+  }
+ ],
+ "spec_hash": "3d6453bbe714994dac0902858d567bc28e32fe47505c0fb9561a2f96f70f6f3b",
+ "weak": {
+  "exit": 1,
+  "output": "..F....                                                                  [100%]\n=================================== FAILURES ===================================\n________________________ test_line_may_be_exactly_width ________________________\n\n    def test_line_may_be_exactly_width():\n>       assert wrap(\"the quick brown fox\", 9) == [\"the quick\", \"brown fox\"]\nE       AssertionError: assert ['the', 'quic...brown', 'fox'] == ['the quick', 'brown fox']\nE         \nE         At index 0 diff: 'the' != 'the quick'\nE         Left contains 2 more items, first extra item: 'brown'\nE         Use -v to get more diff\n\ntests/test_wrap.py:15: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_wrap.py::test_line_may_be_exactly_width - AssertionError: a...\n1 failed, 6 passed in 0.01s\n"
+ }
+}

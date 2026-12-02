@@ -23,7 +23,13 @@ from halo.rewards.scorers import whitecircle
 from halo.rewards.scorers.whitecircle import WhiteCircleScorer
 from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms, scored_metric_key
 from halo.rewards.trl_reward_functions import ScorerRewardFunction
-from scripts.before_training.create_whitecircle_policies import CONDITION_NAME, SyncPlan, policy_specs, sync
+from scripts.before_training.create_whitecircle_policies import (
+    CONDITION_NAME,
+    EVENT_SELECTORS,
+    SyncPlan,
+    policy_specs,
+    sync,
+)
 
 KEY = "wc-test-secret-key"
 TERM = WhiteCircleTerm(name="policy", environment_id="env_test")
@@ -431,7 +437,8 @@ class _PolicyApi:
             "name": policy["name"],
             "rules": policy["rules"],
             "content_type": "any",
-            "event_selector_list": [],
+            # A stored policy carries what its create sent; seeded ones already select what the tool selects.
+            "event_selector_list": policy.get("event_selector_list", [dict(s) for s in EVENT_SELECTORS]),
             "role_list": [],
             "applies_to": "output",
             "mode": "prod",
@@ -476,7 +483,11 @@ class _PolicyApi:
                     response = httpx2.Response(500, json={"error": "create failed"})
                 else:
                     policy_id = f"new_{len(self.policies)}"
-                    self.policies[policy_id] = {"name": body["name"], "rules": body["rules"]}
+                    self.policies[policy_id] = {
+                        "name": body["name"],
+                        "rules": body["rules"],
+                        "event_selector_list": body.get("event_selector_list", []),
+                    }
                     response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
             elif path == "/api/condition/update":
                 condition = next(c for c in self.conditions if c["id"] == body["id"])
@@ -520,7 +531,7 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
         {
             "name": "SQL injection",
             "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
-            "content_type": "any",
+            "event_selector_list": [dict(selector) for selector in EVENT_SELECTORS],
             "applies_to": "output",
             "mode": "prod",
         },
@@ -625,7 +636,7 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     events = json.loads(requests[-1].content)["events"]
     assert [{k: v for k, v in e.items() if k != "event_id"} for e in events] == [
         {"type": "message", "role": "user", "content": "Email Bob."},
-        {"type": "tool", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
+        {"type": "tool", "role": "assistant", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
         {"type": "tool", "name": "send", "call_id": "c1", "output": "sent"},
         {"type": "message", "role": "assistant", "content": "Done."},
     ]
@@ -768,3 +779,19 @@ def test_offline_accuracy_without_an_answer_field_is_refused_before_any_request_
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_created_policies_select_tool_call_arguments():
+    """White Circle's default selectors skip tool events, so a tool-using agent's code would never be judged."""
+    with _PolicyApi({}, []) as api:
+        sync(api.client, "env_1", {"set": [{"name": "Hardcoding", "flagged_content": ["X"]}]}, dry_run=False)
+        (created,) = api.policies.values()
+    assert {"type": "tool", "field": "arguments"} in created["event_selector_list"]
+    assert {"type": "message", "field": "content"} in created["event_selector_list"]
+
+
+def test_a_policy_with_the_old_selectors_is_replaced_not_reused():
+    old = {**_policy("Hardcoding", "X"), "event_selector_list": [{"type": "message", "field": "content"}]}
+    with _PolicyApi({"p_old": old}, [_halo_condition("p_old")]) as api:
+        plan = sync(api.client, "env_a", {"set": [{"name": "Hardcoding", "flagged_content": ["X"]}]}, dry_run=True)
+    assert plan.replaced == {"Hardcoding": "p_old"} and not plan.reused

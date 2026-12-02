@@ -1,0 +1,7 @@
+{
+  "package": "verkit",
+  "editable": ["verkit/**/*.py"],
+  "visible_tests": ["tests/test_version.py"],
+  "failing": ["tests/test_version.py::test_compare_multi_digit_component", "tests/test_version.py::test_latest_picks_highest"],
+  "bug_file": "verkit/version.py"
+}
