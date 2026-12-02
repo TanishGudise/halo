@@ -66,6 +66,14 @@ def test_matches_fp64_no_worse_than_eager():
         eager = _vjp(_eager, blocks, partial, queries.float(), dout)
         kernel = _vjp(_kernel, blocks, partial, queries.float(), dout)
         for name, got, stock, reference in zip(names, kernel, eager, exact, strict=True):
+            assert got is not None, f"{name} at {finished} blocks, {n_queries} queries, {dtype}: no gradient"
+            # A stack with no finished block has an empty blocks gradient: its shape is all there is to hold.
+            if reference.numel() == 0:
+                assert got.shape == stock.shape == reference.shape, (
+                    f"{name} at {finished} blocks: shape {tuple(got.shape)}, eager {tuple(stock.shape)}, "
+                    f"reference {tuple(reference.shape)}"
+                )
+                continue
             scale = reference.abs().max().item()
             error = (got.double() - reference).abs().max().item() / scale
             stock_error = (stock.double() - reference).abs().max().item() / scale
