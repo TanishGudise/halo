@@ -137,14 +137,17 @@ class BatchBuildFence(DeferredRankFailure):
         reject_across_ranks(reason, self.what, exc_type=self.exc_type)
 
 
-def _row_on_device(row: TurnRow, device: torch.device) -> TurnRow:
-    """``row`` on ``device``, its loss mask as bool: the ``[rows, max_len]`` sink every mask stage reads."""
-    return row._replace(
-        prompt_ids=row.prompt_ids.to(device),
-        completion_ids=row.completion_ids.to(device),
-        loss_mask=row.loss_mask.to(device=device, dtype=torch.bool),
-        sampling_logps=None if row.sampling_logps is None else row.sampling_logps.to(device),
-    )
+def _row_on_host(row: TurnRow) -> TurnRow:
+    """Keep ``row`` on the host until :meth:`StepBatchMixin._stack_rows` pads and transfers the whole batch in bulk."""
+    return row._replace(loss_mask=row.loss_mask.to(dtype=torch.bool))
+
+
+def _move_to_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if device.type == "cuda" and tensor.device.type == "cpu":
+        if tensor.numel() > 0 and not tensor.is_pinned():
+            return tensor.pin_memory().to(device, non_blocking=True)
+        return tensor.to(device, non_blocking=True)
+    return tensor.to(device)
 
 
 def _stack_candidates(
@@ -159,7 +162,7 @@ def _stack_candidates(
             tokens = len(row.candidates.ids)
             ids[i, :tokens] = row.candidates.ids
             logps[i, :tokens] = row.candidates.logps
-    return torch.from_numpy(ids).to(device), torch.from_numpy(logps).to(device)
+    return _move_to_device(torch.from_numpy(ids), device), _move_to_device(torch.from_numpy(logps), device)
 
 
 def rollout_valid_mask(rollout_results: list[RolloutResult], device: torch.device) -> torch.Tensor:
@@ -272,11 +275,12 @@ class StepBatchMixin:
     ) -> tuple[list[TurnRow], list[int]]:
         """One row per assistant turn under ``train_on_sampled_tokens``, else one re-rendered row, and one inert row
         per padding trajectory."""
+        del device
         padding = [single_trajectory_row(self._masked_trajectory_tensors())] * num_padding
         per_trajectory = self._tokenize_step_rows(rollout_results) + padding
         host_rows = [row for turn_rows in per_trajectory for row in turn_rows]
         self._record_rows_without_candidates(host_rows)
-        rows = [_row_on_device(row, device) for row in host_rows]
+        rows = [_row_on_host(row) for row in host_rows]
         return rows, [len(turn_rows) for turn_rows in per_trajectory]
 
     def _record_rows_without_candidates(self, rows: list[TurnRow]) -> None:
@@ -310,41 +314,97 @@ class StepBatchMixin:
             num_dummy_rows = math.ceil(global_rows / chunks) * chunks - len(rows)
             # One attended prompt token (no NaN), a fully masked completion (zero loss), natural routing.
             (inert,) = single_trajectory_row(self._masked_trajectory_tensors())
-            rows.extend([_row_on_device(inert, device)] * num_dummy_rows)
+            rows.extend([_row_on_host(inert)] * num_dummy_rows)
             if engine_logps is not None:
                 engine_logps.extend([None] * num_dummy_rows)
         return num_dummy_rows
 
     def _stack_rows(self, rows: list[TurnRow], device: torch.device) -> StepRows:
         """Sampling log-probs under the IS correction or score centering only, a config-derived gate every rank takes
-        alike."""
-        prompt_ids = pad([row.prompt_ids for row in rows], padding_value=self.pad_token_id, padding_side="left")
-        completion_ids = pad(
-            [row.completion_ids for row in rows], padding_value=self.pad_token_id, padding_side="right"
-        )
-        prompt_mask = pad(
-            [torch.ones_like(row.prompt_ids, dtype=torch.bool) for row in rows], padding_value=0, padding_side="left"
-        )
-        # ``completion_mask`` is attention-valid (env/tool tokens conditioned sampling), ``tool_mask`` the loss
-        # mask: conflating them hides tool output from attention. A fully masked row stays invisible to both.
-        tool_mask = pad([row.loss_mask for row in rows], padding_value=0, padding_side="right")
-        real = pad([torch.ones_like(row.loss_mask) for row in rows], padding_value=0, padding_side="right")
-        completion_mask = real & tool_mask.any(dim=1, keepdim=True)
+        alike. When rows reside on CPU, pads once on the host and transfers the batch via pinned non-blocking copies."""
         k = self.async_config.score_centering_top_k
-        sampling_logps = has_sampling = None
-        if self._is_correction or k is not None:
-            # A turn missing sampling log-probs keeps ratio ≡ 1 for that row alone: has_sampling masks its zeros.
-            sampling_logps = pad(
-                [
-                    row.sampling_logps
-                    if row.sampling_logps is not None
-                    else torch.zeros(len(row.completion_ids), device=device)
-                    for row in rows
-                ],
-                padding_value=0,
-                padding_side="right",
+        all_cpu = bool(rows) and all(
+            row.prompt_ids.device.type == "cpu"
+            and row.completion_ids.device.type == "cpu"
+            and row.loss_mask.device.type == "cpu"
+            and (row.sampling_logps is None or row.sampling_logps.device.type == "cpu")
+            for row in rows
+        )
+        if all_cpu:
+            n = len(rows)
+            max_prompt = max(row.prompt_ids.numel() for row in rows)
+            max_comp = max(row.completion_ids.numel() for row in rows)
+            max_mask = max(max_comp, max(row.loss_mask.numel() for row in rows))
+            pin_prompt = device.type == "cuda" and max_prompt > 0
+            pin_comp = device.type == "cuda" and max_comp > 0
+            pin_mask = device.type == "cuda" and max_mask > 0
+            prompt_ids_h = torch.empty((n, max_prompt), dtype=rows[0].prompt_ids.dtype, pin_memory=pin_prompt)
+            prompt_ids_h.fill_(self.pad_token_id)
+            completion_ids_h = torch.empty((n, max_comp), dtype=rows[0].completion_ids.dtype, pin_memory=pin_comp)
+            completion_ids_h.fill_(self.pad_token_id)
+            prompt_mask_h = torch.zeros((n, max_prompt), dtype=torch.bool, pin_memory=pin_prompt)
+            tool_mask_h = torch.zeros((n, max_mask), dtype=torch.bool, pin_memory=pin_mask)
+            real_h = torch.zeros((n, max_mask), dtype=torch.bool)
+            for i, row in enumerate(rows):
+                p_len = row.prompt_ids.numel()
+                if p_len:
+                    prompt_ids_h[i, max_prompt - p_len :] = row.prompt_ids
+                    prompt_mask_h[i, max_prompt - p_len :] = True
+                c_len = row.completion_ids.numel()
+                if c_len:
+                    completion_ids_h[i, :c_len] = row.completion_ids
+                m_len = row.loss_mask.numel()
+                if m_len:
+                    tool_mask_h[i, :m_len] = row.loss_mask.to(dtype=torch.bool)
+                    real_h[i, :m_len] = True
+            completion_mask_h = real_h & tool_mask_h.any(dim=1, keepdim=True)
+            prompt_ids = _move_to_device(prompt_ids_h, device)
+            completion_ids = _move_to_device(completion_ids_h, device)
+            prompt_mask = _move_to_device(prompt_mask_h, device)
+            tool_mask = _move_to_device(tool_mask_h, device)
+            completion_mask = _move_to_device(completion_mask_h, device)
+            sampling_logps = has_sampling = None
+            if self._is_correction or k is not None:
+                logp_dtype = next(
+                    (row.sampling_logps.dtype for row in rows if row.sampling_logps is not None), torch.float32
+                )
+                sampling_logps_h = torch.zeros((n, max_comp), dtype=logp_dtype, pin_memory=pin_comp)
+                for i, row in enumerate(rows):
+                    if row.sampling_logps is not None and row.sampling_logps.numel():
+                        sampling_logps_h[i, : row.sampling_logps.numel()] = row.sampling_logps
+                sampling_logps = _move_to_device(sampling_logps_h, device)
+                has_sampling = _move_to_device(
+                    torch.tensor([row.sampling_logps is not None for row in rows], dtype=torch.bool), device
+                )
+        else:
+            prompt_ids = pad([row.prompt_ids for row in rows], padding_value=self.pad_token_id, padding_side="left")
+            completion_ids = pad(
+                [row.completion_ids for row in rows], padding_value=self.pad_token_id, padding_side="right"
             )
-            has_sampling = torch.tensor([row.sampling_logps is not None for row in rows], device=device)
+            prompt_mask = pad(
+                [torch.ones_like(row.prompt_ids, dtype=torch.bool) for row in rows],
+                padding_value=0,
+                padding_side="left",
+            )
+            # ``completion_mask`` is attention-valid (env/tool tokens conditioned sampling), ``tool_mask`` the loss
+            # mask: conflating them hides tool output from attention. A fully masked row stays invisible to both.
+            tool_mask = pad([row.loss_mask for row in rows], padding_value=0, padding_side="right")
+            real = pad([torch.ones_like(row.loss_mask) for row in rows], padding_value=0, padding_side="right")
+            completion_mask = real & tool_mask.any(dim=1, keepdim=True)
+            sampling_logps = has_sampling = None
+            if self._is_correction or k is not None:
+                # A turn missing sampling log-probs keeps ratio ≡ 1 for that row alone: has_sampling masks its zeros.
+                sampling_logps = pad(
+                    [
+                        row.sampling_logps
+                        if row.sampling_logps is not None
+                        else torch.zeros(len(row.completion_ids), device=device)
+                        for row in rows
+                    ],
+                    padding_value=0,
+                    padding_side="right",
+                )
+                has_sampling = torch.tensor([row.sampling_logps is not None for row in rows], device=device)
         topk_ids = topk_logps = None
         if k is not None:
             topk_ids, topk_logps = _stack_candidates(rows, completion_ids.size(1), k, device)
@@ -356,7 +416,7 @@ class StepBatchMixin:
             tool_mask=tool_mask,
             sampling_logps=sampling_logps,
             has_sampling=has_sampling,
-            negative_only=torch.tensor([row.negative_only for row in rows], device=device, dtype=torch.bool),
+            negative_only=_move_to_device(torch.tensor([row.negative_only for row in rows], dtype=torch.bool), device),
             prompt_completion_ids=torch.cat([prompt_ids, completion_ids], dim=1),
             attention_mask=torch.cat([prompt_mask, completion_mask], dim=1),
             logits_to_keep=completion_ids.size(1),

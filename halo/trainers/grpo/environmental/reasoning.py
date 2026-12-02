@@ -34,6 +34,37 @@ def reasoning_token_counts(tokenizer, trajectory: Trajectory | None) -> list[int
     ]
 
 
+def batch_reasoning_token_counts(tokenizer, trajectories: Sequence[Trajectory | None]) -> list[list[int]]:
+    """Like :func:`reasoning_token_counts` over a step's trajectories, batching all non-empty reasoning traces into
+    one fast-tokenizer call when ``tokenizer.is_fast`` is set."""
+    results: list[list[int]] = []
+    texts: list[str] = []
+    positions: list[tuple[int, int]] = []
+    for traj_idx, trajectory in enumerate(trajectories):
+        if trajectory is None:
+            results.append([])
+            continue
+        counts: list[int] = []
+        for msg in trajectory.messages:
+            if msg.role != "assistant":
+                continue
+            if msg.thinking:
+                positions.append((traj_idx, len(counts)))
+                texts.append(msg.thinking)
+            counts.append(0)
+        results.append(counts)
+    if not texts:
+        return results
+    if getattr(tokenizer, "is_fast", False) and len(texts) > 1:
+        encoded = tokenizer(texts, add_special_tokens=False)["input_ids"]
+        for (traj_idx, turn_idx), ids in zip(positions, encoded, strict=True):
+            results[traj_idx][turn_idx] = len(ids)
+    else:
+        for (traj_idx, turn_idx), text in zip(positions, texts, strict=True):
+            results[traj_idx][turn_idx] = len(tokenizer(text, add_special_tokens=False)["input_ids"])
+    return results
+
+
 def reasoning_price_term(reasoning_tokens: list[int], price_per_1k: float, cap: float, budget: int) -> float:
     """``-min(cap, price_per_1k * past / 1000)``, ``past`` being what the episode's turns reasoned together beyond
     ``budget`` (0 prices every reasoning token). Within the budget reasoning is free, so a short correct solve pays

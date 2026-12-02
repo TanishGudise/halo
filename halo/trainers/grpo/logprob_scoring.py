@@ -22,19 +22,20 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.models.segment_markers import segment_markers_for
+from halo.models.segment_markers import SegmentMarkers, packing_isolation_is_measured, segment_markers_for
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
@@ -175,6 +176,16 @@ def _completion_term_rows(
     return out.to(values.dtype).index_put((kept,), values).view(mask.shape)
 
 
+def _packed_markers_for(unwrapped_model) -> SegmentMarkers:
+    """Segment markers for a flattened multi-row forward. On flash attention backends, also precomputes
+    ``cu_seq_lens`` on the host so every layer skips transformers' ``_is_packed_sequence`` device sync."""
+    config = getattr(unwrapped_model, "config", None)
+    markers = segment_markers_for(config)
+    if not markers.cu_seq_lens and is_flash_attn_implementation(effective_attn_implementation(config)):
+        return SegmentMarkers(seq_idx=markers.seq_idx, cu_seq_lens=True)
+    return markers
+
+
 class LogprobScoringMixin(HiddenStateForwardMixin):
     """Hosts provide ``temperature``, ``accelerator``, ``args``, ``model``, ``ref_model`` and
     ``_use_chunked_grpo_logprobs``."""
@@ -207,11 +218,15 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
 
     @property
     def _trains_rows_densely(self) -> bool:
-        """Whether the train-mode scoring forwards, the loss pass and its no-grad recompute, take the dense per-row
-        path."""
-        return self._use_chunked_grpo_logprobs and rows_forward_densely(
-            self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
-        )
+        """Whether the train-mode scoring forwards, the loss pass and its no-grad recompute, take the dense
+        per-row or unpadded-varlen path (single source of truth for row-span stashing and R2/R3 routing replay)."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        batch_size = self.args.per_device_train_batch_size
+        if self._use_chunked_grpo_logprobs:
+            return rows_forward_densely(unwrapped, batch_size) or (
+                batch_size > 1 and self._supports_varlen_microbatch(unwrapped)
+            )
+        return self._uses_auto_varlen_chunked(unwrapped)
 
     def _scoring_batch_size(self) -> int:
         """Batch-size bound for scoring forwards in the trainer's current mode. Follows ``self.model.training`` so a
@@ -353,7 +368,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
             )
             return logps, entropies, None
-        dense = rows_forward_densely(unwrapped_model, batch_size)
+        dense = rows_forward_densely(unwrapped_model, batch_size) or (
+            batch_size > 1 and self._supports_varlen_microbatch(unwrapped_model)
+        )
         spans, completions = self._row_spans_for(attention_mask, logits_to_keep) if dense else ([], [])
         term = self._armed_completion_term
         all_logps, all_entropies, term_values = [], [], []
@@ -375,7 +392,12 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             # Dense rows: one sweep over every row's real completion tokens, the window's zero tail masked
             # downstream, so the head pays the rows' lengths, not the padded width, and runs once.
             hidden, widths = self._dense_last_hidden_state(
-                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows])
+                unwrapped_model,
+                ids,
+                mask,
+                logits_to_keep,
+                spans=(spans[rows], completions[rows]),
+                allow_varlen=term is None and self._armed_candidate_ids is None,
             )
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
@@ -398,7 +420,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        rows = build_packed_rows(input_ids, spans, widths, _packed_markers_for(unwrapped_model))
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
@@ -456,13 +478,92 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
         return host_row_spans(armed)
 
-    def _dense_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None):
+    def _supports_varlen_microbatch(self, unwrapped_model) -> bool:
+        """Whether ``unwrapped_model`` and its resolved attention backend isolate flattened multi-row varlen forwards:
+        requires measured packing isolation, passing :func:`reject_unpackable_model`, the unoverridden backbone
+        forward, and intra-node EP (cross-node EP uses budgeted ``packed_microbatch_tokens`` for GIN limits)."""
+        if unwrapped_model is None or getattr(unwrapped_model, "config", None) is None:
+            return False
+        if type(self)._get_last_hidden_state is not LogprobScoringMixin._get_last_hidden_state:
+            return False
+        parallelism = getattr(self, "parallelism_config", None)
+        if (
+            parallelism is not None
+            and getattr(parallelism, "ep_size", 1) > 1
+            and getattr(parallelism, "requires_rdma", False)
+        ):
+            return False
+        config = unwrapped_model.config
+        if not packing_isolation_is_measured(config):
+            return False
+        attn_impl = effective_attn_implementation(config)
+        cache = getattr(self, "_varlen_microbatch_support", None)
+        if cache is None:
+            cache = self._varlen_microbatch_support = weakref.WeakKeyDictionary()
+        cached = cache.get(unwrapped_model)
+        if cached is not None and cached[0] == attn_impl:
+            return cached[1]
+        try:
+            reject_unpackable_model(unwrapped_model, attn_impl)
+            supported = True
+        except ValueError:
+            supported = False
+        cache[unwrapped_model] = (attn_impl, supported)
+        return supported
+
+    def _can_resolve_output_embedding(self, unwrapped_model) -> bool:
+        """Whether :meth:`_resolve_output_embedding` can project ``unwrapped_model``'s head without full logits."""
+        if unwrapped_model is None:
+            return False
+        cache = getattr(self, "_resolvable_output_embeddings", None)
+        if cache is None:
+            cache = self._resolvable_output_embeddings = weakref.WeakKeyDictionary()
+        if unwrapped_model not in cache:
+            try:
+                self._resolve_output_embedding(unwrapped_model)
+                resolvable = True
+            except (ValueError, TypeError, AttributeError):
+                resolvable = False
+            cache[unwrapped_model] = resolvable
+        return cache[unwrapped_model]
+
+    def _uses_auto_varlen_chunked(self, unwrapped_model) -> bool:
+        """Whether a ``use_chunked_grpo_logprobs=False`` text-only run safely routes to the unpadded varlen chunked
+        scorer (identical fp32 log-probs on real tokens, skipping padding in the backbone and head)."""
+        if self._use_chunked_grpo_logprobs:
+            return False
+        if self._armed_completion_term is not None or self._armed_candidate_ids is not None:
+            return False
+        if getattr(self, "temperature", None) is None:
+            return False
+        # chunked_head_logprobs marks entropy non-differentiable, so keep TRL's full logits under an entropy bonus.
+        if getattr(getattr(self, "args", None), "entropy_coef", 0.0) != 0.0 or getattr(
+            self, "_entropy_bonus_enabled", False
+        ):
+            return False
+        # Do not introduce cross-rank image consensus on multimodal full-logits runs.
+        if getattr(self, "_model_accepts_multimodal", False):
+            return False
+        # Under TP-sharded lm_head, HeadProjector materializes the full [V, H] weight per rank.
+        if _tp_gathered_output_head(unwrapped_model) is not None:
+            return False
+        return self._supports_varlen_microbatch(unwrapped_model) and self._can_resolve_output_embedding(
+            unwrapped_model
+        )
+
+    def _dense_last_hidden_state(
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None, *, allow_varlen: bool = True
+    ):
         """Each row's width is at least 1 so it stays autograd-connected (a pruned row drops its FSDP/EP backward
         collectives). Trimming with ``attention_mask=None`` keeps FA4 on its dense kernel and restores positions
-        ``[0, len)``, so a row scores as it does alone. ``spans`` are the rows' :meth:`_row_spans_for` when the caller
-        holds them."""
+        ``[0, len)``, so a row scores as it does alone. When ``len(spans) > 1``, ``allow_varlen`` is set, and the model
+        isolates varlen documents, flattens the micro-batch into one varlen backbone call instead of ``B`` sequential
+        calls. ``spans`` are the rows' :meth:`_row_spans_for` when the caller holds them."""
         spans, n_comps = spans if spans is not None else dense_row_spans(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
+        if allow_varlen and len(spans) > 1 and self._supports_varlen_microbatch(unwrapped_model):
+            packed = build_packed_rows(input_ids, spans, widths, _packed_markers_for(unwrapped_model))
+            return self._packed_hidden_state(unwrapped_model, packed), widths
         rows = [
             self._backbone_hidden_state(unwrapped_model, input_ids[i : i + 1, lo:hi], None, width)[0, -width:]
             for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
@@ -472,7 +573,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _dense_completion_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
         """``[B, logits_to_keep, H]``: each row trimmed and forwarded alone, then right-padded into the completion
         window."""
-        hidden, widths = self._dense_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
+        hidden, widths = self._dense_last_hidden_state(
+            unwrapped_model, input_ids, attention_mask, logits_to_keep, allow_varlen=False
+        )
         return _completion_window(hidden.split(widths), logits_to_keep)
 
     def _cp_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, labels):
@@ -562,6 +665,12 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
             batch_size = self._scoring_batch_size()
         chunked = self._use_chunked_grpo_logprobs
         is_multimodal = any(kwargs.get(k) is not None for k in self._MODALITY_KEYS)
+        auto_varlen = (
+            not chunked
+            and not is_multimodal
+            and not any(value is not None for key, value in kwargs.items() if key not in self._MODALITY_KEYS)
+            and self._uses_auto_varlen_chunked(self.accelerator.unwrap_model(model))
+        )
         # Mixed full (image) / chunked (text) paths across ranks diverge FSDP2's collectives and deadlock
         # backward, so any multimodal batch routes all ranks to the full forward; text-only models skip this.
         if chunked and self._model_accepts_multimodal:
@@ -574,7 +683,7 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
                     f"and its scoring skips the cross-rank image check. Set _SCORED_BATCHES_CARRY_IMAGES where "
                     f"batches carry images."
                 )
-        if not chunked or is_multimodal:
+        if not (chunked or auto_varlen) or is_multimodal:
             # TRL's own dispatch would send a use_liger_kernel run to its chunked head, which skips the
             # family's head transform and the EP capacity scope.
             with self._writable_logits(model), self._capturing_forward_logits(model, logits_to_keep):

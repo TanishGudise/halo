@@ -36,10 +36,16 @@ def build_packed_rows(
     hidden_index = torch.cat([torch.arange(end - 1 - width, end - 1) for end, width in zip(ends, widths, strict=True)])
     device = input_ids.device
     kwargs = packed_row_segment_kwargs(positions, markers)
-    moved = {id(value): value.to(device, non_blocking=True) for value in kwargs.values() if torch.is_tensor(value)}
+
+    def _to_device(tensor: torch.Tensor) -> torch.Tensor:
+        if device.type == "cuda" and tensor.device.type == "cpu" and tensor.numel() > 0:
+            return tensor.pin_memory().to(device, non_blocking=True)
+        return tensor.to(device, non_blocking=True)
+
+    moved = {id(value): _to_device(value) for value in kwargs.values() if torch.is_tensor(value)}
     return PackedRows(
-        input_ids.reshape(-1)[source.to(device, non_blocking=True)].unsqueeze(0),
-        positions.to(device, non_blocking=True),
+        input_ids.reshape(-1)[_to_device(source)].unsqueeze(0),
+        _to_device(positions),
         {key: moved.get(id(value), value) for key, value in kwargs.items()},
-        hidden_index.to(device, non_blocking=True),
+        _to_device(hidden_index),
     )

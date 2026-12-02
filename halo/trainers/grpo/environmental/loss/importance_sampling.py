@@ -231,11 +231,20 @@ class ImportanceSamplingMixin:
         corrected_mask: torch.Tensor,
         engine_logps: list[torch.Tensor | None],
     ) -> torch.Tensor:
-        scored_logps = torch.zeros_like(step.sampling_logps)
-        for i, scored in enumerate(engine_logps):
-            if scored is not None:
-                scored_logps[i, : scored.numel()] = scored
-        has_engine = torch.tensor([scored is not None for scored in engine_logps], device=scored_logps.device)
+        target_device = step.sampling_logps.device
+        all_cpu = all(scored is None or scored.device.type == "cpu" for scored in engine_logps)
+        if all_cpu and target_device.type == "cuda" and step.sampling_logps.numel() > 0:
+            scored_host = torch.zeros(step.sampling_logps.shape, dtype=step.sampling_logps.dtype, pin_memory=True)
+            for i, scored in enumerate(engine_logps):
+                if scored is not None:
+                    scored_host[i, : scored.numel()] = scored
+            scored_logps = scored_host.to(target_device, non_blocking=True)
+        else:
+            scored_logps = torch.zeros_like(step.sampling_logps)
+            for i, scored in enumerate(engine_logps):
+                if scored is not None:
+                    scored_logps[i, : scored.numel()] = scored
+        has_engine = torch.tensor([scored is not None for scored in engine_logps], device=target_device)
         logps_diff, engine_stats = select_mask_logratio(
             logps_diff, recompute_logps, step.sampling_logps, scored_logps, corrected_mask, has_engine
         )

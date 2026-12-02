@@ -39,7 +39,7 @@ from halo.trainers.grpo.environmental.loss.centered_scoring import ScoreCenterin
 from halo.trainers.grpo.environmental.loss.importance_sampling import ImportanceSamplingMixin
 from halo.trainers.grpo.environmental.loss.loss_forward_weights import LossForwardImportanceMixin
 from halo.trainers.grpo.environmental.packed_rounds import PackedMicrobatchMixin
-from halo.trainers.grpo.environmental.reasoning import ReasoningBudgetMixin, reasoning_token_counts
+from halo.trainers.grpo.environmental.reasoning import ReasoningBudgetMixin, batch_reasoning_token_counts
 from halo.trainers.grpo.environmental.rollout_metrics import RolloutMetricsMixin
 from halo.trainers.grpo.environmental.routing_replay import RoutingReplayMixin
 from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
@@ -291,7 +291,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         if self._tool_call_watch is not None and self._tool_call_watch.armed:
             self._tool_call_watch.observe(rollout_results)
         # Counted once: the reasoning terms price these and the rollout metrics slice them.
-        reasoning_tokens = [reasoning_token_counts(self._tokenizer, r.trajectory) for r in rollout_results]
+        reasoning_tokens = batch_reasoning_token_counts(self._tokenizer, [r.trajectory for r in rollout_results])
 
         with profiling_context(self, "build_training_tensors"), self._phase_timers.span(Phase.BUILD, "host"):
             result = self._build_training_tensors(
