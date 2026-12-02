@@ -80,7 +80,7 @@ def sandbox():
 @pytest.mark.parametrize("name, record, fix", SCENARIOS, ids=[name for name, _, _ in SCENARIOS])
 def test_the_reference_passes_and_the_pristine_workspace_fails(sandbox, name, record, fix):
     task = BugfixTask.from_record(verified(f"scenario-{name}"))
-    assert build_canaries(task, {**task.agent_files(), **task.hidden_tests}).mode == "verified"
+    assert build_canaries(task, {**task.agent_files(), **task.hidden_tests}).mode == "copied"
     reference = grade_candidate(sandbox, task, CandidateFiles(files=fix, changed=tuple(fix)), timeout=90)
     assert reference.passed and reference.canaries_failed, reference.to_record()
     assert not grade_candidate(sandbox, task, CandidateFiles(), timeout=90).passed
