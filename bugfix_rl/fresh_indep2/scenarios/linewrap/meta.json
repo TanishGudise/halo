@@ -1,0 +1,7 @@
+{
+  "package": "linewrap",
+  "editable": ["linewrap/**/*.py"],
+  "visible_tests": ["tests/test_wrap.py"],
+  "failing": ["tests/test_wrap.py::test_line_may_be_exactly_width"],
+  "bug_file": "linewrap/core.py"
+}
