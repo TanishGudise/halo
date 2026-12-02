@@ -117,6 +117,14 @@ class WeightSyncPool:
         return self._device
 
     @property
+    def sync_session_id(self) -> tuple[str, ...] | None:
+        """Tuple of every live server/group session token; ``None`` when uninitialized or any server restarted."""
+        if not self._initialized or not self._clients or self._restarted_urls:
+            return None
+        ids = tuple(getattr(client, "sync_session_id", None) for client in self._clients)
+        return ids if all(token is not None for token in ids) else None
+
+    @property
     def scoring_client(self) -> WeightSyncClientBase:
         """The first server's client (a group's leader): replicas of one policy answer a probe alike."""
         if not self._clients:

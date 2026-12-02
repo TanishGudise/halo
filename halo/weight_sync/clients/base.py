@@ -5,6 +5,7 @@ import atexit
 import logging
 import socket
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -269,6 +270,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         # The engine answered the open.
         self._update_session_confirmed = False
         self._transport: Any = None
+        # Unique token per live communicator formation; cleared on close/abort/unusable.
+        self._sync_session_id: str | None = None
         # The launch this client's group formed with, ``None`` when unread.
         self._group_instance: str | None = None
         # Set by a group that releases the engine's half of its group itself, beside the trainer's.
@@ -636,6 +639,14 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def adopt_transport(self, formed: AsyncCall) -> None:
         """Take the transport a finished local formation built."""
         self._transport = formed.result
+        self._sync_session_id = uuid.uuid4().hex
+
+    @property
+    def sync_session_id(self) -> str | None:
+        """Unique token for the current live weight-sync transport session, or ``None`` when closed or unusable."""
+        if self._unusable_reason is not None or self._transport is None:
+            return None
+        return getattr(self, "_sync_session_id", None)
 
     def discard_transport(self, formed: AsyncCall | None) -> None:
         """Release what a failed formation left, ``formed`` being its local half if it started. A transport already
@@ -646,6 +657,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             self._transport = formed.result
         self._release_transport(at_exit=False)
         self._transport = None
+        self._sync_session_id = None
         self._group_instance = None
         self._reset_transport_state()
 
@@ -689,6 +701,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         if self._transport is not None:
             self._release_transport(at_exit=at_exit)
             self._transport = None
+        self._sync_session_id = None
         self._reset_buffer_state()
         # Left registered, the hook pins every retired client and its resume POST until interpreter exit.
         atexit.unregister(self.close_communicator)
@@ -701,6 +714,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
             self._transport = None
+        self._sync_session_id = None
         self._reset_buffer_state()
         atexit.unregister(self.close_communicator)
 

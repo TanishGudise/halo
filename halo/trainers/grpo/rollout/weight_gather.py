@@ -525,11 +525,14 @@ def plan_streaming_manifest(
     *,
     peft_prefix: str | None,
     sync_device: torch.device | None,
+    all_ep_layers: Mapping[str, EPMoELayerBase] | None = None,
+    buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
 ) -> list[tuple[str, torch.dtype, tuple[int, ...]]] | None:
     """Predict the exact ordered ``(hub_name, dtype, shape)`` manifest for a BF16 push with no reverse converters or
     hand-sliced TP params, or ``None`` when any parameter cannot be predicted statically."""
     if sync_device is None or sync_device.type != "cuda":
         return None
+    rename_ep_layers = all_ep_layers if all_ep_layers is not None else ep_layers
     manifest: list[tuple[str, torch.dtype, tuple[int, ...]]] = []
     for layer_name, layer in ep_layers.items():
         if not supports_fast_ep_gather(layer):
@@ -539,26 +542,37 @@ def plan_streaming_manifest(
             return None
         manifest.extend(layer_entries)
 
-    for layer_name, layer in ep_layers.items():
-        buffers = layer.FAMILY.engine_loaded_buffers
-        attrs = buffers.attrs if buffers is not None and get_config_field(config, buffers.config_flag, False) else ()
-        for attr in attrs:
-            owner, _, leaf = attr.rpartition(".")
-            buf = getattr(layer.get_submodule(owner), leaf)
-            if buf.device != sync_device or buf.ndim == 0:
-                return None
-            full_name = f"{layer_name}.{layer.FAMILY.to_hub_key(attr)}"
-            if peft_prefix is not None:
-                full_name = plain_peft_param_name(full_name, peft_prefix)
-                if full_name is None:
-                    continue
-            manifest.append((full_name, buf.dtype, tuple(buf.shape)))
+    if buffer_entries is None:
+        resolved_buffers = [
+            (layer_name, layer, attr)
+            for layer_name, layer in ep_layers.items()
+            for attr in (
+                layer.FAMILY.engine_loaded_buffers.attrs
+                if layer.FAMILY.engine_loaded_buffers is not None
+                and get_config_field(config, layer.FAMILY.engine_loaded_buffers.config_flag, False)
+                else ()
+            )
+        ]
+    else:
+        resolved_buffers = buffer_entries
+
+    for layer_name, layer, attr in resolved_buffers:
+        owner, _, leaf = attr.rpartition(".")
+        buf = getattr(layer.get_submodule(owner), leaf)
+        if buf.device != sync_device or buf.ndim == 0:
+            return None
+        full_name = f"{layer_name}.{layer.FAMILY.to_hub_key(attr)}"
+        if peft_prefix is not None:
+            full_name = plain_peft_param_name(full_name, peft_prefix)
+            if full_name is None:
+                continue
+        manifest.append((full_name, buf.dtype, tuple(buf.shape)))
 
     for name, param in dense_items:
         if param.device != sync_device or param.ndim == 0:
             return None
         hub_name = name
-        for layer_name, layer in ep_layers.items():
+        for layer_name, layer in rename_ep_layers.items():
             prefix = f"{layer_name}."
             if hub_name.startswith(prefix):
                 hub_name = prefix + layer.FAMILY.to_hub_key(hub_name[len(prefix) :])

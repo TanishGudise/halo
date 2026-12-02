@@ -244,7 +244,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         warn on a large share. A ``width`` of ``None`` means nothing bounds it."""
         if self._use_chunked_grpo_logprobs or width is None or not torch.cuda.is_available():
             return
-        head = self.accelerator.unwrap_model(self.model).get_output_embeddings()
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        uses_auto = getattr(self, "_uses_auto_varlen_chunked", None)
+        if callable(uses_auto) and uses_auto(unwrapped):
+            return
+        head = unwrapped.get_output_embeddings()
         if head is None:
             raise ValueError(
                 "GRPO scores completions through the model's output embedding, and this model reports none "
@@ -534,6 +538,12 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             return False
         if self._armed_completion_term is not None or self._armed_candidate_ids is not None:
             return False
+        # Static run features that arm completion-term or candidate scoring inside compute_loss must stay on full
+        # logits during construction-time memory checks as well as runtime dispatch.
+        if getattr(getattr(self, "sdpg", None), "sdpg_beta_base", 0.0) != 0.0:
+            return False
+        if getattr(getattr(self, "async_config", None), "score_centering_top_k", 0) or 0:
+            return False
         if getattr(self, "temperature", None) is None:
             return False
         # chunked_head_logprobs marks entropy non-differentiable, so keep TRL's full logits under an entropy bonus.
@@ -541,8 +551,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             self, "_entropy_bonus_enabled", False
         ):
             return False
-        # Do not introduce cross-rank image consensus on multimodal full-logits runs.
-        if getattr(self, "_model_accepts_multimodal", False):
+        # Do not introduce cross-rank image consensus on multimodal full-logits runs; text-only trainers
+        # (_SCORED_BATCHES_CARRY_IMAGES=False, e.g. offline and environmental GRPO) never carry images.
+        if getattr(self, "_model_accepts_multimodal", False) and getattr(self, "_SCORED_BATCHES_CARRY_IMAGES", True):
             return False
         # Under TP-sharded lm_head, HeadProjector materializes the full [V, H] weight per rank.
         if _tp_gathered_output_head(unwrapped_model) is not None:

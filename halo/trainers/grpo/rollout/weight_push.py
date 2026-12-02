@@ -43,6 +43,13 @@ from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.grpo.rollout.weight_dirty_tracker import (
+    IncrementalSyncPlan,
+    clear_confirmed_sync_state,
+    plan_incremental_sync,
+    record_confirmed_sync_state,
+    session_rotated_during_sync,
+)
 from halo.trainers.grpo.rollout.weight_gather import (
     iter_gathered_dense_weights,
     plan_streaming_manifest,
@@ -585,16 +592,30 @@ def _send_ep_expert_weights(
         del gathered
 
 
-def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder: _HubForwarder | None, config) -> None:
+def _send_engine_loaded_buffers(
+    ep_layers: dict[str, EPMoELayerBase],
+    forwarder: _HubForwarder | None,
+    config,
+    *,
+    buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
+) -> None:
     """COLLECTIVE for a sharded buffer, so every rank walks them. Run before the dense push, whose flush ends the
     forwarder's holding."""
-    for layer_name, layer in ep_layers.items():
-        for attr in _engine_loaded_buffer_attrs(layer, config):
-            buf = _engine_loaded_buffer(layer, attr)
-            live_ptr = to_local(buf).untyped_storage().data_ptr()
-            data = materialize_dtensor(buf)
-            if forwarder is not None:
-                forwarder.send(f"{layer_name}.{attr}", data, owned=(data.untyped_storage().data_ptr() != live_ptr))
+    entries = (
+        buffer_entries
+        if buffer_entries is not None
+        else [
+            (layer_name, layer, attr)
+            for layer_name, layer in ep_layers.items()
+            for attr in _engine_loaded_buffer_attrs(layer, config)
+        ]
+    )
+    for layer_name, layer, attr in entries:
+        buf = _engine_loaded_buffer(layer, attr)
+        live_ptr = to_local(buf).untyped_storage().data_ptr()
+        data = materialize_dtensor(buf)
+        if forwarder is not None:
+            forwarder.send(f"{layer_name}.{attr}", data, owned=(data.untyped_storage().data_ptr() != live_ptr))
 
 
 def _send_dense_weights(
@@ -604,13 +625,16 @@ def _send_dense_weights(
     folds: LoraFolds,
     *,
     dense_items: list[tuple[str, torch.nn.Parameter]] | None = None,
+    all_dense_ids: set[int] | None = None,
     forwarding_rank: int = FORWARDING_RANK,
     guard: DeferredRankFailure | None = None,
 ) -> None:
     """COLLECTIVE. Coalesced ``Shard(0)`` gathers over FSDP2 DP, falling back to ``full_tensor()``, plus hand-sliced
     TP shards through their own drain; refuses a PEFT fold target the push did not send."""
     items = dense_items if dense_items is not None else list(_dense_params(model, ep_layers))
-    folded: set[int] = {id(param) for _, param in items if id(param) in folds}
+    folded: set[int] = (
+        all_dense_ids if all_dense_ids is not None else {id(param) for _, param in items if id(param) in folds}
+    )
     stream = collective_side_stream()
     for name, data, is_owned in iter_gathered_dense_weights(
         items, folds, dst=forwarding_rank, retain=(forwarder is not None), stream=stream, guard=guard
@@ -635,6 +659,9 @@ def _try_begin_streaming_update(
     model: torch.nn.Module,
     model_config,
     peft_prefix: str | None,
+    *,
+    all_ep_layers: dict[str, EPMoELayerBase] | None = None,
+    buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
 ) -> None:
     """Enable overlapped multi-buffer vLLM streaming when the sender supports it and the manifest is static."""
     if forwarder.has_conversions or hand_sliced_suffixes(model):
@@ -648,6 +675,8 @@ def _try_begin_streaming_update(
         model_config,
         peft_prefix=peft_prefix,
         sync_device=getattr(sender, "sync_device", None),
+        all_ep_layers=all_ep_layers,
+        buffer_entries=buffer_entries,
     )
     if manifest:
         sender.begin_streaming_update(manifest)
@@ -660,11 +689,13 @@ def gather_and_send_weights(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
-) -> None:
+    incremental: bool = False,
+) -> IncrementalSyncPlan | None:
     """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
     update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
-    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded."""
+    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. When ``incremental=True``
+    and the same live engine session already received a confirmed push, skips parameters guaranteed unchanged."""
     # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
     reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
@@ -678,25 +709,75 @@ def gather_and_send_weights(
         guard.run(partial(_HubForwarder, sender, model, ep_layers, peft_prefix, guard, fp8_plan)) if sender else None
     )
     dense_items = list(_dense_params(model, ep_layers))
+    # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
+    folds = lora_fold_targets(model) if fold_adapters else {}
+    all_dense_ids = {id(param) for _, param in dense_items if id(param) in folds}
+
+    plan: IncrementalSyncPlan | None = None
+    active_ep = ep_layers
+    active_dense = dense_items
+    active_buffers: list[tuple[str, EPMoELayerBase, str]] | None = None
+    if incremental:
+        can_incremental_on_sender = (
+            fold_adapters
+            and fp8_plan is None
+            and not hand_sliced_suffixes(model)
+            and forwarder is not None
+            and not forwarder.has_conversions
+        )
+        plan = plan_incremental_sync(
+            model,
+            sender,
+            ep_layers,
+            dense_items,
+            folds,
+            model_config=model_config,
+            peft_prefix=peft_prefix,
+            incremental=fold_adapters and fp8_plan is None and not hand_sliced_suffixes(model),
+            can_incremental_on_sender=can_incremental_on_sender,
+            forwarding_rank=FORWARDING_RANK,
+        )
+        active_ep = plan.dirty_ep
+        active_dense = plan.dirty_dense
+        active_buffers = plan.dirty_buffers
+        if plan.incremental and (plan.skipped_dense or plan.skipped_ep) and is_global_main_process():
+            logger.info(
+                f"Incremental weight sync: sending {len(active_dense)}/{len(dense_items)} dense params "
+                f"(skipped {plan.skipped_dense} unchanged) and {len(active_ep)}/{len(ep_layers)} EP layers"
+            )
+        if plan.incremental and not active_dense and not active_ep and not active_buffers:
+            _reject_unpushed_folds(model, folds, all_dense_ids)
+            guard.reject()
+            return plan
+
     if forwarder is not None and sender is not None and fp8_plan is None:
         guard.run(
             partial(
                 _try_begin_streaming_update,
                 sender,
                 forwarder,
-                ep_layers,
-                dense_items,
+                active_ep,
+                active_dense,
                 model,
                 model_config,
                 peft_prefix,
+                all_ep_layers=ep_layers,
+                buffer_entries=active_buffers,
             )
         )
-    # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
-    folds = lora_fold_targets(model) if fold_adapters else {}
-    _send_ep_expert_weights(ep_layers, forwarder, guard)
-    _send_engine_loaded_buffers(ep_layers, forwarder, model_config)
-    _send_dense_weights(model, ep_layers, forwarder, folds, dense_items=dense_items, guard=guard)
+    _send_ep_expert_weights(active_ep, forwarder, guard)
+    _send_engine_loaded_buffers(active_ep, forwarder, model_config, buffer_entries=active_buffers)
+    _send_dense_weights(
+        model,
+        active_ep,
+        forwarder,
+        folds,
+        dense_items=active_dense,
+        all_dense_ids=all_dense_ids,
+        guard=guard,
+    )
     guard.reject()
+    return plan
 
 
 def _finish_and_close(sender: WeightSyncSender) -> None:
@@ -724,6 +805,8 @@ def sync_weights_to_client(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    incremental: bool = False,
+    _allow_rotated_retry: bool = True,
 ) -> None:
     """COLLECTIVE. Only the forwarding rank (global main, TP rank 0) sends; its missing ``client`` is refused on every
     rank at the close's verdict."""
@@ -734,27 +817,76 @@ def sync_weights_to_client(
         flush.run(_reject_missing_client)
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
+    if not fold_adapters or precision != "bf16":
+        # Non-folded base pushes or quantized pushes replace engine state outside the bf16 folded incremental baseline.
+        clear_confirmed_sync_state(model)
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        plan = gather_and_send_weights(
+            model, sender, fold_adapters=fold_adapters, precision=precision, incremental=incremental
+        )
     except BaseException:
+        clear_confirmed_sync_state(model)
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
             sender.abort_weight_update()
         raise
     # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
-    if sender is not None:
+    sent_any = plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
+    if sender is not None and sent_any:
         flush.run(partial(_finish_and_close, sender))
-    flush.reject()
+    try:
+        flush.reject()
+    except BaseException:
+        clear_confirmed_sync_state(model)
+        raise
+
+    if (
+        _allow_rotated_retry
+        and plan is not None
+        and plan.incremental
+        and (plan.skipped_dense or plan.skipped_ep)
+        and session_rotated_during_sync(sender, plan.start_session_id)
+    ):
+        if is_global_main_process():
+            logger.warning(
+                "Weight-sync session changed during incremental push (server restarted/reconnected); "
+                "pushing full weights to bring the new engine session up to date."
+            )
+        clear_confirmed_sync_state(model)
+        sync_weights_to_client(
+            model,
+            client,
+            is_main,
+            is_tp_main,
+            fold_adapters=fold_adapters,
+            precision=precision,
+            incremental=True,
+            _allow_rotated_retry=False,
+        )
+        return
+
+    if plan is not None and fold_adapters and precision == "bf16":
+        commit_session_id = getattr(sender, "sync_session_id", None) if sender is not None else "_peer"
+        if commit_session_id is not None:
+            record_confirmed_sync_state(model, plan.snapshot, session_id=commit_session_id)
+        else:
+            clear_confirmed_sync_state(model)
 
 
 def sync_trainer_weights(
-    trainer, client: WeightSyncSender | None, *, fold_adapters: bool = True, precision: RolloutWeightPrecision = "bf16"
+    trainer,
+    client: WeightSyncSender | None,
+    *,
+    fold_adapters: bool = True,
+    precision: RolloutWeightPrecision = "bf16",
+    incremental: bool | None = None,
 ) -> None:
     """COLLECTIVE. ``client`` is the caller's handle on the main process."""
     model = unwrap_framework_wrappers(trainer.model)
     config = trainer.parallelism_config
     is_main = trainer.accelerator.is_main_process
     is_tp_main = (trainer._get_tp_rank() == 0) if config.is_tp_mode else True
+    use_incremental = (fold_adapters and precision == "bf16") if incremental is None else incremental
 
     log_memory = env_flag("HALO_WEIGHT_SYNC_MEM_LOG")
     if log_memory:
@@ -762,7 +894,15 @@ def sync_trainer_weights(
 
     # Every rank waits for the push to land, and a raise must not skip the barrier the peers block in.
     with barrier_on_exit(f"Weight sync at step {trainer.state.global_step}"):
-        sync_weights_to_client(model, client, is_main, is_tp_main, fold_adapters=fold_adapters, precision=precision)
+        sync_weights_to_client(
+            model,
+            client,
+            is_main,
+            is_tp_main,
+            fold_adapters=fold_adapters,
+            precision=precision,
+            incremental=use_incremental,
+        )
 
     if log_memory:
         log_cuda_memory("weight-sync post")

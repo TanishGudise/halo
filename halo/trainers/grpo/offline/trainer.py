@@ -15,7 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
-from typing import Any, Union
+from typing import Any, ClassVar, Union
 
 import datasets
 import torch
@@ -100,6 +100,8 @@ class OfflineGRPOTrainer(
     PP_REFUSAL = None
     SUPPORTS_CP = True
     POLICY_GRADIENT_LOSS = True
+    # Offline GRPO batches are text-only (prompt/completion token ids only, never image tensors).
+    _SCORED_BATCHES_CARRY_IMAGES: ClassVar[bool] = False
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
 
@@ -424,7 +426,13 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1)
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
-        if self._scores_full_logits:
+        if getattr(self, "model", None) is not None:
+            use_full = self._scores_full_logits
+        else:
+            accelerator = getattr(self, "accelerator", None)
+            unwrapped = accelerator.unwrap_model(model) if accelerator is not None else model
+            use_full = self._scores_full_logits and not self._uses_auto_varlen_chunked(unwrapped)
+        if use_full:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
@@ -440,9 +448,16 @@ class OfflineGRPOTrainer(
 
     @property
     def _scores_full_logits(self) -> bool:
-        """TRL's ``selective_log_softmax`` keeps the logits' compute dtype; the chunked kernel (always on under CP) and
-        the pipeline's last-stage loss score in fp32."""
-        return not self._use_chunked_grpo_logprobs and self._pp_runner is None
+        """TRL's ``selective_log_softmax`` keeps the logits' compute dtype; the chunked kernel (always on under CP
+        and auto-selected for varlen-safe text-only models) and the pipeline's last-stage loss score in fp32."""
+        if self._use_chunked_grpo_logprobs or getattr(self, "_pp_runner", None) is not None:
+            return False
+        model = getattr(self, "model", None)
+        if model is None:
+            return True
+        accelerator = getattr(self, "accelerator", None)
+        unwrapped = accelerator.unwrap_model(model) if accelerator is not None else model
+        return not self._uses_auto_varlen_chunked(unwrapped)
 
     @property
     def _live_min_log_prob(self) -> float | None:

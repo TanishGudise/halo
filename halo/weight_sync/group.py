@@ -6,6 +6,7 @@ import atexit
 import itertools
 import logging
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import NoReturn
@@ -80,6 +81,7 @@ class WeightSyncGroup(UpdateStream):
         self._engine_worlds: list[int] = []
         self._pipeline_stages: list[int] = []
         self._world_size = 0
+        self._sync_session_id: str | None = None
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -285,6 +287,13 @@ class WeightSyncGroup(UpdateStream):
         """The GPU the group's transport was formed on."""
         return self.leader.sync_device
 
+    @property
+    def sync_session_id(self) -> str | None:
+        """Unique token for the current live group formation, or ``None`` when closed or unusable."""
+        if self._unusable_reason is not None or not self.leader.has_transport:
+            return None
+        return self._sync_session_id
+
     def init_communicator(self, device: torch.device | str | int = 0) -> None:
         """Form one group over every server, the trainer's half on ``device``; any failure leaves nothing held."""
         sync_device = resolve_sync_device(device)
@@ -328,6 +337,7 @@ class WeightSyncGroup(UpdateStream):
         halves = self._destroy_remote_halves()
         self._run_on_members(lambda member: member.close_communicator(at_exit=at_exit))
         self._join_all(halves)
+        self._sync_session_id = None
         atexit.unregister(self.close_communicator)
 
     def resume_engine(self) -> None:
@@ -411,7 +421,9 @@ class WeightSyncGroup(UpdateStream):
                 )
                 wait_for_calls([*joins, local], timeout=GROUP_FORMATION_TIMEOUT_S)
                 leader.adopt_transport(local)
+                self._sync_session_id = uuid.uuid4().hex
             except Exception as e:
+                self._sync_session_id = None
                 halves = self._destroy_remote_halves()
                 leader.discard_transport(local)
                 self._join_all(halves)
