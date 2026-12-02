@@ -162,6 +162,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
                     "committed_at": t["source"]["committed_at"],
                     "f2p_visible": len(t["tests"]["fail_to_pass_visible"]),
                     "f2p_hidden": len(t["tests"]["fail_to_pass_hidden"]),
+                    "has_hidden_f2p": bool(t["tests"]["fail_to_pass_hidden"]),
                     "p2p": len(t["tests"]["pass_to_pass"]),
                     "record_sha256": hashlib.sha256(ln.encode()).hexdigest(),
                     "diff_norm": m["hashes"]["diff_norm"],

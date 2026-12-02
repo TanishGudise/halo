@@ -4,7 +4,7 @@
  "shingle_tokens": 5,
  "permutations": 128,
  "counts": {
-  "train": 192,
+  "train": 193,
   "eval": 104,
   "public": 8
  },
@@ -16,6 +16,18 @@
  "dropped_from_train": [],
  "eval_vs_public_note": "eval items matching a public task are reported, not dropped",
  "closest_train_vs_eval": [
+  {
+   "a": "boltons-c1c25da3",
+   "b": "charset-normalizer-39856624",
+   "minhash_estimate": 0.0625,
+   "jaccard": 0.0483
+  },
+  {
+   "a": "click-fc6c7c47",
+   "b": "platformdirs-870073eb",
+   "minhash_estimate": 0.0625,
+   "jaccard": 0.0242
+  },
   {
    "a": "lark-332acf89",
    "b": "bracex-b6f48f62",
@@ -29,16 +41,10 @@
    "jaccard": 0.0256
   },
   {
-   "a": "boltons-c1c25da3",
+   "a": "installer-2eccd66b",
    "b": "charset-normalizer-39856624",
    "minhash_estimate": 0.0547,
-   "jaccard": 0.046
-  },
-  {
-   "a": "click-fc6c7c47",
-   "b": "platformdirs-870073eb",
-   "minhash_estimate": 0.0547,
-   "jaccard": 0.0227
+   "jaccard": 0.0655
   },
   {
    "a": "mistune-10c918d9",
@@ -59,22 +65,16 @@
    "jaccard": 0.0312
   },
   {
-   "a": "installer-2eccd66b",
+   "a": "xmltodict-3d4d2d3a",
    "b": "charset-normalizer-39856624",
-   "minhash_estimate": 0.0469,
-   "jaccard": 0.0623
+   "minhash_estimate": 0.0547,
+   "jaccard": 0.0408
   },
   {
    "a": "installer-2eccd66b",
    "b": "watchdog-346437b6",
    "minhash_estimate": 0.0469,
    "jaccard": 0.0379
-  },
-  {
-   "a": "mistune-10c918d9",
-   "b": "mistletoe-bc3c295c",
-   "minhash_estimate": 0.0469,
-   "jaccard": 0.024
   }
  ],
  "closest_train_vs_public": [
