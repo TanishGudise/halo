@@ -22,6 +22,8 @@ from bugfix_rl.generator.runner import RunnerError
 from bugfix_rl.generator.validate import validate
 
 log = logging.getLogger("bugfix_rl.generator")
+# Cap on candidates submitted ahead of the one whose result is awaited next.
+PENDING_MAX = 4000
 HERE = Path(__file__).resolve().parent
 # Results are cached per candidate under a key that changes with the generator's own code.
 _CODE_FILES = (
@@ -181,7 +183,9 @@ def mint(
         it = iter(cands)
 
         def top_up():
-            while len(pending) < workers * 2:
+            # Results are taken in candidate order, but new work is submitted whenever fewer than 2 x workers
+            # candidates are still running, so one slow candidate does not leave the other workers idle.
+            while sum(1 for _, f in pending if not f.done()) < workers * 2 and len(pending) < PENDING_MAX:
                 c = next(it, None)
                 if c is None:
                     return
@@ -198,6 +202,10 @@ def mint(
 
         top_up()
         while pending and (max_tasks is None or len(accepted) < max_tasks):
+            if not pending[0][1].done():
+                cf.wait([f for _, f in pending if not f.done()], return_when=cf.FIRST_COMPLETED)
+                top_up()
+                continue
             c, fut = pending.pop(0)
             if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
                 fut.cancel()

@@ -21,6 +21,10 @@ Every record says where its hidden fail-to-pass tests come from in `tests.hidden
 
 Every record carries `reference`, the editable files as the fix leaves them, so the h1 diff check always runs against the reference; `mint`, `split` and `manifest` refuse a record without a nonempty `reference` or a valid `hidden_source` ([records.py](records.py)). `meta.jsonl` holds each task's reference fix and diffs (and, for oracle tasks, which input each oracle test changed): keep the eval split's meta away from training.
 
+## Pool
+
+[pool_candidates.txt](pool_candidates.txt) lists the repositories screened. The first 171 were picked by hand; the rest (added 2026-12-02) came from a GitHub search for Python repositories under MIT, BSD-2/3-Clause, Apache-2.0 or ISC with at least 200 stars and a push after 2026-11-01, pre-screened on their packaging metadata (no runtime dependency), a tests directory and recent commits. `pool` then screens every listed repository from a clone with the same rules as before (license file at the screened commit, no runtime dependency on CPython 3.12 Linux, package tree at most 1.9 MB and 300 files, no package named like a standard-library or pytest module, fix commits in the window); [../data/pool.json](../data/pool.json) records the license and layout of each kept repository and the reason for each rejection. The search list is only a source of names: nothing in it is trusted without that screen.
+
 ## Fresh items
 
 ```bash

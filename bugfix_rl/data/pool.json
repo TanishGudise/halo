@@ -1,12 +1,40 @@
 {
  "rejected": [
   {
+   "reason": "package layout not recognized",
+   "repo": "0x676e67/wreq-python"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "aappleby/hancho"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "AcademySoftwareFoundation/rez"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "agentscope-ai/QwenPaw-Data"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "AgriciDaniel/banana-claude"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "AgriciDaniel/claude-ads"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "agronholm/cbor2"
   },
   {
    "reason": "runtime dependencies: typing_extensions",
    "repo": "agronholm/exceptiongroup"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "aio-libs/aiojobs"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -19,6 +47,34 @@
   {
    "reason": "no candidate fix commits in the window",
    "repo": "alecthomas/voluptuous"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "aminalaee/uuid-utils"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "andrew-codechimp/HA-Battery-Notes"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "AnIT012/nihongo"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "Ar9av/obsidian-wiki"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "ArcAnima/ComfyUI-Anima-Ref-Adapter"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "ArcAnima/SnapRef"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "ariebovenberg/whenever"
   },
   {
    "reason": "runtime dependencies: python_dateutil, tzdata",
@@ -34,11 +90,67 @@
   },
   {
    "reason": "package tree over the workspace budget",
+   "repo": "assertpy/assertpy"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "atpuxiner/fastapi-scaff"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "atpuxiner/toollib"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "audiconnect/audi_connect_ha"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "aws/context-ontology-accelerator"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Azure-Samples/rag-postgres-openai-python"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "basicswap/basicswap"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "basler/pypylon"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "bastgau/ha-pi-hole-v6"
+  },
+  {
+   "reason": "package tree over the workspace budget",
    "repo": "beartype/beartype"
   },
   {
    "reason": "no candidate fix commits in the window",
    "repo": "benjaminp/six"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "blues-sechseck/Mitsubishi-WF-RAC-Integration"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "bosch-thermostat/home-assistant-bosch-custom-component"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "brona/iproute2mac"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "canonical/microk8s"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "carlmontanari/scrapli"
   },
   {
    "reason": "package tree over the workspace budget",
@@ -50,7 +162,27 @@
   },
   {
    "reason": "no candidate fix commits in the window",
+   "repo": "CERT-Polska/mailgoose"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "cloudflare/python-workers-examples"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "cloudtools/awacs"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
    "repo": "coleifer/peewee"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "Comfy-Org/comfy-kitchen"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "conorluddy/ios-simulator-skill"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -66,15 +198,51 @@
   },
   {
    "reason": "no candidate fix commits in the window",
+   "repo": "dekart-xyz/geosql"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "developmentseed/obstore"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "dimastbk/python-calamine"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "djblets/djblets"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "dmroeder/pylogix"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "dolezsa/thermal_comfort"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
    "repo": "dpath-maintainers/dpath-python"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "dpkp/kafka-python"
   },
   {
    "reason": "clone failed: git clone --quiet --bare failed (128): fatal: error processing shallow info: 4\n",
    "repo": "drj11/pypng"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "durdraw/durdraw"
+  },
+  {
    "reason": "runtime dependencies: mdurl",
    "repo": "executablebooks/markdown-it-py"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "eylles/pywal16"
   },
   {
    "reason": "runtime dependencies: bracex",
@@ -86,11 +254,39 @@
   },
   {
    "reason": "no candidate fix commits in the window",
+   "repo": "foryourhealth111-pixel/Vibe-Skills"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "fossasia/eventyay-exhibition"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
    "repo": "foutaise/texttable"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "frappe/frappe_docker"
   },
   {
    "reason": "no candidate fix commits in the window",
    "repo": "fsspec/filesystem_spec"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "G-Research/ahocorasick_rs"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "gefyrahq/gefyra"
+  },
+  {
+   "reason": "license not in the allowed list",
+   "repo": "GeospatialPython/pyshp"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "google/elephant-goldfish-model"
   },
   {
    "reason": "clone failed: git clone --quiet --bare failed (128): fatal: error processing shallow info: 4\n",
@@ -105,12 +301,40 @@
    "repo": "h2non/filetype"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "HA-Pulse/home-assistant-global-health-score"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "hacs/integration"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "hakril/PythonForWindows"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "hang-jin/editaplot"
+  },
+  {
    "reason": "runtime dependencies: flexcache, flexparser, platformdirs",
    "repo": "hgrecco/pint"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "holoviz/param"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "HorizonRobotics/HoloMotion"
+  },
+  {
    "reason": "clone failed: git clone --quiet --bare failed (128): fatal: error processing shallow info: 4\n",
    "repo": "html5lib/html5lib-python"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "huggingface/pybot"
   },
   {
    "reason": "runtime dependencies: markdown_it_py",
@@ -121,8 +345,24 @@
    "repo": "hukkin/tomli-w"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "Hyundai-Kia-Connect/kia_uvo"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "ICRAR/ijson"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "idlesign/django-sitetree"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "iha2/superlite"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "inngest/inngest-py"
   },
   {
    "reason": "license not in the allowed list",
@@ -138,7 +378,27 @@
   },
   {
    "reason": "no candidate fix commits in the window",
+   "repo": "jdeath/Hubspace-Homeassistant"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Jezza34000/homeassistant_petkit"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Jia-Ethan/codex-keysmith"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "jkaberg/hass-byd-vehicle"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
    "repo": "jmcnamara/XlsxWriter"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "jmcollin78/versatile_thermostat"
   },
   {
    "reason": "runtime dependencies: hypothesis, packaging, pytest, pytest_cov, setuptools, wheel",
@@ -149,12 +409,28 @@
    "repo": "joblib/joblib"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "k7cfo/remove-your-data"
+  },
+  {
    "reason": "runtime dependencies: <unparsed setup.py install_requires>",
    "repo": "keleshev/schema"
   },
   {
+   "reason": "package tree over the workspace budget",
+   "repo": "kernalix7/winpodx"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "kislyuk/argcomplete"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "kivy/pyjnius"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Kohei-Wada/taskdog"
   },
   {
    "reason": "runtime dependencies: dataclasses",
@@ -165,32 +441,164 @@
    "repo": "Kozea/tinycss2"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "krahabb/meross_lan"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "langchain-ai/langchain-skills"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "LedgerHQ/app-monero"
+  },
+  {
    "reason": "runtime dependencies: deprecation",
    "repo": "lincolnloop/python-qrcode"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "liriansu-opus/chinese-calendar"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "ljagiello/ctf-skills"
   },
   {
    "reason": "package tree over the workspace budget",
    "repo": "lk-geimfari/mimesis"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "long2ice/asyncmy"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "lycohana/BiliSum"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "lynote-ai/ai-text-detector"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "macxq/foxess-ha"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "madhvantyagi/Gnos"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "MahjongRepository/mahjong"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "majorminorlabs/hermes-voice"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "mammothb/symspellpy"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "MarkusSintonen/pyreqwest"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "MaxHu-xuan/chat-archive-guard"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "mbillow/localthings"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "mco-org/mco"
+  },
+  {
    "reason": "clone failed: git clone --quiet --bare failed (128): fatal: error processing shallow info: 4\n",
    "repo": "meerk40t/svgelements"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "memoket/memoket-kite"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "micheles/decorator"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "microsoft/playwright-pytest"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "microsoft/quicksand"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "mit-han-lab/pear"
   },
   {
    "reason": "runtime dependencies: jinja2, markdown2, markupsafe, pygments",
    "repo": "mitmproxy/pdoc"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "mjpieters/aiolimiter"
+  },
+  {
    "reason": "runtime dependencies: <unparsed setup.py install_requires>",
    "repo": "mozilla/bleach"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "mozillazg/python-pinyin"
   },
   {
    "reason": "no candidate fix commits in the window",
    "repo": "mpmath/mpmath"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "mrk-its/homeassistant-blitzortung"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "NanmiCoder/open-image-prompts"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "narwhals-dev/narwhals"
+  },
+  {
    "reason": "package tree over the workspace budget",
    "repo": "networkx/networkx"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "newrelic/newrelic-python-agent"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "NVIDIA/TransformerEngine"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "opensearch-project/opensearch-build"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "openspline/openspline"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "openwisp/ansible-openwisp2"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "openwisp/docker-openwisp"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -209,12 +617,32 @@
    "repo": "pallets/werkzeug"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "panel-assistant/ha-integration"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "pdm-project/pdm-backend"
   },
   {
+   "reason": "package tree over the workspace budget",
+   "repo": "pex-tool/pex"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "pexpect/ptyprocess"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "phuryn/claude-usage"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "plutoprint/plutoprint"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "professorpalmer/Puppetmaster"
   },
   {
    "reason": "runtime dependencies: certifi, charset_normalizer, idna, urllib3",
@@ -227,6 +655,10 @@
   {
    "reason": "no candidate fix commits in the window",
    "repo": "pyauth/pyotp"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "pyca/bcrypt"
   },
   {
    "reason": "runtime dependencies: attrs, cryptography",
@@ -245,8 +677,20 @@
    "repo": "PyCQA/pyflakes"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "pydantic/genai-prices"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "pydantic/httpx2"
+  },
+  {
    "reason": "package tree over the workspace budget",
    "repo": "pydicom/pydicom"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "pydoit/doit"
   },
   {
    "reason": "package tree over the workspace budget",
@@ -261,12 +705,24 @@
    "repo": "pyinvoke/invoke"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "PyMySQL/PyMySQL"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "PyneSys/pynecore"
+  },
+  {
    "reason": "runtime dependencies: docutils, flit_core, pip, requests, tomli_w",
    "repo": "pypa/flit"
   },
   {
    "reason": "package shares a name with a module pytest imports",
    "repo": "pypa/packaging"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "pysmt/pysmt"
   },
   {
    "reason": "package shares a name with a module pytest imports",
@@ -279,6 +735,10 @@
   {
    "reason": "no candidate fix commits in the window",
    "repo": "pytest-dev/pyfakefs"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "python-constraint/python-constraint"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -295,6 +755,10 @@
   {
    "reason": "runtime dependencies: attrs, rpds_py",
    "repo": "python-jsonschema/referencing"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "python-parsy/parsy"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -317,12 +781,44 @@
    "repo": "pytransitions/transitions"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "pytries/marisa-trie"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "redis/redis-py"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "robbyczgw-cla/hermes-web-search-plus"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "robertvoy/ComfyUI-Distributed"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "rushter/selectolax"
+  },
+  {
    "reason": "runtime dependencies: babel, typing_extensions",
    "repo": "Salamek/cron-descriptor"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "SCons/scons"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "scrapy/queuelib"
+  },
+  {
    "reason": "runtime dependencies: frostwork",
    "repo": "scrapy/w3lib"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "shootthesound/comfyUI-Realtime-Lora"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -330,7 +826,23 @@
   },
   {
    "reason": "no candidate fix commits in the window",
+   "repo": "sirkirby/unifi-mcp"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "sixtysevenlf/dsh-blender-plugin"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
    "repo": "skorokithakis/shortuuid"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "skye-harris/hass_local_openai_llm"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Skyvern-AI/rustwright"
   },
   {
    "reason": "runtime dependencies: typing_extensions",
@@ -338,15 +850,43 @@
   },
   {
    "reason": "package layout not recognized",
+   "repo": "stefankoegl/kdtree"
+  },
+  {
+   "reason": "package layout not recognized",
    "repo": "stefankoegl/python-json-pointer"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "sublimelsp/LSP"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "SublimeText-Markdown/MarkdownEditing"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "substrait-io/substrait"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "superwesleyhys-ux/factcircuit"
   },
   {
    "reason": "runtime dependencies: mpmath",
    "repo": "sympy/sympy"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "talonhub/community"
+  },
+  {
    "reason": "no candidate fix commits in the window",
    "repo": "tartley/colorama"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "Tecnativa/docker-socket-proxy"
   },
   {
    "reason": "no candidate fix commits in the window",
@@ -369,15 +909,147 @@
    "repo": "tomerfiliba/plumbum"
   },
   {
+   "reason": "package layout not recognized",
+   "repo": "travisghansen/hass-opnsense"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "tschamm/boschshc-hass"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "ukr8b3g-cmyk/ComfyUI-H3-Continuum"
+  },
+  {
    "reason": "runtime dependencies: <unparsed setup.py install_requires>",
    "repo": "uqfoundation/dill"
   },
   {
+   "reason": "no candidate fix commits in the window",
+   "repo": "vizart-vj/ComfyUI-MiniMax-H3-LongMedia"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "web2py/pydal"
+  },
+  {
    "reason": "runtime dependencies: <unparsed setup.py install_requires>",
    "repo": "websocket-client/websocket-client"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "wemake-services/django-split-settings"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "WenjieDu/PyPOTS"
+  },
+  {
+   "reason": "no candidate fix commits in the window",
+   "repo": "WenjieDu/TSDB"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "whonore/Coqtail"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "wuwentao/midea_ac_lan"
+  },
+  {
+   "reason": "package tree over the workspace budget",
+   "repo": "wuyoscar/jev-skill"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "XMihura/Kanvas"
+  },
+  {
+   "reason": "package layout not recognized",
+   "repo": "zenstory-ai/video-recap-skills"
   }
  ],
  "repos": [
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "26e62d5992f5252a2022f666b9de3508e8b4e971",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "0b9739a51b6c1b604627a7f03744ac9cd000e4e8",
+   "license_file": "LICENSE",
+   "package_bytes": 133265,
+   "package_files": 23,
+   "package_paths": [
+    "spectree"
+   ],
+   "pythonpath": ".",
+   "repo": "0b01001001/spectree",
+   "slug": "spectree"
+  },
+  {
+   "candidates_in_window": 81,
+   "checked_at_commit": "40d828756163ee05ad13ba88dcde7cb9d8a966be",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "e3f7bc3dce78f444ce625949da093835be9a767b",
+   "license_file": "LICENSE",
+   "package_bytes": 1789806,
+   "package_files": 59,
+   "package_paths": [
+    "src/mcptoon"
+   ],
+   "pythonpath": "src",
+   "repo": "activeing123/mcptoon",
+   "slug": "mcptoon"
+  },
+  {
+   "candidates_in_window": 20,
+   "checked_at_commit": "3c7a1cbef06cd650e5bb0619ea26e9ffe0df1102",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "2f2f8df2fdac43ceed6fe8f8df88b0787d806da0",
+   "license_file": "LICENSE",
+   "package_bytes": 78734,
+   "package_files": 4,
+   "package_paths": [
+    "src/time_machine"
+   ],
+   "pythonpath": "src",
+   "repo": "adamchainz/time-machine",
+   "slug": "time-machine"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "b0dcd9eb37f47397afeaf163596c6b417e880b92",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "28c73322610b83a866b472a343ced52b8818ace5",
+   "license_file": "LICENSE",
+   "package_bytes": 800276,
+   "package_files": 77,
+   "package_paths": [
+    "aiokafka"
+   ],
+   "pythonpath": ".",
+   "repo": "aio-libs/aiokafka",
+   "slug": "aiokafka"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "b3815bda2f9380792a24616bc3eceb0f4b2c90b4",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "a882fb075f0bbcc1c8edbfca7092bf40c59e60cb",
+   "license_file": "LICENSE",
+   "package_bytes": 26610,
+   "package_files": 2,
+   "package_paths": [
+    "janus"
+   ],
+   "pythonpath": ".",
+   "repo": "aio-libs/janus",
+   "slug": "janus"
+  },
   {
    "candidates_in_window": 6,
    "checked_at_commit": "a653081a5629c5343c9d4b7dd3b2c1e8adb1cf48",
@@ -393,6 +1065,54 @@
    "pythonpath": ".",
    "repo": "aio-libs/multidict",
    "slug": "multidict"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "e97be38f54f799733867ff9546e3e9fe36069e49",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "c0a78ba53f045dd1bc98eec1cf859adec62e1e9e",
+   "license_file": "LICENSE",
+   "package_bytes": 876604,
+   "package_files": 196,
+   "package_paths": [
+    "src/pygubu"
+   ],
+   "pythonpath": "src",
+   "repo": "alejandroautalan/pygubu",
+   "slug": "pygubu"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "1c17342dd377707cba200c2a124cdb5cdd612f64",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "473e36e246edd5800325e9fa1eaa7697c95be1ef",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 91160,
+   "package_files": 7,
+   "package_paths": [
+    "executing"
+   ],
+   "pythonpath": ".",
+   "repo": "alexmojaki/executing",
+   "slug": "executing"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "c61a8f307f1d7a29c5a8ee0a48f77a39865c089d",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "aa0c10ae172d20b0ff338635e968197d6db6309b",
+   "license_file": "LICENSE",
+   "package_bytes": 64800,
+   "package_files": 37,
+   "package_paths": [
+    "allure-pytest"
+   ],
+   "pythonpath": ".",
+   "repo": "allure-framework/allure-python",
+   "slug": "allure-python"
   },
   {
    "candidates_in_window": 1,
@@ -427,6 +1147,54 @@
    "slug": "sqlparse"
   },
   {
+   "candidates_in_window": 14,
+   "checked_at_commit": "cbe9a4a686d0814177ab9360f00bc3f20b644e3d",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "ece823a0f170e7813735149be9d57e73d43b2236",
+   "license_file": "LICENSE",
+   "package_bytes": 1064982,
+   "package_files": 154,
+   "package_paths": [
+    "src/ansible_navigator"
+   ],
+   "pythonpath": "src",
+   "repo": "ansible/ansible-navigator",
+   "slug": "ansible-navigator"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "c5baaddec1331bc43d1fed50bab5de6e9016b04b",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-2-Clause",
+   "license_blob": "3885b49c59d73e099f24768a59c8d80e7ac1fdb7",
+   "license_file": "LICENSE",
+   "package_bytes": 135597,
+   "package_files": 1,
+   "package_paths": [
+    "src/fypp.py"
+   ],
+   "pythonpath": "src",
+   "repo": "aradi/fypp",
+   "slug": "fypp"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "a0b16254fdb56d3df7363f52ea47f345e7a25ebd",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "221c8299a407dc16efcee90a7d4b66505ea5411c",
+   "license_file": "LICENSE",
+   "package_bytes": 26643,
+   "package_files": 13,
+   "package_paths": [
+    "send2trash"
+   ],
+   "pythonpath": ".",
+   "repo": "arsenetar/send2trash",
+   "slug": "send2trash"
+  },
+  {
    "candidates_in_window": 1,
    "checked_at_commit": "0cfcb61b6380653dcf69541154b52229789466a6",
    "deps_source": "none declared",
@@ -459,6 +1227,102 @@
    "slug": "python-tabulate"
   },
   {
+   "candidates_in_window": 1,
+   "checked_at_commit": "2d0d2620ff51347cf06e1acdaccf73607d98b485",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 1517702,
+   "package_files": 154,
+   "package_paths": [
+    "vllm_kunlun"
+   ],
+   "pythonpath": ".",
+   "repo": "baidu/vLLM-Kunlun",
+   "slug": "vllm-kunlun"
+  },
+  {
+   "candidates_in_window": 9,
+   "checked_at_commit": "a87daa4be81c10b7c72b238fb69f90b08d0f0e17",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 108640,
+   "package_files": 1,
+   "package_paths": [
+    "home_assistant_streamdeck_yaml.py"
+   ],
+   "pythonpath": ".",
+   "repo": "basnijholt/home-assistant-streamdeck-yaml",
+   "slug": "home-assistant-streamdeck-yaml"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "f025236b1115190977c197b5f0185481872921b1",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 30265,
+   "package_files": 1,
+   "package_paths": [
+    "rsync_time_machine.py"
+   ],
+   "pythonpath": ".",
+   "repo": "basnijholt/rsync-time-machine.py",
+   "slug": "rsync-time-machine-py"
+  },
+  {
+   "candidates_in_window": 34,
+   "checked_at_commit": "bc41d12d29ae66d95f0001bd5b3211914a057c8b",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "7c355bfc662fa0c62592a4d69a69710ca7ed95fb",
+   "license_file": "LICENSE",
+   "package_bytes": 824059,
+   "package_files": 105,
+   "package_paths": [
+    "src/geovista"
+   ],
+   "pythonpath": "src",
+   "repo": "bjlittle/geovista",
+   "slug": "geovista"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "08e31267fcf45cf73eb7e9aa13845b19e842b8ba",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "05ded8b37d40bd355df54c35886016a6e37ac697",
+   "license_file": "LICENSE",
+   "package_bytes": 72949,
+   "package_files": 14,
+   "package_paths": [
+    "json_logging"
+   ],
+   "pythonpath": ".",
+   "repo": "bobbui/json-logging-python",
+   "slug": "json-logging-python"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "9921d1b57ec634831a529f19dbb940382516af09",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "0abfbfe64c408c3ca4db5e3f2fb4e0c7272dab3c",
+   "license_file": "LICENSE",
+   "package_bytes": 445512,
+   "package_files": 77,
+   "package_paths": [
+    "bookleme"
+   ],
+   "pythonpath": ".",
+   "repo": "bookleme/bookleme",
+   "slug": "bookleme"
+  },
+  {
    "candidates_in_window": 5,
    "checked_at_commit": "4bf4816ab20852a333c72a535b8b8579b4043522",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -475,6 +1339,38 @@
    "slug": "bottle"
   },
   {
+   "candidates_in_window": 14,
+   "checked_at_commit": "705e727b8e95e7e97e358dcee72b38ef919b60a0",
+   "deps_source": "setup.py install_requires",
+   "license": "MIT",
+   "license_blob": "c98670d98baf2ea20282a402889d2be5624f4f60",
+   "license_file": "LICENSE",
+   "package_bytes": 158295,
+   "package_files": 1,
+   "package_paths": [
+    "configargparse.py"
+   ],
+   "pythonpath": ".",
+   "repo": "bw2/ConfigArgParse",
+   "slug": "configargparse"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "8202959f035a131d208b81ef1809e7c6347eee3c",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465",
+   "license_file": "LICENSE",
+   "package_bytes": 546411,
+   "package_files": 36,
+   "package_paths": [
+    "wasmtime"
+   ],
+   "pythonpath": ".",
+   "repo": "bytecodealliance/wasmtime-py",
+   "slug": "wasmtime-py"
+  },
+  {
    "candidates_in_window": 2,
    "checked_at_commit": "83ddc31179c79986b4844cec5e0ecee485aea69b",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -489,6 +1385,54 @@
    "pythonpath": ".",
    "repo": "cdgriffith/puremagic",
    "slug": "puremagic"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "1a8cd9f150b9bbb9a669a49b11869b5ce15e194d",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "4105eeaddd6d465737450cdfe14ffc4ac4aeab00",
+   "license_file": "LICENSE",
+   "package_bytes": 8500,
+   "package_files": 1,
+   "package_paths": [
+    "xvfbwrapper.py"
+   ],
+   "pythonpath": ".",
+   "repo": "cgoldberg/xvfbwrapper",
+   "slug": "xvfbwrapper"
+  },
+  {
+   "candidates_in_window": 11,
+   "checked_at_commit": "a4e1f097a5d54233692236c28735cd1aab91b31c",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 138042,
+   "package_files": 113,
+   "package_paths": [
+    "pyrival"
+   ],
+   "pythonpath": ".",
+   "repo": "cheran-senthil/PyRival",
+   "slug": "pyrival"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "a4c631cbd2ff67905728ba26a1cd4f3812bbb478",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "Apache-2.0",
+   "license_blob": "2fe769e60be71245373774e45f2322667133a013",
+   "license_file": "LICENSE",
+   "package_bytes": 279213,
+   "package_files": 67,
+   "package_paths": [
+    "httpdbg"
+   ],
+   "pythonpath": ".",
+   "repo": "cle-b/httpdbg",
+   "slug": "httpdbg"
   },
   {
    "candidates_in_window": 1,
@@ -508,6 +1452,54 @@
   },
   {
    "candidates_in_window": 1,
+   "checked_at_commit": "c689c2c9d98e9926ae3834ffc2db76f77ffe24fa",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 15028,
+   "package_files": 4,
+   "package_paths": [
+    "conventional_pre_commit"
+   ],
+   "pythonpath": ".",
+   "repo": "compilerla/conventional-pre-commit",
+   "slug": "conventional-pre-commit"
+  },
+  {
+   "candidates_in_window": 28,
+   "checked_at_commit": "9a55f97d7356509b7ffa6f8992847cb2429fe609",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "7297362a6092d7eb063ff04d53ce8854cae6e360",
+   "license_file": "LICENSE",
+   "package_bytes": 423824,
+   "package_files": 34,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "custom-components/pyscript",
+   "slug": "pyscript"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "a3b96e38c9491d08c10fe432cf994ea0ecb68cc3",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "9620846320262b090f19c946735c4db3b001c94a",
+   "license_file": "LICENSE",
+   "package_bytes": 398859,
+   "package_files": 107,
+   "package_paths": [
+    "cement"
+   ],
+   "pythonpath": ".",
+   "repo": "datafolklabs/cement",
+   "slug": "cement"
+  },
+  {
+   "candidates_in_window": 1,
    "checked_at_commit": "ba2e257fb082c7c611b162a70abb85933ef41b4b",
    "deps_source": "none declared",
    "license": "MIT",
@@ -521,6 +1513,38 @@
    "pythonpath": ".",
    "repo": "davidhalter/parso",
    "slug": "parso"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "cd649b14de1d346b1007133140bb906c3c0d54ad",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "6faa8803371d7eaab6951386bd16027407beb9c7",
+   "license_file": "LICENSE",
+   "package_bytes": 248037,
+   "package_files": 32,
+   "package_paths": [
+    "montydb"
+   ],
+   "pythonpath": ".",
+   "repo": "davidlatwe/montydb",
+   "slug": "montydb"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "b6fb3d8e49159572cbfb721a6c0126bd6c6438de",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "c1c10e83df3c9059d541d64f656bafc14d6e8325",
+   "license_file": "LICENSE",
+   "package_bytes": 83341,
+   "package_files": 25,
+   "package_paths": [
+    "oslash"
+   ],
+   "pythonpath": ".",
+   "repo": "dbrattli/OSlash",
+   "slug": "oslash"
   },
   {
    "candidates_in_window": 22,
@@ -539,7 +1563,87 @@
    "slug": "loguru"
   },
   {
-   "candidates_in_window": 17,
+   "candidates_in_window": 15,
+   "checked_at_commit": "c4e0ca5925f41f92e856e4fd587a1d3c4d0aab56",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "30340b503def0b5ccb571b26299c068584bc8735",
+   "license_file": "LICENSE.rst",
+   "package_bytes": 56520,
+   "package_files": 11,
+   "package_paths": [
+    "src/cacheout"
+   ],
+   "pythonpath": "src",
+   "repo": "dgilland/cacheout",
+   "slug": "cacheout"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "532438a8ed8ff4b29b2f7e961407fea4c1099e2f",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "f019664bc0c7844fe945b30d848e3d979307282c",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 60908,
+   "package_files": 1,
+   "package_paths": [
+    "xlsx2csv.py"
+   ],
+   "pythonpath": ".",
+   "repo": "dilshod/xlsx2csv",
+   "slug": "xlsx2csv"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "f9b3883496d5600d2aa49fe4f1420434dfe25f15",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "7cb2bc1c934a89129ad73a092318fd36a26f16ad",
+   "license_file": "LICENSE",
+   "package_bytes": 137620,
+   "package_files": 59,
+   "package_paths": [
+    "constance"
+   ],
+   "pythonpath": ".",
+   "repo": "django-commons/django-constance",
+   "slug": "django-constance"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "03dcd190a363be6e501b2819803e70495200551c",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "5f4f225dd282aa7e4361ec3c2750bbbaaed8ab1f",
+   "license_file": "LICENSE",
+   "package_bytes": 69236,
+   "package_files": 11,
+   "package_paths": [
+    "asgiref"
+   ],
+   "pythonpath": ".",
+   "repo": "django/asgiref",
+   "slug": "asgiref"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "9d333f26e3d12d89ebf2fb72a59a1e8a6894f235",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "45d63c0c48528a262726d7161dbb55aa7f780bf5",
+   "license_file": "LICENSE",
+   "package_bytes": 320496,
+   "package_files": 46,
+   "package_paths": [
+    "src/intent_cli"
+   ],
+   "pythonpath": "src",
+   "repo": "dozybot001/Intent",
+   "slug": "intent"
+  },
+  {
+   "candidates_in_window": 16,
    "checked_at_commit": "d574bb55269db3db64e6f225df4d094682298f15",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
    "license": "Apache-2.0",
@@ -553,6 +1657,69 @@
    "pythonpath": ".",
    "repo": "dpranke/pyjson5",
    "slug": "pyjson5"
+  },
+  {
+   "candidates_in_window": 9,
+   "checked_at_commit": "447177aad001525b5f0ac06dc7bbb44830093a81",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "e04f62c957afb213dab7b399c0155bde7a19fcbb",
+   "license_file": "LICENSE",
+   "package_bytes": 266878,
+   "package_files": 32,
+   "package_paths": [
+    "cloudpathlib"
+   ],
+   "pythonpath": ".",
+   "repo": "drivendataorg/cloudpathlib",
+   "slug": "cloudpathlib"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "8519525674c1606efdbc98f52ea23aa671f7cbb6",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "0d974ec16ce30056de5a2bd552f029bd2ae8a9e5",
+   "license_file": "LICENSE",
+   "package_bytes": 1463667,
+   "package_files": 127,
+   "package_paths": [
+    "src/data",
+    "src/datamodules",
+    "src/datasets",
+    "src/dependencies",
+    "src/loader",
+    "src/loss",
+    "src/metrics",
+    "src/models",
+    "src/nn",
+    "src/optim",
+    "src/transforms",
+    "src/utils",
+    "src/visualization",
+    "src/debug.py",
+    "src/eval.py",
+    "src/train.py"
+   ],
+   "pythonpath": "src",
+   "repo": "drprojects/superpoint_transformer",
+   "slug": "superpoint-transformer"
+  },
+  {
+   "candidates_in_window": 31,
+   "checked_at_commit": "be692a495ac347634fef9334502477c93f2ba86e",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "97449a91f890a9a75fd96d5978f5dde094e28686",
+   "license_file": "LICENSE",
+   "package_bytes": 462552,
+   "package_files": 39,
+   "package_paths": [
+    "backend"
+   ],
+   "pythonpath": ".",
+   "repo": "duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer",
+   "slug": "comfyui-minimaxh3-prompt-writer"
   },
   {
    "candidates_in_window": 28,
@@ -571,6 +1738,22 @@
    "slug": "dynaconf"
   },
   {
+   "candidates_in_window": 13,
+   "checked_at_commit": "d329e81d25e2d33f0fbd1f95ef24d72949e7d102",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "bf677d6a51729f77f7dd1f1448e055b3814e745a",
+   "license_file": "LICENSE",
+   "package_bytes": 182774,
+   "package_files": 27,
+   "package_paths": [
+    "streamable"
+   ],
+   "pythonpath": ".",
+   "repo": "ebonnal/streamable",
+   "slug": "streamable"
+  },
+  {
    "candidates_in_window": 24,
    "checked_at_commit": "007de341a1f71c0e40be7ffb17f7f223c176598b",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -587,6 +1770,22 @@
    "slug": "nodeenv"
   },
   {
+   "candidates_in_window": 17,
+   "checked_at_commit": "d7fd6ce39697d6b7f1c2aa777eb3d732e3908be4",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "a05729079e1aaa9728b266d7d4827b714e2f982c",
+   "license_file": "LICENSE",
+   "package_bytes": 154948,
+   "package_files": 4,
+   "package_paths": [
+    "cbh"
+   ],
+   "pythonpath": ".",
+   "repo": "elementalsouls/Claude-BugHunter",
+   "slug": "claude-bughunter"
+  },
+  {
    "candidates_in_window": 20,
    "checked_at_commit": "c1f7fe5a5902d8d1d23bb9151f50712e885fd50e",
    "deps_source": "none declared",
@@ -601,6 +1800,86 @@
    "pythonpath": ".",
    "repo": "eliben/pycparser",
    "slug": "pycparser"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "915126ddb01dc1d590afd189376b99f924bd0826",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "4ee3c32f58dbdad8a353ee924adc848cbd8fe48c",
+   "license_file": "LICENSE",
+   "package_bytes": 27398,
+   "package_files": 6,
+   "package_paths": [
+    "conllu"
+   ],
+   "pythonpath": ".",
+   "repo": "EmilStenstrom/conllu",
+   "slug": "conllu"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "6ee7ce0b05ece0c96dc1652894d4711be735ea3f",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "ba49ed6a36ed67ba4381c446a94d44c2be6a9ab4",
+   "license_file": "LICENSE",
+   "package_bytes": 563530,
+   "package_files": 36,
+   "package_paths": [
+    "src/xdoctest"
+   ],
+   "pythonpath": "src",
+   "repo": "Erotemic/xdoctest",
+   "slug": "xdoctest"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "e7e26f1145ffcc09448b478a5a7334681f8252bb",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "b4163ca4cf9cc20311a5698d6696e7a27e9913a4",
+   "license_file": "LICENSE",
+   "package_bytes": 51969,
+   "package_files": 12,
+   "package_paths": [
+    "src/whitenoise"
+   ],
+   "pythonpath": "src",
+   "repo": "evansd/whitenoise",
+   "slug": "whitenoise"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "d48410996f656da2cd1cbdf6fb78ba1025810f83",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "88935db065b7f3fe03d244f6aa852a4d1f72fbc4",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 45597,
+   "package_files": 36,
+   "package_paths": [
+    "extra_settings"
+   ],
+   "pythonpath": ".",
+   "repo": "fabiocaccamo/django-extra-settings",
+   "slug": "django-extra-settings"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "c1284a4086f038ef9d47853678810f8c88fa675c",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "37231e7e011ae5c975c1f2eb3953a6cb0b42e827",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 50365,
+   "package_files": 15,
+   "package_paths": [
+    "treenode"
+   ],
+   "pythonpath": ".",
+   "repo": "fabiocaccamo/django-treenode",
+   "slug": "django-treenode"
   },
   {
    "candidates_in_window": 4,
@@ -635,6 +1914,54 @@
    "slug": "falcon"
   },
   {
+   "candidates_in_window": 44,
+   "checked_at_commit": "5279b503bcc4cc25132e91538605e113cf1b195c",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "8496f3bbeae10e9f69f4db940768fb7364a9d649",
+   "license_file": "LICENSE",
+   "package_bytes": 733471,
+   "package_files": 85,
+   "package_paths": [
+    "src/termaid"
+   ],
+   "pythonpath": "src",
+   "repo": "fasouto/termaid",
+   "slug": "termaid"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "fabc14c2fe287ef09c554837a98d99246022d5ff",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "9e380df0335940b23bae05f2a6d0594f26703352",
+   "license_file": "LICENSE",
+   "package_bytes": 302399,
+   "package_files": 48,
+   "package_paths": [
+    "fastavro"
+   ],
+   "pythonpath": ".",
+   "repo": "fastavro/fastavro",
+   "slug": "fastavro"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "edde2eed370e50c0bbc56295439c29262b2c0296",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "424b1e2bd324b166acb06886f630bbbdb3f6465a",
+   "license_file": "LICENSE",
+   "package_bytes": 82594,
+   "package_files": 13,
+   "package_paths": [
+    "tree_queries"
+   ],
+   "pythonpath": ".",
+   "repo": "feincms/django-tree-queries",
+   "slug": "django-tree-queries"
+  },
+  {
    "candidates_in_window": 33,
    "checked_at_commit": "ec5d8173f740b37941818df13727db9d64ef498d",
    "deps_source": "none declared",
@@ -649,6 +1976,150 @@
    "pythonpath": ".",
    "repo": "fgmacedo/python-statemachine",
    "slug": "python-statemachine"
+  },
+  {
+   "candidates_in_window": 15,
+   "checked_at_commit": "9414b2d758ca6b78e3c5372b426e1964da65d445",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 821504,
+   "package_files": 133,
+   "package_paths": [
+    "teamshifts"
+   ],
+   "pythonpath": ".",
+   "repo": "fossasia/eventyay-teamshifts",
+   "slug": "eventyay-teamshifts"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "3cbeac25a1db81a865f9b4a136b7ba009765d76b",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 206839,
+   "package_files": 23,
+   "package_paths": [
+    "veditor"
+   ],
+   "pythonpath": ".",
+   "repo": "fossasia/eventyay-veditor",
+   "slug": "eventyay-veditor"
+  },
+  {
+   "candidates_in_window": 11,
+   "checked_at_commit": "67b4a4f0231fe1375b7b5aa9b12e60c086d7ecd3",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "2f83f8729cb22406c5f12a9dbd02556643a5879e",
+   "license_file": "LICENSE",
+   "package_bytes": 148925,
+   "package_files": 25,
+   "package_paths": [
+    "marko"
+   ],
+   "pythonpath": ".",
+   "repo": "frostming/marko",
+   "slug": "marko"
+  },
+  {
+   "candidates_in_window": 47,
+   "checked_at_commit": "2414885269ee53c4d9457a66efee49bd1380292a",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "dc159d9b5625ecb29266bd3bead45f796e535f67",
+   "license_file": "LICENSE",
+   "package_bytes": 606080,
+   "package_files": 51,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "FutureTense/keymaster",
+   "slug": "keymaster"
+  },
+  {
+   "candidates_in_window": 60,
+   "checked_at_commit": "83eb32ef8758d5f89bdc7237b7513e40cadd1409",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 359853,
+   "package_files": 29,
+   "package_paths": [
+    "subcmds"
+   ],
+   "pythonpath": ".",
+   "repo": "GerritCodeReview/git-repo",
+   "slug": "git-repo"
+  },
+  {
+   "candidates_in_window": 43,
+   "checked_at_commit": "175c85312dd0e7f98a2a707b22510c5c97be015d",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "dd335da9b048bf4d67abff1bc2d3c6c2caa75be9",
+   "license_file": "LICENSE",
+   "package_bytes": 714714,
+   "package_files": 27,
+   "package_paths": [
+    "snap7"
+   ],
+   "pythonpath": ".",
+   "repo": "gijzelaerr/python-snap7",
+   "slug": "python-snap7"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "6868817518876de8fd170c6a8354daca273b6191",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 527360,
+   "package_files": 39,
+   "package_paths": [
+    "harness2"
+   ],
+   "pythonpath": ".",
+   "repo": "google-research/harness2",
+   "slug": "harness2"
+  },
+  {
+   "candidates_in_window": 16,
+   "checked_at_commit": "2cbb9081ec313b39fbe71026357e8f80558ae5db",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "7a4a3ea2424c09fbe48d455aed1eaa94d9124835",
+   "license_file": "LICENSE",
+   "package_bytes": 259660,
+   "package_files": 14,
+   "package_paths": [
+    "budoux"
+   ],
+   "pythonpath": ".",
+   "repo": "google/budoux",
+   "slug": "budoux"
+  },
+  {
+   "candidates_in_window": 9,
+   "checked_at_commit": "7e4ed596442867fc961c0788e7cac5bc8d091da9",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "57bc88a15a0ee8266c259b2667e64608d3f7e292",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 96564,
+   "package_files": 5,
+   "package_paths": [
+    "textfsm"
+   ],
+   "pythonpath": ".",
+   "repo": "google/textfsm",
+   "slug": "textfsm"
   },
   {
    "candidates_in_window": 57,
@@ -667,6 +2138,22 @@
    "slug": "watchdog"
   },
   {
+   "candidates_in_window": 20,
+   "checked_at_commit": "71835a81186ff45c1f335d26d4c15fb262cbd1a1",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-2-Clause",
+   "license_blob": "58dfb5c737e2cc50f53356e226fe1355f3559532",
+   "license_file": "LICENSE",
+   "package_bytes": 345728,
+   "package_files": 15,
+   "package_paths": [
+    "src/wrapt"
+   ],
+   "pythonpath": "src",
+   "repo": "GrahamDumpleton/wrapt",
+   "slug": "wrapt"
+  },
+  {
    "candidates_in_window": 74,
    "checked_at_commit": "cc9f4a4d618b851fe75b1a265d8ccf1b23d1812f",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -681,6 +2168,102 @@
    "pythonpath": "src",
    "repo": "graphql-python/graphql-core",
    "slug": "graphql-core"
+  },
+  {
+   "candidates_in_window": 16,
+   "checked_at_commit": "3425c08341f03002863526d4394052dd41c78b9d",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "a9a448206a7aed797d711f0d3a1611e04d2378b5",
+   "license_file": "LICENSE",
+   "package_bytes": 820693,
+   "package_files": 33,
+   "package_paths": [
+    "src/auto_usb_map.py",
+    "src/bridge.py",
+    "src/build_history.py",
+    "src/build_runner.py",
+    "src/compat.py",
+    "src/config_editor.py",
+    "src/config_gen.py",
+    "src/discord_prompt.py",
+    "src/dualboot.py",
+    "src/efi_check.py",
+    "src/efi_doctor.py",
+    "src/efi_health.py",
+    "src/hackmate.py",
+    "src/hackmate_core.py",
+    "src/hackmate_core_notice.py",
+    "src/hackmate_gui.py",
+    "src/hardware.py",
+    "src/hwdb_submit.py",
+    "src/i18n.py",
+    "src/kexts.py",
+    "src/log_checker.py",
+    "src/oc_log.py",
+    "src/ocvalidate.py",
+    "src/partutil.py",
+    "src/pci_disable.py",
+    "src/pci_ids.py",
+    "src/project_stats.py",
+    "src/rationale.py",
+    "src/recovery.py",
+    "src/smbios.py",
+    "src/ssdt.py",
+    "src/updater.py",
+    "src/virtualbox_media.py"
+   ],
+   "pythonpath": "src",
+   "repo": "hackmatelabs/hackmate",
+   "slug": "hackmate"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "51e4ae52b552d7e7fdd4383bc7377e421ea19967",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "4761ec15a6b9b09ff054b3af3862dc81a4d05ae7",
+   "license_file": "LICENSE",
+   "package_bytes": 98277,
+   "package_files": 5,
+   "package_paths": [
+    "statem"
+   ],
+   "pythonpath": ".",
+   "repo": "henryqin1997/statem",
+   "slug": "statem"
+  },
+  {
+   "candidates_in_window": 8,
+   "checked_at_commit": "64e7aef6adfc98b39331e48301117ecdeece0d77",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "10240b59567ecdfe064c5ffe9f0ed1130c5675ac",
+   "license_file": "LICENSE",
+   "package_bytes": 549344,
+   "package_files": 48,
+   "package_paths": [
+    "src/autoswarm"
+   ],
+   "pythonpath": "src",
+   "repo": "HKUDS/AutoSwarm",
+   "slug": "autoswarm"
+  },
+  {
+   "candidates_in_window": 32,
+   "checked_at_commit": "5902aeb846aaac02f161425ed08ecfd55e5dc226",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "1d77bbf99f3a4b9e4b38e7a75c368c84514fcce1",
+   "license_file": "LICENSE",
+   "package_bytes": 99822,
+   "package_files": 12,
+   "package_paths": [
+    "fastjsonschema"
+   ],
+   "pythonpath": ".",
+   "repo": "horejsek/python-fastjsonschema",
+   "slug": "python-fastjsonschema"
   },
   {
    "candidates_in_window": 2,
@@ -715,6 +2298,38 @@
    "slug": "structlog"
   },
   {
+   "candidates_in_window": 1,
+   "checked_at_commit": "20e59a86459ed951e8af902148aed4a524048331",
+   "deps_source": "none declared",
+   "license": "BSD-2-Clause",
+   "license_blob": "f919d2acc000ab5ac18cdc6dfc40800cbc83bebd",
+   "license_file": "LICENSE",
+   "package_bytes": 3594,
+   "package_files": 4,
+   "package_paths": [
+    "xxhash"
+   ],
+   "pythonpath": ".",
+   "repo": "ifduyue/python-xxhash",
+   "slug": "python-xxhash"
+  },
+  {
+   "candidates_in_window": 18,
+   "checked_at_commit": "ac7162b3bcc4134b803560157c8971437af71c57",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "9209ef53cf20eece9fe07c6620a49317ff930b22",
+   "license_file": "LICENSE",
+   "package_bytes": 654739,
+   "package_files": 63,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "iMicknl/ha-nest-protect",
+   "slug": "ha-nest-protect"
+  },
+  {
    "candidates_in_window": 6,
    "checked_at_commit": "a576f243ec6c7be0ac3d00b3ba294408a84b068e",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -731,7 +2346,23 @@
    "slug": "traitlets"
   },
   {
-   "candidates_in_window": 13,
+   "candidates_in_window": 1,
+   "checked_at_commit": "3d2b21fccc9d444a02dec57a6ad8e4dc3ca7a133",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 22915,
+   "package_files": 2,
+   "package_paths": [
+    "src/inject"
+   ],
+   "pythonpath": "src",
+   "repo": "ivankorobkov/python-inject",
+   "slug": "python-inject"
+  },
+  {
+   "candidates_in_window": 10,
    "checked_at_commit": "0b45fe26ec06006533c4b038fe239a01957e9d71",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
    "license": "MIT",
@@ -827,6 +2458,102 @@
    "slug": "python-jsonpath"
   },
   {
+   "candidates_in_window": 1,
+   "checked_at_commit": "1f221e14b1e477e2d4e63a301af1999ef0fa2ee4",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "2af4ac3ae3f7c585bcc08f96abdbff0df8032ce3",
+   "license_file": "LICENSE",
+   "package_bytes": 189454,
+   "package_files": 1,
+   "package_paths": [
+    "grok-keysmith.py"
+   ],
+   "pythonpath": ".",
+   "repo": "Jia-Ethan/grok-keysmith",
+   "slug": "grok-keysmith"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "1dcc9ff1dd6795c8026cd2c2cc93650234279a9e",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "2e405d27573526bbc878bbe4f0552862a73ffc86",
+   "license_file": "LICENSE",
+   "package_bytes": 351095,
+   "package_files": 30,
+   "package_paths": [
+    "src/membridge"
+   ],
+   "pythonpath": "src",
+   "repo": "jiabaobei/memory-bridge",
+   "slug": "memory-bridge"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "21f61ced93e0180145e24705c8b79b98b4a23844",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "856f025de66e8e81ceacad90db78278382242e6f",
+   "license_file": "LICENSE",
+   "package_bytes": 267414,
+   "package_files": 93,
+   "package_paths": [
+    "tryalgo"
+   ],
+   "pythonpath": ".",
+   "repo": "jilljenn/tryalgo",
+   "slug": "tryalgo"
+  },
+  {
+   "candidates_in_window": 13,
+   "checked_at_commit": "9e0a78522a9e2664e79271f3524174f4d4c7b44b",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "1d7302bf83b056e8bb3f53437ada712f2e94e9c2",
+   "license_file": "LICENSE",
+   "package_bytes": 89062,
+   "package_files": 1,
+   "package_paths": [
+    "threadpoolctl.py"
+   ],
+   "pythonpath": ".",
+   "repo": "joblib/threadpoolctl",
+   "slug": "threadpoolctl"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "be0fe256bc44666ff3996cb300d188d33e99ee8b",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 63819,
+   "package_files": 15,
+   "package_paths": [
+    "src/pykka"
+   ],
+   "pythonpath": "src",
+   "repo": "jodal/pykka",
+   "slug": "pykka"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "ec365d31d6f583bc5686b7a814b17a8c10e651a2",
+   "deps_source": "setup.py install_requires",
+   "license": "BSD-3-Clause",
+   "license_blob": "cf6cec2c7f1bc7d8e704cdb1e8e33b291eb2f0e9",
+   "license_file": "LICENSE",
+   "package_bytes": 297491,
+   "package_files": 40,
+   "package_paths": [
+    "pyinstrument"
+   ],
+   "pythonpath": ".",
+   "repo": "joerick/pyinstrument",
+   "slug": "pyinstrument"
+  },
+  {
    "candidates_in_window": 16,
    "checked_at_commit": "0d231bfe088fc9af9a102ad04533daa50cbb2ac5",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -859,6 +2586,22 @@
    "slug": "wcwidth"
   },
   {
+   "candidates_in_window": 13,
+   "checked_at_commit": "a8449ec8f5612d9d36ddd1077bc1a03d33cf5d9d",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 319998,
+   "package_files": 25,
+   "package_paths": [
+    "src/jsonpath_ng"
+   ],
+   "pythonpath": "src",
+   "repo": "jsonpath-ng/jsonpath-ng",
+   "slug": "jsonpath-ng"
+  },
+  {
    "candidates_in_window": 23,
    "checked_at_commit": "16f4e6f27b0ad0282e98e1ef4edae097dfd65e4c",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -873,6 +2616,38 @@
    "pythonpath": ".",
    "repo": "jsonpickle/jsonpickle",
    "slug": "jsonpickle"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "391bade118d433e9090e73453c19c1c6a5c1e628",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "1528bc22c5a4d968af2ad4da5058afaad0ffe527",
+   "license_file": "LICENSE",
+   "package_bytes": 513240,
+   "package_files": 29,
+   "package_paths": [
+    "src/ssh_audit"
+   ],
+   "pythonpath": "src",
+   "repo": "jtesta/ssh-audit",
+   "slug": "ssh-audit"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "501e07ff3a6fc539cc443c4ff319797034dffc34",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "97bbcff0ceb9f1f6749d65eca2dfa8613a1046eb",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 22791,
+   "package_files": 1,
+   "package_paths": [
+    "git_archive_all.py"
+   ],
+   "pythonpath": ".",
+   "repo": "Kentzo/git-archive-all",
+   "slug": "git-archive-all"
   },
   {
    "candidates_in_window": 3,
@@ -908,6 +2683,22 @@
    "slug": "python-multipart"
   },
   {
+   "candidates_in_window": 10,
+   "checked_at_commit": "5790733d7a260d16d34bf45b6e659c9441e5effb",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "7bd1060915f549d9bb004c01df7162f4eb448cb1",
+   "license_file": "LICENSE",
+   "package_bytes": 222604,
+   "package_files": 59,
+   "package_paths": [
+    "cashews"
+   ],
+   "pythonpath": ".",
+   "repo": "Krukov/cashews",
+   "slug": "cashews"
+  },
+  {
    "candidates_in_window": 11,
    "checked_at_commit": "70200c75a1905f2dd7568ff49859f3de54e406d1",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -924,7 +2715,23 @@
    "slug": "lark"
   },
   {
-   "candidates_in_window": 45,
+   "candidates_in_window": 99,
+   "checked_at_commit": "f134ee1c6c6d1bd8a9a6a17a2170559955b068ca",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "c7361d9744e08a8bce480dff932e0239a17265a0",
+   "license_file": "LICENSE",
+   "package_bytes": 627805,
+   "package_files": 46,
+   "package_paths": [
+    "src/claude_statusbar"
+   ],
+   "pythonpath": "src",
+   "repo": "leeguooooo/claude-code-usage-bar",
+   "slug": "claude-code-usage-bar"
+  },
+  {
+   "candidates_in_window": 44,
    "checked_at_commit": "f7ec702edfc1ad5579a76f881238841af266d93c",
    "deps_source": "pyproject.toml [project].dependencies",
    "license": "BSD-3-Clause",
@@ -938,6 +2745,22 @@
    "pythonpath": "src",
    "repo": "lepture/mistune",
    "slug": "mistune"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "f74d9a0c2943ab7814d59bd389859fff62eab95b",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "84549d353064a8dd4e1172fa59e6eb93d67f3ad8",
+   "license_file": "LICENSE",
+   "package_bytes": 22753,
+   "package_files": 7,
+   "package_paths": [
+    "src/pylibmc"
+   ],
+   "pythonpath": "src",
+   "repo": "lericson/pylibmc",
+   "slug": "pylibmc"
   },
   {
    "candidates_in_window": 1,
@@ -956,6 +2779,38 @@
    "slug": "uncertainties"
   },
   {
+   "candidates_in_window": 2,
+   "checked_at_commit": "dbfffdb808519f9a171a2054c043dbe2fd78c2d2",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "0860d963aeaa2893ed47711f7c185398b8513af0",
+   "license_file": "LICENSE",
+   "package_bytes": 558600,
+   "package_files": 18,
+   "package_paths": [
+    "mpyc"
+   ],
+   "pythonpath": ".",
+   "repo": "lschoe/mpyc",
+   "slug": "mpyc"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "b870b7007cd9a27c09c564831e317110e6a03d3a",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "dad61dea43633d3afed0822a0ad557ea6607ad94",
+   "license_file": "LICENSE",
+   "package_bytes": 1033816,
+   "package_files": 61,
+   "package_paths": [
+    "phoneuse"
+   ],
+   "pythonpath": ".",
+   "repo": "lxe/phoneuse",
+   "slug": "phoneuse"
+  },
+  {
    "candidates_in_window": 29,
    "checked_at_commit": "d31d821d56c8f7756af9c30a864077f2e5855321",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -970,6 +2825,54 @@
    "pythonpath": ".",
    "repo": "mahmoud/boltons",
    "slug": "boltons"
+  },
+  {
+   "candidates_in_window": 61,
+   "checked_at_commit": "27a20f73a6c05d4910f9f4e412aad3235bc465f6",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "9c43a360883dec4b3eea052d08b58fdf70cfbe21",
+   "license_file": "LICENSE",
+   "package_bytes": 181771,
+   "package_files": 23,
+   "package_paths": [
+    "src/json_repair"
+   ],
+   "pythonpath": "src",
+   "repo": "mangiucugna/json_repair",
+   "slug": "json-repair"
+  },
+  {
+   "candidates_in_window": 18,
+   "checked_at_commit": "1cbbf03eb2f187359b68d9c26ed9b8572ea3c5f6",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "842d938c31dfbaf54640855f1768bcbafd88da8f",
+   "license_file": "LICENSE",
+   "package_bytes": 110340,
+   "package_files": 37,
+   "package_paths": [
+    "sorl"
+   ],
+   "pythonpath": ".",
+   "repo": "mariocesar/sorl-thumbnail",
+   "slug": "sorl-thumbnail"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "fc6d6f4b52b91e11f7606c1567b0f26b9fe76103",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "f77a496c14795a0b380799b26601b425443ad1bc",
+   "license_file": "LICENSE",
+   "package_bytes": 1350158,
+   "package_files": 80,
+   "package_paths": [
+    "core"
+   ],
+   "pythonpath": ".",
+   "repo": "mars-tw/anti-gambling-trader-tw",
+   "slug": "anti-gambling-trader-tw"
   },
   {
    "candidates_in_window": 14,
@@ -1004,7 +2907,55 @@
    "slug": "xmltodict"
   },
   {
-   "candidates_in_window": 14,
+   "candidates_in_window": 3,
+   "checked_at_commit": "72e5fdedcfb760088fa5342bfa895cfcebe55356",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "ba5a523fc96f751be555da8e4921d90904837b34",
+   "license_file": "COPYING",
+   "package_bytes": 160017,
+   "package_files": 8,
+   "package_paths": [
+    "src/bytecode"
+   ],
+   "pythonpath": "src",
+   "repo": "MatthieuDartiailh/bytecode",
+   "slug": "bytecode"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "e1ac4a70a45cae02459fbc55774d913cec44bcc1",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "c1078b2e9e2b1c9178792e4247ebf5cbbea45e73",
+   "license_file": "LICENSE",
+   "package_bytes": 761481,
+   "package_files": 59,
+   "package_paths": [
+    "src/attachments"
+   ],
+   "pythonpath": "src",
+   "repo": "MaximeRivest/attachments",
+   "slug": "attachments"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "8cfb33ee9e67a54385069eed9121f0c64995732f",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 55441,
+   "package_files": 9,
+   "package_paths": [
+    "maxminddb"
+   ],
+   "pythonpath": ".",
+   "repo": "maxmind/MaxMind-DB-Reader-python",
+   "slug": "maxmind-db-reader-python"
+  },
+  {
+   "candidates_in_window": 12,
    "checked_at_commit": "4e4c24f479152eb74c1cf0d4e00139dd5d6dc0ac",
    "deps_source": "pyproject.toml [project].dependencies",
    "license": "MIT",
@@ -1018,6 +2969,103 @@
    "pythonpath": ".",
    "repo": "mdomke/python-ulid",
    "slug": "python-ulid"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "c2a475c4a62893680331a8dfbbb26a4a8c12d602",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "9ada9e88fc1445be2af210974d129ef8ba1a8905",
+   "license_file": "LICENSE.md",
+   "package_bytes": 133864,
+   "package_files": 15,
+   "package_paths": [
+    "nix_fast_build"
+   ],
+   "pythonpath": ".",
+   "repo": "Mic92/nix-fast-build",
+   "slug": "nix-fast-build"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "cb0c970d92f22038b8edc90e043aa2eaf82a60cd",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "aeca749afaee54ca4b1cd1461ff032a37107fb69",
+   "license_file": "LICENSE.md",
+   "package_bytes": 136828,
+   "package_files": 25,
+   "package_paths": [
+    "nixpkgs_review"
+   ],
+   "pythonpath": ".",
+   "repo": "Mic92/nixpkgs-review",
+   "slug": "nixpkgs-review"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "d5d6cc834b5e7de7dc175a53c93d627c6875c04d",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "8bc93eed4a75e0843e0194c56f0c923249c55c1c",
+   "license_file": "LICENSE",
+   "package_bytes": 1708800,
+   "package_files": 87,
+   "package_paths": [
+    "src/backend",
+    "src/mcp_server"
+   ],
+   "pythonpath": "src",
+   "repo": "microsoft/Multi-Agent-Custom-Automation-Engine-Solution-Accelerator",
+   "slug": "multi-agent-custom-automation-engine-solution-accelerator"
+  },
+  {
+   "candidates_in_window": 68,
+   "checked_at_commit": "7993da53b42288263e2837c96707a2fc30f90066",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "9003ea9e9eace590d66dfa2941266e463d75606c",
+   "license_file": "LICENSE",
+   "package_bytes": 914335,
+   "package_files": 67,
+   "package_paths": [
+    "tokeneconomizer"
+   ],
+   "pythonpath": ".",
+   "repo": "microsoft/TokenEconomizer",
+   "slug": "tokeneconomizer"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "1a8130b8808f13d6f3e10fed1ad7bbed0ce237f1",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "ba45cea8c0b465748c03c02b12d2f7e8137283d6",
+   "license_file": "LICENSE",
+   "package_bytes": 135110,
+   "package_files": 16,
+   "package_paths": [
+    "src/microdot"
+   ],
+   "pythonpath": "src",
+   "repo": "miguelgrinberg/microdot",
+   "slug": "microdot"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "e7deb82149bcb6d8a12992c3419f6660517aa3bc",
+   "deps_source": "none declared",
+   "license": "BSD-3-Clause",
+   "license_blob": "62ef15de94317761b284441a11bd7b43a420ba90",
+   "license_file": "LICENSE",
+   "package_bytes": 538044,
+   "package_files": 35,
+   "package_paths": [
+    "mitogen"
+   ],
+   "pythonpath": ".",
+   "repo": "mitogen-hq/mitogen",
+   "slug": "mitogen"
   },
   {
    "candidates_in_window": 15,
@@ -1036,6 +3084,22 @@
    "slug": "mistletoe"
   },
   {
+   "candidates_in_window": 43,
+   "checked_at_commit": "77001c96f9507be0f4d009b83210a384a5e08bda",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "3d48435454b105021b4f777c11b6b07d8d2ffea3",
+   "license_file": "LICENSE",
+   "package_bytes": 1222732,
+   "package_files": 129,
+   "package_paths": [
+    "src/mcp"
+   ],
+   "pythonpath": "src",
+   "repo": "modelcontextprotocol/python-sdk",
+   "slug": "python-sdk"
+  },
+  {
    "candidates_in_window": 25,
    "checked_at_commit": "73b4b905e7f8333c5bb3247a3a7dd48a0a3c3a03",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -1050,6 +3114,39 @@
    "pythonpath": ".",
    "repo": "more-itertools/more-itertools",
    "slug": "more-itertools"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "f71befbba7cb7444c08a05272d4de3ad1255f9d1",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "8dada3edaf50dbc082c9a125058f25def75e625a",
+   "license_file": "LICENSE",
+   "package_bytes": 5863,
+   "package_files": 4,
+   "package_paths": [
+    "sseclient"
+   ],
+   "pythonpath": ".",
+   "repo": "mpetazzoni/sseclient",
+   "slug": "sseclient"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "f56717fd94a145d0714b48d9c38d8abf5a096cb1",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "fa9876f344509ef0c34481adbb2f45345c19330b",
+   "license_file": "LICENSE.rst",
+   "package_bytes": 930617,
+   "package_files": 89,
+   "package_paths": [
+    "src/mpi4py",
+    "src/_mpi_dll_path.py"
+   ],
+   "pythonpath": "src",
+   "repo": "mpi4py/mpi4py",
+   "slug": "mpi4py"
   },
   {
    "candidates_in_window": 4,
@@ -1068,6 +3165,22 @@
    "slug": "msgpack-python"
   },
   {
+   "candidates_in_window": 19,
+   "checked_at_commit": "45b54247816cfd75056ede07795637eb93b0c6d0",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "9aae71ed462e08e3e0d955063e7d6679fd38207e",
+   "license_file": "LICENSE",
+   "package_bytes": 972656,
+   "package_files": 22,
+   "package_paths": [
+    "src/msgspec"
+   ],
+   "pythonpath": "src",
+   "repo": "msgspec/msgspec",
+   "slug": "msgspec"
+  },
+  {
    "candidates_in_window": 11,
    "checked_at_commit": "811910ccf6eeb84a76bf5fdd8ce36800737edf22",
    "deps_source": "none declared",
@@ -1082,6 +3195,23 @@
    "pythonpath": ".",
    "repo": "msiemens/tinydb",
    "slug": "tinydb"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "55ce179670a1b31e6895404911a02c006b1af414",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "6c1ecf40edaae7af12b54616ef0e127d018c66fe",
+   "license_file": "LICENSE",
+   "package_bytes": 624235,
+   "package_files": 37,
+   "package_paths": [
+    "src/itables",
+    "src/itables_for_dash"
+   ],
+   "pythonpath": "src",
+   "repo": "mwouts/itables",
+   "slug": "itables"
   },
   {
    "candidates_in_window": 80,
@@ -1100,6 +3230,22 @@
    "slug": "coveragepy"
   },
   {
+   "candidates_in_window": 1,
+   "checked_at_commit": "8c67582e4153e1b2bd5fcd66251e5e1913257013",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "a16c46afd83dfa1a2cc097902b3fb4871cfadfb0",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 67273,
+   "package_files": 23,
+   "package_paths": [
+    "src/scriv"
+   ],
+   "pythonpath": "src",
+   "repo": "nedbat/scriv",
+   "slug": "scriv"
+  },
+  {
    "candidates_in_window": 10,
    "checked_at_commit": "8f9d741a4652c4b7bb34033cfefa6ce562b856d8",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -1114,6 +3260,54 @@
    "pythonpath": ".",
    "repo": "neogeny/TatSu",
    "slug": "tatsu"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "b2a8deaef4f4e22ae3307ff2621ce49b8c5ce089",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "e19745350e416591930aef761f1a9a8642383362",
+   "license_file": "LICENSE",
+   "package_bytes": 365190,
+   "package_files": 50,
+   "package_paths": [
+    "ddns"
+   ],
+   "pythonpath": ".",
+   "repo": "NewFuture/DDNS",
+   "slug": "ddns"
+  },
+  {
+   "candidates_in_window": 11,
+   "checked_at_commit": "3fd29baab47a0ef25d7bbcca87417747988066b6",
+   "deps_source": "none declared",
+   "license": "BSD-2-Clause",
+   "license_blob": "90eaf67e3489741ca5d093f43675aae792d0beb0",
+   "license_file": "LICENSE",
+   "package_bytes": 35564,
+   "package_files": 10,
+   "package_paths": [
+    "src/pythonjsonlogger"
+   ],
+   "pythonpath": "src",
+   "repo": "nhairs/python-json-logger",
+   "slug": "python-json-logger"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "56cc3d0c0b3cc906dd8771b98181524b82781049",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "001a3281169d6ade30cd1a44544029254ba490a8",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 176631,
+   "package_files": 23,
+   "package_paths": [
+    "pycute"
+   ],
+   "pythonpath": ".",
+   "repo": "NVlabs/CuTe",
+   "slug": "cute"
   },
   {
    "candidates_in_window": 9,
@@ -1133,6 +3327,22 @@
   },
   {
    "candidates_in_window": 15,
+   "checked_at_commit": "a0494c81de682fc4449743265e412f0461f501e3",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "0875822b3559d402b36f100d0e3068f0deaa925a",
+   "license_file": "LICENSE.md",
+   "package_bytes": 128252,
+   "package_files": 36,
+   "package_paths": [
+    "wyoming"
+   ],
+   "pythonpath": ".",
+   "repo": "OHF-Voice/wyoming",
+   "slug": "wyoming"
+  },
+  {
+   "candidates_in_window": 15,
    "checked_at_commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
    "deps_source": "none declared",
    "license": "BSD-3-Clause",
@@ -1146,6 +3356,134 @@
    "pythonpath": "src",
    "repo": "pallets/click",
    "slug": "click"
+  },
+  {
+   "candidates_in_window": 56,
+   "checked_at_commit": "c04638d3eea4e091f36d09b4955ef00f4b0bf223",
+   "deps_source": "setup.py install_requires",
+   "license": "MIT",
+   "license_blob": "d12c994c0d2e473357d6f34c91a670e03378947f",
+   "license_file": "LICENSE",
+   "package_bytes": 1590610,
+   "package_files": 61,
+   "package_paths": [
+    "patroni"
+   ],
+   "pythonpath": ".",
+   "repo": "patroni/patroni",
+   "slug": "patroni"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "722a97148b6d56204a369840e460aee848964335",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "0f76182ae5b128cbbf872be4bb314086f2ab73cc",
+   "license_file": "LICENSE",
+   "package_bytes": 133901,
+   "package_files": 44,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "petretiandrea/home-assistant-tapo-p100",
+   "slug": "home-assistant-tapo-p100"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "d2ace87ca497517b73ffa2c88a50896f65a2b17a",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "17e521082f88f9da67508493fb262798146eadf4",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 56238,
+   "package_files": 41,
+   "package_paths": [
+    "pgvector"
+   ],
+   "pythonpath": ".",
+   "repo": "pgvector/pgvector-python",
+   "slug": "pgvector-python"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "f5096606b10eb757d03467944bccd82f8aba385f",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "4eb6ede56ee2d34e9be743aff48f35477c28bad0",
+   "license_file": "LICENSE",
+   "package_bytes": 346455,
+   "package_files": 18,
+   "package_paths": [
+    "src/phone_harness"
+   ],
+   "pythonpath": "src",
+   "repo": "phone-harness/phone-harness",
+   "slug": "phone-harness"
+  },
+  {
+   "candidates_in_window": 11,
+   "checked_at_commit": "8455e34cc1fbc47862931fe4f41d9dfa12ab15c0",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "59e9450ac6b01be8ffe208ac5acc7f10d92e4575",
+   "license_file": "LICENSE",
+   "package_bytes": 948308,
+   "package_files": 32,
+   "package_paths": [
+    "pika"
+   ],
+   "pythonpath": ".",
+   "repo": "pika/pika",
+   "slug": "pika"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "118ec138293e2aecfdbd5c25a2cc6c5d30ae6da2",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "5e41b0482f6379076fd9be9bbd899c951eefc25c",
+   "license_file": "LICENSE",
+   "package_bytes": 1074334,
+   "package_files": 50,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "pippyn/Home-Assistant-Sensor-Afvalbeheer",
+   "slug": "home-assistant-sensor-afvalbeheer"
+  },
+  {
+   "candidates_in_window": 26,
+   "checked_at_commit": "62951c95acd3472017be802051368309c1e774d2",
+   "deps_source": "none declared",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 201475,
+   "package_files": 31,
+   "package_paths": [
+    "prometheus_client"
+   ],
+   "pythonpath": ".",
+   "repo": "prometheus/client_python",
+   "slug": "client-python"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "a5fd672d13073a63089d35fcb6923b15a0be1e83",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "4635d957b93ee4d249fe632323b8578a76ca04b1",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 46693,
+   "package_files": 11,
+   "package_paths": [
+    "proxmoxer"
+   ],
+   "pythonpath": ".",
+   "repo": "proxmoxer/proxmoxer",
+   "slug": "proxmoxer"
   },
   {
    "candidates_in_window": 262,
@@ -1178,6 +3516,22 @@
    "pythonpath": ".",
    "repo": "pyasn1/pyasn1",
    "slug": "pyasn1"
+  },
+  {
+   "candidates_in_window": 20,
+   "checked_at_commit": "05dea90afd94a17e9ee7c0c60f2496a80524e5cc",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "BSD-3-Clause",
+   "license_blob": "9db1661e7d701c7fd262ed77efc2acc3831e41a2",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 628561,
+   "package_files": 171,
+   "package_paths": [
+    "av"
+   ],
+   "pythonpath": ".",
+   "repo": "PyAV-Org/PyAV",
+   "slug": "pyav"
   },
   {
    "candidates_in_window": 1,
@@ -1277,6 +3631,22 @@
    "slug": "attrs"
   },
   {
+   "candidates_in_window": 25,
+   "checked_at_commit": "3a7d23988dc35bba80f0ab75517f3150020530ad",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "96f467d27dc84909918ef70976c8f1207130ee12",
+   "license_file": "LICENSE",
+   "package_bytes": 515684,
+   "package_files": 30,
+   "package_paths": [
+    "babel"
+   ],
+   "pythonpath": ".",
+   "repo": "python-babel/babel",
+   "slug": "babel"
+  },
+  {
    "candidates_in_window": 1,
    "checked_at_commit": "b902ba0990ffa1046dd094f08fe7c51438a0913a",
    "deps_source": "none declared",
@@ -1339,6 +3709,22 @@
    "pythonpath": ".",
    "repo": "Python-Markdown/markdown",
    "slug": "markdown"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "30df50748e7cf52195cf2f22262b432e6320fe21",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "50b623f8dd6888773b9c6ac3dd0832d48f020b2d",
+   "license_file": "LICENSE",
+   "package_bytes": 238500,
+   "package_files": 75,
+   "package_paths": [
+    "src/cleo"
+   ],
+   "pythonpath": "src",
+   "repo": "python-poetry/cleo",
+   "slug": "cleo"
   },
   {
    "candidates_in_window": 36,
@@ -1421,6 +3807,54 @@
    "slug": "websockets"
   },
   {
+   "candidates_in_window": 13,
+   "checked_at_commit": "490e86cd149d4893e21c5b8f5877adb4acf0797e",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "6c73b16ceb61bbd19c24ee70684bf28092517c9e",
+   "license_file": "LICENSE",
+   "package_bytes": 43371,
+   "package_files": 2,
+   "package_paths": [
+    "parse"
+   ],
+   "pythonpath": ".",
+   "repo": "r1chardj0n3s/parse",
+   "slug": "parse"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "9eda587d993b86f04ba2433d4e07ddcb1a2b851a",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "42c23b2103346d5439dd72582ed6d4a0d8d7b27b",
+   "license_file": "LICENSE",
+   "package_bytes": 927206,
+   "package_files": 79,
+   "package_paths": [
+    "src/rapidfuzz"
+   ],
+   "pythonpath": "src",
+   "repo": "rapidfuzz/RapidFuzz",
+   "slug": "rapidfuzz"
+  },
+  {
+   "candidates_in_window": 9,
+   "checked_at_commit": "c3d7a54216499a0233774dfa467bd5699dcf1881",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "808ea43fbe15cb013d813bf6676fd9a596115049",
+   "license_file": "LICENSE",
+   "package_bytes": 374900,
+   "package_files": 97,
+   "package_paths": [
+    "src/dishka"
+   ],
+   "pythonpath": "src",
+   "repo": "reagento/dishka",
+   "slug": "dishka"
+  },
+  {
    "candidates_in_window": 16,
    "checked_at_commit": "55c89edbead05bce8c8d1be9c0a1c1b25b8211ce",
    "deps_source": "pyproject.toml [project].dependencies",
@@ -1435,6 +3869,54 @@
    "pythonpath": ".",
    "repo": "rthalley/dnspython",
    "slug": "dnspython"
+  },
+  {
+   "candidates_in_window": 13,
+   "checked_at_commit": "379f61144bd7a3351819b828194ec91d86e2bb6d",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "82585264b891df63670694fb26cc4b21e6cac1bd",
+   "license_file": "LICENSE",
+   "package_bytes": 728661,
+   "package_files": 28,
+   "package_paths": [
+    "evoontology"
+   ],
+   "pythonpath": ".",
+   "repo": "ruc-datalab/EvoOntology",
+   "slug": "evoontology"
+  },
+  {
+   "candidates_in_window": 51,
+   "checked_at_commit": "9fcdedd269461ed6f1405ac27f81bf76a0d72487",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "40b9e51452a580fcbe1a87fcdb94aa64e556329e",
+   "license_file": "LICENSE",
+   "package_bytes": 378442,
+   "package_files": 36,
+   "package_paths": [
+    "src/rsrc"
+   ],
+   "pythonpath": "src",
+   "repo": "SamuelZ12/research-sources",
+   "slug": "research-sources"
+  },
+  {
+   "candidates_in_window": 25,
+   "checked_at_commit": "31f8b7ee4cb7892bc175c260418baad6bccc1ca6",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 1300962,
+   "package_files": 161,
+   "package_paths": [
+    "magi_compiler"
+   ],
+   "pythonpath": ".",
+   "repo": "SandAI-org/MagiCompiler",
+   "slug": "magicompiler"
   },
   {
    "candidates_in_window": 14,
@@ -1469,6 +3951,150 @@
    "slug": "elementpath"
   },
   {
+   "candidates_in_window": 30,
+   "checked_at_commit": "f69c50710c49e1a09babb3ea47f14f01b56629c7",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "a63845785107694933187387a5e1f55e10c1fd06",
+   "license_file": "LICENSE",
+   "package_bytes": 1681085,
+   "package_files": 123,
+   "package_paths": [
+    "slack_sdk"
+   ],
+   "pythonpath": ".",
+   "repo": "slackapi/python-slack-sdk",
+   "slug": "python-slack-sdk"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "8152b9b3b5d6476ce30596f7809e73fb322d573c",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE",
+   "package_bytes": 247245,
+   "package_files": 14,
+   "package_paths": [
+    "src/pytak"
+   ],
+   "pythonpath": "src",
+   "repo": "snstac/pytak",
+   "slug": "pytak"
+  },
+  {
+   "candidates_in_window": 16,
+   "checked_at_commit": "9d6d66cea8785f685ca69c708967a2ac04dae68a",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "072eff1abdb9ad83653c23f9c6031a322362d36f",
+   "license_file": "LICENSE",
+   "package_bytes": 446632,
+   "package_files": 35,
+   "package_paths": [
+    "pyModbusTCP"
+   ],
+   "pythonpath": ".",
+   "repo": "sourceperl/pyModbusTCP",
+   "slug": "pymodbustcp"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "18df6ad067738cb1dd86a93a17d415fb47fb1b66",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 291289,
+   "package_files": 12,
+   "package_paths": [
+    "src/mailparser"
+   ],
+   "pythonpath": "src",
+   "repo": "SpamScope/mail-parser",
+   "slug": "mail-parser"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "cacb543eabeb09f5a43a48cc764001294e3903b6",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "1a84d21fe1b25262a0cd11b0a1d1941f251c0697",
+   "license_file": "LICENSE",
+   "package_bytes": 411233,
+   "package_files": 33,
+   "package_paths": [
+    "nirimod"
+   ],
+   "pythonpath": ".",
+   "repo": "srinivasr/nirimod",
+   "slug": "nirimod"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "74fada6e753812060708a8928069461d5c367609",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "a774d452d5722d8ea776988b5361ffa2842ba7a5",
+   "license_file": "LICENSE",
+   "package_bytes": 252384,
+   "package_files": 17,
+   "package_paths": [
+    "benchmarking"
+   ],
+   "pythonpath": ".",
+   "repo": "stephenschoettler/hermes-lcm",
+   "slug": "hermes-lcm"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "e5041894cfc96f9ccbc324698819d75235b5872d",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "c0e2313b1099d37e9f780e579623ee2c3a782c04",
+   "license_file": "LICENSE",
+   "package_bytes": 282732,
+   "package_files": 17,
+   "package_paths": [
+    "src/pyads"
+   ],
+   "pythonpath": "src",
+   "repo": "stlehmann/pyads",
+   "slug": "pyads"
+  },
+  {
+   "candidates_in_window": 10,
+   "checked_at_commit": "e063fb92c9fe8fdc90216f6b64c02a5a4cbd80cc",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "7a33dbb0dc29058145b8d1a072a42f94b30220fc",
+   "license_file": "LICENSE",
+   "package_bytes": 206475,
+   "package_files": 20,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "suaveolent/ha-hoymiles-wifi",
+   "slug": "ha-hoymiles-wifi"
+  },
+  {
+   "candidates_in_window": 22,
+   "checked_at_commit": "addacc6b4c8a061c9b314961cf7124d3e9be0bef",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "6f8b43526730fa6539555d890fb128854a8967b7",
+   "license_file": "LICENSE",
+   "package_bytes": 1792767,
+   "package_files": 75,
+   "package_paths": [
+    "custom_components"
+   ],
+   "pythonpath": ".",
+   "repo": "SukramJ/homematicip_local",
+   "slug": "homematicip-local"
+  },
+  {
    "candidates_in_window": 11,
    "checked_at_commit": "a876c7e1cf11e7c746e91fce4632ebfa93865428",
    "deps_source": "none declared",
@@ -1483,6 +4109,38 @@
    "pythonpath": ".",
    "repo": "Suor/funcy",
    "slug": "funcy"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "5f951838eaea4466d078571cc548ac51d5ed2341",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "b1c8fb04886c62d0a5a74cce8a5f841d9d5049a2",
+   "license_file": "LICENSE",
+   "package_bytes": 282541,
+   "package_files": 132,
+   "package_paths": [
+    "plextraktsync"
+   ],
+   "pythonpath": ".",
+   "repo": "Taxel/PlexTraktSync",
+   "slug": "plextraktsync"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "c1546560f852e1bbc8ad75f806947e65a5db79e9",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "5fe8908edde6507838f413d2b2d21d074bbc1efb",
+   "license_file": "LICENSE",
+   "package_bytes": 917572,
+   "package_files": 147,
+   "package_paths": [
+    "xsdata"
+   ],
+   "pythonpath": ".",
+   "repo": "tefra/xsdata",
+   "slug": "xsdata"
   },
   {
    "candidates_in_window": 12,
@@ -1501,6 +4159,54 @@
    "slug": "python-dotenv"
   },
   {
+   "candidates_in_window": 2,
+   "checked_at_commit": "13af670957c9511163246ce6383a93e05617ba58",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "Apache-2.0",
+   "license_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+   "license_file": "LICENSE",
+   "package_bytes": 70056,
+   "package_files": 3,
+   "package_paths": [
+    "things"
+   ],
+   "pythonpath": ".",
+   "repo": "thingsapi/things.py",
+   "slug": "things-py"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "d8a39a93397b174399a934abc901352434e0ccfd",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "f8766fb28b91b47c6d37617100e44995baf9c4ce",
+   "license_file": "LICENSE",
+   "package_bytes": 5624,
+   "package_files": 1,
+   "package_paths": [
+    "git_savvy.py"
+   ],
+   "pythonpath": ".",
+   "repo": "timbrel/GitSavvy",
+   "slug": "gitsavvy"
+  },
+  {
+   "candidates_in_window": 3,
+   "checked_at_commit": "6371ae8bc2f9fed19aeb51a8e09d920e8bb86ce5",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "dc62e8914ee19ff65069d6ea4e3ab175bff9af05",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 146579,
+   "package_files": 23,
+   "package_paths": [
+    "pysubs2"
+   ],
+   "pythonpath": ".",
+   "repo": "tkarabela/pysubs2",
+   "slug": "pysubs2"
+  },
+  {
    "candidates_in_window": 16,
    "checked_at_commit": "f281fbf9b3d403586327ef559dba546b114bda2d",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -1515,6 +4221,38 @@
    "pythonpath": "src",
    "repo": "tkem/cachetools",
    "slug": "cachetools"
+  },
+  {
+   "candidates_in_window": 24,
+   "checked_at_commit": "6c926515c41a38de70edecfe8de62f984eb024da",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "57a6968ae039da40b44105b435fb76c35998b8a1",
+   "license_file": "LICENSE",
+   "package_bytes": 759267,
+   "package_files": 33,
+   "package_paths": [
+    "src/libtmux"
+   ],
+   "pythonpath": "src",
+   "repo": "tmux-python/libtmux",
+   "slug": "libtmux"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "72d4f6769ecca876ddf7f806d3b255300a7d9838",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "90e40d425f906ed29eeb5f4f739ef38e5fe4201f",
+   "license_file": "LICENSE.txt",
+   "package_bytes": 131359,
+   "package_files": 6,
+   "package_paths": [
+    "rtree"
+   ],
+   "pythonpath": ".",
+   "repo": "Toblerity/rtree",
+   "slug": "rtree"
   },
   {
    "candidates_in_window": 186,
@@ -1533,7 +4271,7 @@
    "slug": "filelock"
   },
   {
-   "candidates_in_window": 108,
+   "candidates_in_window": 104,
    "checked_at_commit": "be1e4a74ce91e2f2ea01b9e7e9196db2b17daf21",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
    "license": "MIT",
@@ -1565,6 +4303,38 @@
    "slug": "python-markdown2"
   },
   {
+   "candidates_in_window": 1,
+   "checked_at_commit": "1de7d016ac3b813a5ae63c3d204604b91a49f0c9",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "bfe48d81ebb3b4d814ac4f3ec2866b9b64b91689",
+   "license_file": "LICENSE",
+   "package_bytes": 154483,
+   "package_files": 31,
+   "package_paths": [
+    "secure"
+   ],
+   "pythonpath": ".",
+   "repo": "TypeError/secure",
+   "slug": "secure"
+  },
+  {
+   "candidates_in_window": 7,
+   "checked_at_commit": "9c4fd68fc69649a9ba9dc72d3b1511707d98d7d3",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "92fa0b65c2c63609f558536279d737f4ebe38d0a",
+   "license_file": "LICENSE.md",
+   "package_bytes": 885223,
+   "package_files": 31,
+   "package_paths": [
+    "pyrtl"
+   ],
+   "pythonpath": ".",
+   "repo": "UCSBarchlab/PyRTL",
+   "slug": "pyrtl"
+  },
+  {
    "candidates_in_window": 24,
    "checked_at_commit": "3db5970fcc56666ed5e7d450816ece9cce55589f",
    "deps_source": "pyproject.toml [project] (no dependencies key)",
@@ -1579,6 +4349,54 @@
    "pythonpath": "src",
    "repo": "urllib3/urllib3",
    "slug": "urllib3"
+  },
+  {
+   "candidates_in_window": 96,
+   "checked_at_commit": "b4af10bce50fdbcc996e02a7e86c6b3c39e0a6d2",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "b000bdffeaa2b2576273fbf2c9b848b34859ceae",
+   "license_file": "LICENSE.md",
+   "package_bytes": 293040,
+   "package_files": 24,
+   "package_paths": [
+    "book_to_skill"
+   ],
+   "pythonpath": ".",
+   "repo": "virgiliojr94/book-to-skill",
+   "slug": "book-to-skill"
+  },
+  {
+   "candidates_in_window": 38,
+   "checked_at_commit": "b35a4635207dc8a422d170ee03f028a701e6a00d",
+   "deps_source": "none declared",
+   "license": "MIT",
+   "license_blob": "2605254a8861c08d7a77813101e41de912959f2f",
+   "license_file": "LICENSE",
+   "package_bytes": 670112,
+   "package_files": 48,
+   "package_paths": [
+    "git_machete"
+   ],
+   "pythonpath": ".",
+   "repo": "VirtusLab/git-machete",
+   "slug": "git-machete"
+  },
+  {
+   "candidates_in_window": 22,
+   "checked_at_commit": "94be7d95d35fddba9e17b6aa78278fce51fa7237",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "ad9c2c328f212893491bbbf8718374a9597bfff1",
+   "license_file": "LICENSE",
+   "package_bytes": 149164,
+   "package_files": 26,
+   "package_paths": [
+    "pyrate_limiter"
+   ],
+   "pythonpath": ".",
+   "repo": "vutran1710/PyrateLimiter",
+   "slug": "pyratelimiter"
   },
   {
    "candidates_in_window": 2,
@@ -1597,6 +4415,70 @@
    "slug": "asn1crypto"
   },
   {
+   "candidates_in_window": 2,
+   "checked_at_commit": "240f572bcdc914d849580923b4d90dfc62c653d5",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "96ad233f2c2be9d517c75828fe78a4f76638bea9",
+   "license_file": "LICENSE",
+   "package_bytes": 34644,
+   "package_files": 31,
+   "package_paths": [
+    "django_test_migrations"
+   ],
+   "pythonpath": ".",
+   "repo": "wemake-services/django-test-migrations",
+   "slug": "django-test-migrations"
+  },
+  {
+   "candidates_in_window": 4,
+   "checked_at_commit": "f4a5f731f4743479e81315ec54f50b7f55a87f5f",
+   "deps_source": "pyproject.toml [project] (no dependencies key)",
+   "license": "MIT",
+   "license_blob": "92decfff30012e0451e90705f1130826be664335",
+   "license_file": "LICENCE",
+   "package_bytes": 390586,
+   "package_files": 19,
+   "package_paths": [
+    "barcode"
+   ],
+   "pythonpath": ".",
+   "repo": "WhyNotHugo/python-barcode",
+   "slug": "python-barcode"
+  },
+  {
+   "candidates_in_window": 2,
+   "checked_at_commit": "1d60c06364b12ceb249fee4acc273ef2b9eac641",
+   "deps_source": "setup.py install_requires",
+   "license": "MIT",
+   "license_blob": "ccf8430562465db2df5aba0d11e162ddf6ddd690",
+   "license_file": "LICENSE",
+   "package_bytes": 94620,
+   "package_files": 12,
+   "package_paths": [
+    "gmqtt"
+   ],
+   "pythonpath": ".",
+   "repo": "wialon/gmqtt",
+   "slug": "gmqtt"
+  },
+  {
+   "candidates_in_window": 5,
+   "checked_at_commit": "0aa10b36b9b8a597bb09168095516947a6b746c3",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "32dc81a82fbe7d665b08fa9ff2ff9da0a7ab23e4",
+   "license_file": "LICENSE",
+   "package_bytes": 306774,
+   "package_files": 33,
+   "package_paths": [
+    "src/drawpyo"
+   ],
+   "pythonpath": "src",
+   "repo": "XMCesari/drawpyo",
+   "slug": "drawpyo"
+  },
+  {
    "candidates_in_window": 1,
    "checked_at_commit": "29d7735966c3dbb9043bb3975a372d12f3e2fe75",
    "deps_source": "none declared",
@@ -1611,6 +4493,70 @@
    "pythonpath": "lib",
    "repo": "yaml/pyyaml",
    "slug": "pyyaml"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "e1a668d2ae2d19f8c628ad437b7a4223b3c24b94",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "6a8bf1b567e114084ea921a87ef50c0f382de852",
+   "license_file": "LICENSE",
+   "package_bytes": 161872,
+   "package_files": 22,
+   "package_paths": [
+    "src/xtf"
+   ],
+   "pythonpath": "src",
+   "repo": "ythx-101/x-tweet-fetcher",
+   "slug": "x-tweet-fetcher"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "1043d5b115521f8a5e4078b9ecf3a9e194c8dab1",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "BSD-3-Clause",
+   "license_blob": "f7072d1c994fbb6eb8a48365be0d583cb02a03e9",
+   "license_file": "LICENSE.md",
+   "package_bytes": 440467,
+   "package_files": 86,
+   "package_paths": [
+    "zmq"
+   ],
+   "pythonpath": ".",
+   "repo": "zeromq/pyzmq",
+   "slug": "pyzmq"
+  },
+  {
+   "candidates_in_window": 1,
+   "checked_at_commit": "d20114067281038e5c5fb8de71d30a609d3cb7f9",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "7e4e55e37d39df71fd0c8063f88d28ad5a1419ba",
+   "license_file": "LICENSE",
+   "package_bytes": 230683,
+   "package_files": 65,
+   "package_paths": [
+    "throttled"
+   ],
+   "pythonpath": ".",
+   "repo": "ZhuoZhuoCrayon/throttled-py",
+   "slug": "throttled-py"
+  },
+  {
+   "candidates_in_window": 6,
+   "checked_at_commit": "0352e33ea97a09d7f985ea7ac3fea3a70a5cd12d",
+   "deps_source": "pyproject.toml [project].dependencies",
+   "license": "MIT",
+   "license_blob": "f91bbc8524d1ce8c164fe548ced8968e5d7d09d3",
+   "license_file": "LICENSE",
+   "package_bytes": 398711,
+   "package_files": 43,
+   "package_paths": [
+    "radar"
+   ],
+   "pythonpath": ".",
+   "repo": "zhuyansen/new-term-radar",
+   "slug": "new-term-radar"
   }
  ],
  "rules": "license file at the screened commit is MIT/BSD-2-Clause/BSD-3-Clause/Apache-2.0/ISC; no runtime dependency on CPython 3.12 Linux; package tree <= 1.9 MB and <= 300 files; >= 1 candidate fix commit in the window. mint re-checks the license file at every fix commit.",
