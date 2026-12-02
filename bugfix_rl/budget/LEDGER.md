@@ -2,21 +2,20 @@
 
 Log every paid action here **before** it starts: a row in the spend log, with its cap and stop mechanism. Update the row when it ends, with the spend read from the provider's own dashboard, not from an estimate. The participant fills in the credit totals; agents never guess them.
 
-## Rule: caps from the owner (2026-12-01)
+## Rule: caps from the owner (2026-12-02, replaces 2026-12-01)
 
-GPU credits for the whole competition total about **$450**. This project (post-training) takes about 65% of them, **$290**. Inside that, **the smoke run plus arms A and B must cost at most $250**, which leaves **about $40 in reserve** for the CP1 and CP3 evals. Everything billed to the credits counts: GPU, Modal container CPU/memory, and Modal sandboxes. White Circle calls are on White Circle credits: counted here, not in the $250.
+The owner waived the earlier "credits only, 65% of about $450" rule (2026-12-02) and authorized personal funding on top of the partner credits. **Post-training (smoke, arms A, B and C, CP1 and CP3 evals) costs at most $1,200 in total** (PREREG A6.4). Everything billed counts: GPU, Modal container CPU/memory, and Modal sandboxes. White Circle calls are on White Circle credits: counted here, not in the $1,200.
 
-A launch does not start if spent + running + the launch's high estimate (ESTIMATES.md) would cross a cap. It goes to the owner first. The CP2 step count follows the budget guard (PLAN.md section 4a), using the smoke's measured cost.
+A launch does not start if spent + running + the launch's high estimate (ESTIMATES.md) would cross the cap or its provider's pool. It goes to the owner first. The CP2 step count follows A6.4's guard, using the smoke's measured step time and spend. Every paid job keeps a per-job max life and a dead-man watcher (below).
 
 | Quantity | Value |
 |---|---|
-| Total GPU credits (competition) | Modal $200 + Hugging Face 150 credits ($150) + NVIDIA $100 (Brev, from Thursday) ≈ $450 |
-| This project's cap (65%) | **$290** |
-| Smoke + arm A + arm B cap | **$250** |
-| Reserve (CP1 and CP3 evals, overruns) | about $40 |
+| Partner credits | Modal $200 + Hugging Face 150 credits ($150) + NVIDIA $100 (Brev, from Thursday) = $450 |
+| Personal headroom (owner) | $750 |
+| Post-training hard cap | **$1,200** |
 | Spent to date | $0 |
 | Committed (running jobs × their high estimate) | $0 |
-| Headroom against $250 | $250 |
+| Headroom against $1,200 | $1,200 |
 
 ## Per provider
 
