@@ -105,7 +105,7 @@ def interpreted_kernel_mismatches() -> list[str]:
         results = (got.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad if trained else None)
         # bf16 inputs are rounded before the kernel sees them: hold that case to a bf16 eager run instead.
         if dtype == torch.bfloat16:
-            bf16_leaves = [t.clone().requires_grad_() for t in inputs]
+            bf16_leaves = [t.detach().clone().requires_grad_() for t in inputs]
             bf16_out = _eager(*bf16_leaves)
             bf16_out.backward(dout.float())
             reference = (bf16_out.detach(), *(leaf.grad for leaf in bf16_leaves))
@@ -115,16 +115,20 @@ def interpreted_kernel_mismatches() -> list[str]:
         for name, value, expected in zip(("out", "dblocks", "dpartial", "dqueries"), results, reference, strict=True):
             if value is None:
                 continue
-            # A stack with no finished block has an empty blocks gradient: its shape is all there is to hold.
-            if expected.numel() == 0:
-                if value.shape != expected.shape:
-                    found.append(
-                        f"{name} at {finished} blocks: shape {tuple(value.shape)}, not {tuple(expected.shape)}"
-                    )
+            where = f"{name} at {finished} blocks, {n_queries} queries, {dtype}"
+            # A stack with no finished block has an empty blocks gradient, which autograd may leave unset on the
+            # reference side: its shape is all there is to hold.
+            if expected is None or expected.numel() == 0 or value.numel() == 0:
+                if value.numel() != 0 or (expected is not None and value.shape != expected.shape):
+                    shape = None if expected is None else tuple(expected.shape)
+                    found.append(f"{where}: shape {tuple(value.shape)}, reference {shape}")
                 continue
-            gap = ((value.double() - expected.double()).abs().max() / expected.double().abs().max()).item()
+            error = (value.double() - expected.double()).abs().max().item()
+            peak = expected.double().abs().max().item()
+            # An all-zero reference (a one-row stack's query gradient) is held absolutely: there is no peak to scale by.
+            gap = error / peak if peak else error
             if not gap <= bound:
-                found.append(f"{name} at {finished} blocks, {n_queries} queries, {dtype}: {gap:.2e} over {bound:.1e}")
+                found.append(f"{where}: {gap:.2e} over {bound:.1e}")
     return found
 
 
