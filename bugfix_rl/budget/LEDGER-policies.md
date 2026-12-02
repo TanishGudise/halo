@@ -17,3 +17,4 @@ That is about 310 of 400. Development sets 1 (152 + 1) and 2 (92 + 1) are option
 | 2026-12-02 10:34 UTC | score.py run data/episodes.jsonl ids=pilot.json | 10 | 11 | 11 |
 | 2026-12-02 10:34 UTC | score.py run data/episodes.jsonl ids=pilot.json | 10 | 11 | 22 |
 | 2026-12-02 10:40 UTC | score.py run data/episodes.jsonl ids=probe1.json | 1 | 2 | 24 |
+| 2026-12-02 12:41 UTC | score.py run data/episodes.jsonl ids=probe1.json | 1 | 2 | 26 |
