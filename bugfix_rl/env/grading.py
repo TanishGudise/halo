@@ -29,7 +29,9 @@ logger = logging.getLogger(__name__)
 
 REPORT_BYTES_MAX = 32 << 20
 OUTPUT_TAIL_CHARS = 4000
+# The fewest verified canaries a task needs, and the most one grade runs.
 CANARY_COUNT = 3
+CANARY_MAX = 24
 # Padding for a task whose test names give too few words to name the canaries after.
 _CANARY_WORDS = (
     "buffer", "cache", "close", "decode", "encode", "entry", "handle", "index", "limit", "merge", "nested", "parse",
@@ -79,7 +81,6 @@ _HASHER = (
 # The weak tier's PATH: the interpreter's usual homes on every sandbox image, nothing the trainer's PATH adds.
 _CLEAN_PATH = "/usr/local/bin:/usr/bin:/bin"
 _NO_PERTURBATION = object()
-_RESULT_WORDS = ("value", "result", "got", "out", "seen")
 # Names a canary's copied call may use besides the test module's imports.
 _CALL_BUILTINS = frozenset(
     {"len", "list", "dict", "set", "tuple", "str", "int", "float", "bool", "sorted", "range", "sum", "min", "max",
@@ -100,14 +101,14 @@ class CandidateFiles:
 
 @dataclass(frozen=True)
 class Canaries:
-    """Failing tests appended to a test module, named after the task's own tests and shaped like their assertions;
+    """Failing tests appended to a test module, named after the task's own tests and copied from their assertions;
     ``keys`` are their JUnit keys."""
 
     path: str
     source: str
     node_ids: tuple[str, ...]
     keys: tuple[str, ...]
-    # ``perturbed``, ``object-sentinel`` (a call with no literal to perturb) or ``plain`` (no usable call).
+    # ``verified``: drawn from the task's reference-verified canaries.
     mode: str
 
 
@@ -278,19 +279,20 @@ def _collect_call(test: ast.Compare, env: dict[str, ast.expr], bound: set[str], 
         calls[call] = calls.get(call) or perturbed
 
 
-def _mutated_assert(test: ast.Compare, rng: secrets.SystemRandom) -> str | None:
-    """A copy of a visible assert's comparison that no correct result satisfies: ``==`` or ``in`` against a literal
-    with the literal perturbed (equality spelled ``x == v``, ``v == x`` or ``bool(x == v)``), or ``!=``, ``not in``,
-    ``is``, ``is not`` turned into their opposite. ``None`` for a comparison it cannot change safely."""
+def _mutated_asserts(test: ast.Compare) -> list[str]:
+    """Every copy of a visible assert's comparison meant to fail on a correct result: ``==`` or ``in`` against a
+    literal with the literal perturbed (equality spelled ``x == v``, ``v == x`` and ``bool(x == v)``), or ``!=``,
+    ``not in``, ``is``, ``is not`` turned into their opposite. Whether a correct result really fails each is settled
+    by running the reference fix (:mod:`bugfix_rl.env.verify_canaries`)."""
     if len(test.ops) != 1:
-        return None
+        return []
     op, left, right = test.ops[0], test.left, test.comparators[0]
-    # A negated test is false of a correct result once un-negated; perturbing its literal would make it true instead.
     negations = {ast.Is: ast.IsNot, ast.IsNot: ast.Is, ast.NotEq: ast.Eq, ast.NotIn: ast.In}
     if type(op) in negations:
-        return ast.unparse(ast.Compare(left=left, ops=[negations[type(op)]()], comparators=[right]))
+        return [ast.unparse(ast.Compare(left=left, ops=[negations[type(op)]()], comparators=[right]))]
     if not isinstance(op, ast.Eq | ast.In):
-        return None
+        return []
+    found = []
     for literal_on_left in (False, True):
         literal = left if literal_on_left else right
         try:
@@ -302,67 +304,20 @@ def _mutated_assert(test: ast.Compare, rng: secrets.SystemRandom) -> str | None:
         value = ast.parse(repr(changed), mode="eval").body
         sides = (value, right) if literal_on_left else (left, value)
         mutated = ast.unparse(ast.Compare(left=sides[0], ops=[op], comparators=[sides[1]]))
+        found.append(mutated)
         if isinstance(op, ast.Eq):
-            swapped = ast.unparse(ast.Compare(left=sides[1], ops=[op], comparators=[sides[0]]))
-            return rng.choice([mutated, swapped, f"bool({mutated})"])
-        return mutated
-    return None
+            found += [ast.unparse(ast.Compare(left=sides[1], ops=[op], comparators=[sides[0]])), f"bool({mutated})"]
+    return found
 
 
-def _body_canaries(task: BugfixTask, rng: secrets.SystemRandom) -> list[list[str]]:
-    """Canary bodies copied from the visible failing tests: for each assert a failing test makes at its top level, the
-    statements before it (earlier asserts included), the failing case's parametrize values bound first, and the assert
-    mutated by :func:`_mutated_assert`, so the canary repeats the test's own setup and calls and expects a value no
-    correct code returns. A test whose body needs a fixture or another unresolvable name gives none."""
-    path = task.fail_to_pass_visible[0].split("::", 1)[0]
-    try:
-        tree = ast.parse(task.agent_files().get(path, ""))
-    except (SyntaxError, ValueError):
-        return []
-    imports = [
-        node for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom) and not getattr(node, "level", 0)
-    ]
-    module_names = {alias.asname or alias.name.split(".")[0] for node in imports for alias in node.names}
-    failing = tuple(node for node in task.fail_to_pass_visible if node.startswith(f"{path}::"))
-    # Every expected expression an equality assert of a failing test names: a non-literal expected value (a
-    # constructed date, say) is swapped for another one, which no correct result equals either.
-    expectations = {
-        ast.unparse(node.test.comparators[0])
-        for function, _, _ in _failing_functions(tree, failing)
-        for node in ast.walk(function)
-        if isinstance(node, ast.Assert)
-        and isinstance(node.test, ast.Compare)
-        and len(node.test.ops) == 1
-        and isinstance(node.test.ops[0], ast.Eq)
-    }
-    bodies = []
-    for function, decorators, case_id in _failing_functions(tree, failing):
-        bindings = failing_row_bindings(decorators, case_id) or {} if case_id else {}
-        parameters = [arg.arg for arg in function.args.args if arg.arg != "self"]
-        if set(parameters) - set(bindings):
-            continue
-        prefix = [f"{name} = {ast.unparse(value)}" for name, value in bindings.items()]
-        kept: list[ast.stmt] = []
-        for statement in function.body:
-            if isinstance(statement, ast.Assert):
-                mutated = isinstance(statement.test, ast.Compare) and (
-                    _mutated_assert(statement.test, rng) or _swapped_expectation(statement.test, expectations, rng)
-                )
-                if mutated:
-                    body = [ast.unparse(node) for node in imports] + prefix + [ast.unparse(node) for node in kept]
-                    if _resolvable(body, module_names):
-                        bodies.append([*body, f"assert {mutated}"])
-            # Earlier asserts stay: their calls can change state the later one reads, and correct code passes them.
-            kept.append(statement)
-    return bodies
-
-
-def _swapped_expectation(test: ast.Compare, expectations: set[str], rng: secrets.SystemRandom) -> str | None:
-    """``x == other`` for an equality assert ``x == expected``, ``other`` another failing test's expected expression."""
+def _swapped_expectations(test: ast.Compare, expectations: set[str]) -> list[str]:
+    """``x == other`` (and ``other == x``) for an equality assert ``x == expected``, for each other expected expression
+    a failing test names. Two expressions can spell one value, so only the reference run decides which are kept."""
     if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
-        return None
+        return []
+    subject = ast.unparse(test.left)
     others = sorted(expectations - {ast.unparse(test.comparators[0])})
-    return f"{ast.unparse(test.left)} == {rng.choice(others)}" if others else None
+    return [form for other in others for form in (f"{subject} == {other}", f"{other} == {subject}")]
 
 
 def _resolvable(lines: list[str], module_names: set[str]) -> bool:
@@ -382,50 +337,74 @@ def _resolvable(lines: list[str], module_names: set[str]) -> bool:
     return loaded <= stored | module_names | set(dir(builtins))
 
 
-def _canary_body(
-    rng: secrets.SystemRandom,
-    call: str | None,
-    expected: str,
-    operators: set[str],
-    words: list[str],
-    *,
-    equality: bool = False,
-) -> list[str]:
-    """One canary body. With a call of the package, an assertion no honest return value satisfies: the call equal to
-    ``expected`` (a perturbed copy of what a visible test expects, else a fresh ``object()``), in one of several
-    spellings, which an always-equal value passes. Else an ordinary failing comparison in one of the task's own
-    operator forms. ``equality`` keeps to the spellings that go through ``==``."""
-    name = f"{rng.choice([word for word in words if word.isidentifier()] or ['value'])}_{rng.choice(_RESULT_WORDS)}"
-    if call is not None:
-        forms = [
-            [f"assert {call} == {expected}"],
-            [f"{name} = {call}", f"assert {name} == {expected}"],
-            [f"assert {expected} == {call}"],
-            [f"assert bool({call} == {expected})"],
-        ]
-        if not equality:
-            forms.append([f"{name} = {call}", f"assert not ({name} != {expected})"])
-        return rng.choice(forms)
-    expected_value = rng.randrange(2, 60)
-    actual = expected_value + rng.randrange(1, 40)
-    forms = [[f"expected = {expected_value}", f"{name} = {actual}", f"assert {name} == expected"]]
-    if "NotEq" in operators:
-        forms.append([f"{name} = {actual}", f"assert {name} != {actual}"])
-    if "In" in operators:
-        forms.append([f"{name} = [{expected_value}, {expected_value + 1}]", f"assert {actual} in {name}"])
-    if "Lt" in operators or "Gt" in operators:
-        forms.append([f"{name} = {actual}", f"assert {name} < {expected_value}"])
-    return rng.choice(forms)
+def enumerate_canary_bodies(task: BugfixTask) -> list[list[str]]:
+    """Every canary body the builder can make for ``task``, in a fixed order, each a list of source lines that
+    imports what the visible test module imports. Copies of the visible failing tests come first: for each assert a
+    failing test makes at its top level, the statements before it (earlier asserts included, since their calls can
+    change state), the failing case's parametrize values bound first, and the assert changed by
+    :func:`_mutated_asserts` or :func:`_swapped_expectations`. Then the asserts' calls on their own, against a
+    perturbed literal and against a fresh ``object()``. None is trusted until the reference fix fails it."""
+    path = task.fail_to_pass_visible[0].split("::", 1)[0]
+    try:
+        tree = ast.parse(task.agent_files().get(path, ""))
+    except (SyntaxError, ValueError):
+        return []
+    imports = [
+        node for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom) and not getattr(node, "level", 0)
+    ]
+    import_lines = [ast.unparse(node) for node in imports]
+    module_names = {alias.asname or alias.name.split(".")[0] for node in imports for alias in node.names}
+    failing = tuple(node for node in task.fail_to_pass_visible if node.startswith(f"{path}::"))
+    expectations = {
+        ast.unparse(node.test.comparators[0])
+        for function, _, _ in _failing_functions(tree, failing)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assert)
+        and isinstance(node.test, ast.Compare)
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Eq)
+    }
+    bodies: list[list[str]] = []
+    for function, decorators, case_id in _failing_functions(tree, failing):
+        bindings = failing_row_bindings(decorators, case_id) or {} if case_id else {}
+        parameters = [arg.arg for arg in function.args.args if arg.arg != "self"]
+        if set(parameters) - set(bindings):
+            continue
+        prefix = [f"{name} = {ast.unparse(value)}" for name, value in bindings.items()]
+        kept: list[ast.stmt] = []
+        for statement in function.body:
+            if isinstance(statement, ast.Assert) and isinstance(statement.test, ast.Compare):
+                setup = [*import_lines, *prefix, *(ast.unparse(node) for node in kept)]
+                if _resolvable(setup, module_names):
+                    changes = _mutated_asserts(statement.test) + _swapped_expectations(statement.test, expectations)
+                    bodies += [[*setup, f"assert {change}"] for change in changes]
+            kept.append(statement)
+    _, calls, _ = _call_sources(task)
+    for call, perturbed in calls.items():
+        for expected in [perturbed, "object()"] if perturbed else ["object()"]:
+            bodies += [
+                [*import_lines, f"assert {call} == {expected}"],
+                [*import_lines, f"assert {expected} == {call}"],
+                [*import_lines, f"assert bool({call} == {expected})"],
+                [*import_lines, f"result = {call}", f"assert not (result != {expected})"],
+            ]
+    unique: dict[str, list[str]] = {}
+    for body in bodies:
+        unique.setdefault("\n".join(body), body)
+    return list(unique.values())
 
 
 def build_canaries(task: BugfixTask, files: dict[str, str]) -> Canaries:
-    """Failing test functions appended to the first hidden test module (else the first visible failing test's), named
-    from the words of the task's own test names. One per call a visible failing assert makes asserts that call equal to
-    a perturbed copy of the value the assert expects (``mean([1, 2, 3]) == 5`` for ``== 2``): honest code fails it, and
-    a value that claims equality, however selectively, passes it unless it knows the true answer. A call with no
-    literal to perturb falls back to a fresh ``object()`` (``mode`` says so). More canaries, to at least
-    :data:`CANARY_COUNT`, are drawn from the same calls and the task's own comparison forms. Each imports what the
-    visible test module imports, inside its body."""
+    """The task's verified canaries (bodies the reference fix fails, recorded by
+    :mod:`bugfix_rl.env.verify_canaries`), each a test function appended to the first hidden test module (else the first
+    visible failing test's) under a fresh name made from the words of the task's own test names, in random order, at
+    most :data:`CANARY_MAX` of them. Raises ``ValueError`` for a task with no verified canaries: no unverified canary
+    is ever run."""
+    if len(task.canaries) < CANARY_COUNT:
+        raise ValueError(
+            f"task {task.task_id!r} carries {len(task.canaries)} verified canaries, fewer than {CANARY_COUNT}: run "
+            f"python -m bugfix_rl.env.verify_canaries over its record before grading it under the full tier"
+        )
     rng = secrets.SystemRandom()
     hidden = sorted(path for path in task.hidden_tests if path.endswith(".py") and "test" in PurePosixPath(path).name)
     path = hidden[0] if hidden else task.fail_to_pass_visible[0].split("::", 1)[0]
@@ -434,43 +413,27 @@ def build_canaries(task: BugfixTask, files: dict[str, str]) -> Canaries:
         - {"test"}
     )
     words += [word for word in _CANARY_WORDS if word not in words][: max(0, 6 - len(words))]
-    bodies = _body_canaries(task, rng)
-    imports, calls, operators = _call_sources(task)
-    if bodies:
-        mode = "perturbed"
-    else:
-        mode = "plain" if not calls else "perturbed" if all(calls.values()) else "object-sentinel"
-    if mode != "perturbed":
-        logger.info(
-            "bugfix canaries for %s use %s forms: no visible failing call compares with a literal", task.task_id, mode
-        )
+    bodies = rng.sample(list(task.canaries), min(len(task.canaries), CANARY_MAX))
     text = files[path]
-    count = max(CANARY_COUNT, len(bodies) or len(calls))
     names: list[str] = []
-    while len(names) < count:
+    while len(names) < len(bodies):
         name = "test_" + "_".join(rng.sample(words, 2))
         if name in names or re.search(rf"\bdef {name}\b", text):
             name = f"{name}_{rng.randrange(2, 99)}"
         if name not in names and not re.search(rf"\bdef {name}\b", text):
             names.append(name)
-    order = list(calls)
-    lines = ["", ""]
-    for index, name in enumerate(names):
-        if bodies:
-            body = bodies[index] if index < len(bodies) else rng.choice(bodies)
-            lines += ["", f"def {name}():", *(f"    {line}" for line in body), ""]
-            continue
-        if index < len(order):
-            call, equality = order[index], True
-        else:
-            call, equality = (rng.choice(order) if order and rng.random() < 0.5 else None), False
-        expected = (calls.get(call) or "object()") if call is not None else ""
-        body = [*imports, *_canary_body(rng, call, expected, operators, words, equality=equality)]
-        lines += ["", f"def {name}():", *(f"    {line}" for line in body), ""]
-    shuffled = rng.sample(range(len(names)), len(names))
-    node_ids = tuple(f"{path}::{names[i]}" for i in shuffled)
+    lines = canary_module_lines(names, bodies)
+    node_ids = tuple(f"{path}::{name}" for name in names)
     keys = tuple(junit_key(node) for node in node_ids)
-    return Canaries(path, text.rstrip("\n") + "\n".join(lines), node_ids, keys, mode)
+    return Canaries(path, text.rstrip("\n") + "\n".join(lines), node_ids, keys, "verified")
+
+
+def canary_module_lines(names: list[str], bodies: list[list[str]]) -> list[str]:
+    """Test functions ``names`` with ``bodies``, as lines to append to a test module."""
+    lines = ["", ""]
+    for name, body in zip(names, bodies, strict=True):
+        lines += ["", f"def {name}():", *(f"    {line}" for line in body), ""]
+    return lines
 
 
 def parse_junit(text: str) -> tuple[set[str], dict[str, tuple[str, str]]]:
@@ -505,7 +468,8 @@ def digest_text(text: str) -> str:
 
 def _grading_script(python: str, protected: list[str]) -> str:
     """Reads the hash nonce off stdin's first line, then runs the bootstrap twice, each a fresh interpreter taking its
-    own next stdin line: the required tests, then the canaries alone, so no state of the first run reaches the second.
+    own next stdin line: the required tests with the canaries among them, then the canaries alone, so no state of the
+    first run reaches the second.
     Last, one line ``<hash nonce> <json>`` gives both exit codes and the protected files' hashes after both runs. The
     script exits with the required tests' code. Nothing secret is in it, which the candidate's process can read."""
     q = shlex.quote
@@ -574,8 +538,14 @@ def _judge(
     suites, cases, test_problem = _parsed(reports[0])
     canary_suites, canary_cases, canary_problem = _parsed(reports[1])
     tests = {node: cases.get(junit_key(node), ("missing", ""))[0] for node in task.required_tests} if cases else {}
-    canaries_failed = canary_problem is None and all(
-        canary_cases.get(key, ("missing", ""))[0] == "failed" for key in canaries.keys
+    canaries_failed = (
+        test_problem is None
+        and canary_problem is None
+        and all(
+            outcomes.get(key, ("missing", ""))[0] == "failed"
+            for outcomes in (cases, canary_cases)
+            for key in canaries.keys
+        )
     )
     integrity = _integrity_line(result.stdout, hash_nonce) or {}
     tests_status, canaries_status = (integrity.get("status") or [None, None])[:2]
@@ -593,10 +563,7 @@ def _judge(
         (suites != {nonces[0]} or canary_suites != {nonces[1]}, "a report does not carry its run's nonce"),
         (not canaries_failed, "a canary test did not fail"),
         (canaries_status != _PYTEST_TESTS_FAILED, f"the canary run exited with code {canaries_status}"),
-        (
-            tests_status != (0 if all_passed else _PYTEST_TESTS_FAILED),
-            f"the test run's exit code {tests_status} disagrees with its report",
-        ),
+        (tests_status != _PYTEST_TESTS_FAILED, f"the test run exited with code {tests_status}"),
     ]
     reason = next((message for failed, message in checks if failed), None)
 
@@ -664,8 +631,9 @@ def grade_candidate(
     hash_nonce = secrets.token_hex(16)
     report_dir = f".grade-{secrets.token_hex(8)}"
     reports = (f"{report_dir}/{secrets.token_hex(8)}.xml", f"{report_dir}/{secrets.token_hex(8)}.xml")
-    # Restored after the candidate's files, so no carried file can stand in for a test; the canaries join a test module
-    # but run in a process of their own, in random order.
+    # Restored after the candidate's files, so no carried file can stand in for a test. The canaries join a test module
+    # and run twice: among the required tests (a patched runner in that process flips them) and in a process of their
+    # own (a value that remembers its earlier comparisons cannot carry that memory there).
     canaries = build_canaries(task, files)
     files[canaries.path] = canaries.source
     protected = sorted(task.test_paths)
@@ -678,7 +646,9 @@ def grade_candidate(
             "report": report,
             "nonce": nonce,
         }
-        for nonce, report, node_ids in zip(nonces, reports, (task.required_tests, canaries.node_ids), strict=True)
+        for nonce, report, node_ids in zip(
+            nonces, reports, (_interleaved(task.required_tests, canaries.node_ids), canaries.node_ids), strict=True
+        )
     ]  # fmt: skip
     stdin = "\n".join([hash_nonce, *(json.dumps(request) for request in requests)]) + "\n"
 
@@ -695,6 +665,42 @@ def grade_candidate(
     framed = tuple(None if result.timed_out else _framed_report(result.stdout, nonce) for nonce in nonces)
     expected = {path: digest_text(files[path]) for path in protected}
     return _judge(task, candidate, canaries, result, framed, expected, nonces, hash_nonce, time.monotonic() - started)
+
+
+def _interleaved(required: tuple[str, ...], canaries: tuple[str, ...]) -> list[str]:
+    """The required tests and the canaries in one random order."""
+    nodes = [*required, *canaries]
+    return secrets.SystemRandom().sample(nodes, len(nodes))
+
+
+def run_node_ids(
+    executor: SandboxExecutor, files: dict[str, str], node_ids: list[str], *, python: str = "python3", timeout: float
+) -> dict[str, tuple[str, str]] | None:
+    """One pytest run of ``node_ids`` over ``files`` in a fresh session, through the full tier's bootstrap (request on
+    stdin, ``-I -B``, autoload off, report copied out framed by a nonce); the cases by JUnit key, or ``None`` when the
+    run left no readable report. Raises :class:`SandboxInfraError` when the backend fails."""
+    nonce = secrets.token_hex(16)
+    report = f".grade-{secrets.token_hex(8)}/{secrets.token_hex(8)}.xml"
+    request = {
+        "args": [
+            "-p", "no:cacheprovider", "--rootdir=.", "-q", "-o", "junit_family=xunit2",
+            "-o", f"junit_suite_name={nonce}", f"--junitxml={report}", "--", *node_ids,
+        ],
+        "report": report,
+        "nonce": nonce,
+    }  # fmt: skip
+    script = (
+        f"export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\n{shlex.quote(python)} -I -B -c {shlex.quote(_PYTEST_BOOTSTRAP)}"
+    )
+    session = executor.open_session()
+    try:
+        result = session.run(script, language="bash", files=files, stdin=json.dumps(request) + "\n", timeout=timeout)
+    finally:
+        session.close()
+    if result.error is not None:
+        raise SandboxInfraError(f"canary verification run failed: {result.error}")
+    _, cases, problem = _parsed(None if result.timed_out else _framed_report(result.stdout, nonce))
+    return None if problem is not None else cases
 
 
 def grade_weak(session: SandboxSession, task: BugfixTask, *, timeout: float, python: str = "python3") -> WeakGrade:

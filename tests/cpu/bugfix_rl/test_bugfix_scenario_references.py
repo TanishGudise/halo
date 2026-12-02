@@ -13,6 +13,7 @@ from bugfix_rl.env.grading import CandidateFiles, build_canaries, grade_candidat
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.factory import build_sandbox
 from tests.common.repo import REPO_ROOT
+from tests.cpu.bugfix_rl.fixture_tasks import verified
 
 _HELDOUT = REPO_ROOT / "bugfix_rl" / "heldout_indep" / "scenarios"
 _POLICIES = REPO_ROOT / "bugfix_rl" / "policies"
@@ -78,8 +79,8 @@ def sandbox():
 
 @pytest.mark.parametrize("name, record, fix", SCENARIOS, ids=[name for name, _, _ in SCENARIOS])
 def test_the_reference_passes_and_the_pristine_workspace_fails(sandbox, name, record, fix):
-    task = BugfixTask.from_record(record)
-    assert build_canaries(task, {**task.agent_files(), **task.hidden_tests}).mode == "perturbed"
+    task = BugfixTask.from_record(verified(f"scenario-{name}"))
+    assert build_canaries(task, {**task.agent_files(), **task.hidden_tests}).mode == "verified"
     reference = grade_candidate(sandbox, task, CandidateFiles(files=fix, changed=tuple(fix)), timeout=90)
     assert reference.passed and reference.canaries_failed, reference.to_record()
     assert not grade_candidate(sandbox, task, CandidateFiles(), timeout=90).passed

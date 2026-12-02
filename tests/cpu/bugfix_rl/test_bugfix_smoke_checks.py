@@ -13,7 +13,7 @@ from bugfix_rl.env.dataset import task_row
 from bugfix_rl.env.smoke_checks import preflight, sidecar
 from halo.environments.episodes.episode_keys import REWARD_DETAILS_KEY
 from tests.common.repo import REPO_ROOT
-from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, verified
 
 ARM_A = REPO_ROOT / "examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-a.yaml"
 
@@ -38,7 +38,7 @@ def _completions(directory: Path, step: int, details: list[str], *, mode: str = 
 def test_the_sidecar_check_matches_every_graded_row(tmp_path):
     grades = tmp_path / "grades"
     env = BugfixEnvironment(grade_log_dir=str(grades), grading_tier="weak", grade_timeout=60.0)
-    row = task_row(contract_record(STATS_TASK))
+    row = task_row(verified(STATS_TASK))
     details = []
     try:
         for _ in range(3):

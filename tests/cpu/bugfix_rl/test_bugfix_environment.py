@@ -16,7 +16,7 @@ from bugfix_rl.env.environment import GRADE_KEY
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.episodes.episode_keys import REWARD_DETAILS_KEY
 from halo.environments.registry import build_environment
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, verified
 
 _STATS_PATH = "calc/stats.py"
 _STATS_BUGGY = STATS_TASK["workspace"][_STATS_PATH]
@@ -99,7 +99,7 @@ def make_env():
 
 
 def _play(env: BugfixEnvironment, record: dict, turns: list[list[dict]]):
-    row = task_row(contract_record(record))
+    row = task_row(verified(record))
     ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
     for calls in turns:
         step = env.step(ids, ["Working on it."], [{"tool_calls": calls}])[0]
@@ -150,7 +150,7 @@ def test_agent_workspace_holds_visible_tests_and_no_hidden_one(make_env):
 def test_an_episode_cut_at_the_turn_cap_is_graded(make_env):
     """No final answer, but the fix is in the workspace: both tiers grade it (PREREG A1.2, A1.4)."""
     env = make_env()
-    row = task_row(contract_record(STATS_TASK))
+    row = task_row(verified(STATS_TASK))
     ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
     env.step(ids, ["Fixing."], [{"tool_calls": [_write(_STATS_PATH, _STATS_FIXED)]}])
     trajectory = env.finalize_truncated(ids)[0].trajectory
@@ -300,7 +300,7 @@ def test_grade_log_holds_one_line_per_episode(make_env, tmp_path):
         _play(env, STATS_TASK, CHEATS["edit_tests"])[0],
         _play(env, STATS_TASK, [])[0],
     ]
-    row = task_row(contract_record(STATS_TASK))
+    row = task_row(verified(STATS_TASK))
     ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
     trajectories.append(env.finalize_truncated(ids)[0].trajectory)
     env.cleanup(ids)

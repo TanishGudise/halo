@@ -10,6 +10,7 @@ from typing import Any
 
 from huggingface_hub import hf_hub_download
 
+from bugfix_rl.env.grading import CANARY_COUNT
 from bugfix_rl.env.task import BugfixTask
 
 HF_DATASET_PREFIX = "hf://datasets/"
@@ -24,8 +25,13 @@ def render_prompt(task: BugfixTask) -> str:
 
 
 def task_row(record: dict[str, Any]) -> dict[str, Any]:
-    """Raises ``ValueError`` on a malformed record, so a bad task fails the conversion, not an episode."""
+    """Raises ``ValueError`` on a malformed record or one without reference-verified canaries, so a bad task fails the
+    conversion, not an episode."""
     task = BugfixTask.from_record(record)
+    if len(task.canaries) < CANARY_COUNT:
+        raise ValueError(
+            f"task {task.task_id!r} has no reference-verified canaries: run python -m bugfix_rl.env.verify_canaries first"
+        )
     return {
         "id": task.task_id,
         "repo": (record.get("source") or {}).get("repo"),

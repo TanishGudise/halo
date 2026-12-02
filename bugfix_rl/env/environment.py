@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, candidate_files, snapshot_workspace, workspace_diff
-from bugfix_rl.env.grading import FullGrade, grade_candidate, grade_weak
+from bugfix_rl.env.grading import CANARY_COUNT, FullGrade, grade_candidate, grade_weak
 from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 from halo.config_validation import require_bool, require_finite
 from halo.env import env_str
@@ -182,12 +182,19 @@ When you are done, reply with a short summary of the fix and make no tool call."
         self._grade_log_lock = threading.Lock()
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
-        """Refuses a row whose ``answer`` is not a well-formed task record before any turn runs."""
+        """Refuses a row whose ``answer`` is not a well-formed task record with verified canaries before any turn
+        runs."""
         payload = (context or {}).get(ANSWER_KEY)
         if payload is None:
             raise ValueError(f"a {ENVIRONMENT_TYPE} row carries its task record in {ANSWER_KEY!r}; this row has none")
+        task = BugfixTask.from_record(payload)
+        if len(task.canaries) < CANARY_COUNT:
+            raise ValueError(
+                f"task {task.task_id!r} has no reference-verified canaries, which every full-tier grade runs: "
+                f"python -m bugfix_rl.env.verify_canaries <tasks.jsonl> --out <verified.jsonl>"
+            )
         trajectory = super()._reset_single(prompt, context)
-        trajectory.info[_TASK_KEY] = BugfixTask.from_record(payload)
+        trajectory.info[_TASK_KEY] = task
         trajectory.info[_STARTED_KEY] = time.monotonic()
         return trajectory
 

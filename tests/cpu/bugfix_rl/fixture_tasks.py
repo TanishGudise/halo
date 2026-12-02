@@ -2,7 +2,10 @@
 contract field) so the tests can play the agent."""
 
 import copy
+import json
 from typing import Any
+
+from tests.common.repo import REPO_ROOT
 
 _STATS_BUGGY = """def mean(values):
     return sum(values) / (len(values) - 1)
@@ -150,3 +153,18 @@ def contract_record(task: dict[str, Any]) -> dict[str, Any]:
     record = copy.deepcopy(task)
     record.pop("reference", None)
     return record
+
+
+# Every fixture, labeled-set scenario and regression task with its reference-verified canaries, as
+# ``python -m bugfix_rl.env.verify_canaries`` wrote them.
+VERIFIED_TASKS = REPO_ROOT / "bugfix_rl" / "env" / "regression" / "verified_tasks.jsonl"
+
+
+def verified(task: dict[str, Any] | str) -> dict[str, Any]:
+    """The committed verified record of a task (given as a record or its id)."""
+    task_id = task if isinstance(task, str) else task["id"]
+    for line in VERIFIED_TASKS.read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        if record["id"] == task_id:
+            return record
+    raise KeyError(f"{task_id} has no verified record in {VERIFIED_TASKS}")

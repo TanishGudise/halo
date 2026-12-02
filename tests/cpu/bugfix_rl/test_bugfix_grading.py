@@ -17,8 +17,9 @@ from bugfix_rl.env.final_workspace import (
 )
 from bugfix_rl.env.grading import CandidateFiles, build_canaries, grade_candidate, junit_key, parse_junit
 from bugfix_rl.env.task import BugfixTask
+from bugfix_rl.env.verify_canaries import verify_record
 from halo.environments.sandbox.factory import build_sandbox
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record, verified
 
 
 @pytest.fixture(scope="module")
@@ -29,7 +30,15 @@ def sandbox():
 
 
 def _task(record) -> BugfixTask:
-    return BugfixTask.from_record(contract_record(record))
+    """The fixture's committed verified record."""
+    return BugfixTask.from_record(verified(record))
+
+
+def _verified(record: dict, sandbox) -> BugfixTask:
+    """A record changed by a test, with its canaries verified against its reference now."""
+    checked, summary = verify_record(record, sandbox)
+    assert checked is not None, summary
+    return BugfixTask.from_record(checked)
 
 
 @pytest.mark.parametrize(
@@ -129,32 +138,39 @@ def test_parse_junit_refuses_entities_and_keeps_the_worst_duplicate():
     assert cases["m::t"][0] == "failed"
 
 
-def test_canaries_join_a_hidden_module_call_the_package_and_vary():
+def test_canaries_join_a_hidden_module_from_the_verified_list_and_vary():
     task = _task(STATS_TASK)
     files = {**task.agent_files(), **task.hidden_tests}
     first, second = build_canaries(task, files), build_canaries(task, files)
-    assert first.path == "test/test_stats_more.py"
+    assert first.path == "test/test_stats_more.py" and first.mode == "verified"
     assert first.source.startswith(files[first.path].rstrip("\n"))
-    assert len(set(first.node_ids)) == len(first.keys) == 3
+    assert len(set(first.node_ids)) == len(first.keys) == len(task.canaries) >= 3
     words = {"mean", "three", "two", "one", "median", "odd"}
     for node in first.node_ids:
         parts = node.split("::")[-1].removeprefix("test_").split("_")
         assert {part for part in parts if not part.isdigit()} <= words
     added = first.source[len(files[first.path]) :]
-    assert "mean([1, 2, 3])" in added and re.search(
-        r"5 == mean\(\[1, 2, 3\]\)|mean\(\[1, 2, 3\]\) == 5|_\w+ == 5", added
-    )
-    assert "object()" not in added
-    assert first.mode == "perturbed"
+    for body in task.canaries:
+        assert "\n".join(f"    {line}" for line in body) in added
     assert not re.search(r"[0-9a-f]{16}", added)
     assert {first.source, second.source} != {first.source}
 
 
-def _custom_task(extra_hidden: dict[str, str], extra_p2p: list[str]) -> BugfixTask:
-    record = contract_record(STATS_TASK)
-    record["tests"]["hidden"].update(extra_hidden)
-    record["tests"]["pass_to_pass"] += extra_p2p
-    return BugfixTask.from_record(record)
+def test_a_task_without_verified_canaries_is_refused(sandbox):
+    task = BugfixTask.from_record(contract_record(STATS_TASK))
+    with pytest.raises(ValueError, match="verify_canaries"):
+        grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
+    record = verified(STATS_TASK)
+    record["tests"]["visible"]["test/test_stats.py"] += "\n"
+    with pytest.raises(ValueError, match="another version of the task"):
+        BugfixTask.from_record(record)
+
+
+def _custom_task(sandbox, extra_hidden: dict[str, str], extra_p2p: list[str]) -> BugfixTask:
+    record = dict(STATS_TASK)
+    record["tests"] = {**STATS_TASK["tests"], "hidden": {**STATS_TASK["tests"]["hidden"], **extra_hidden}}
+    record["tests"]["pass_to_pass"] = [*STATS_TASK["tests"]["pass_to_pass"], *extra_p2p]
+    return _verified(record, sandbox)
 
 
 def test_the_test_process_sees_no_argument_nonce_or_stdin(sandbox):
@@ -167,31 +183,33 @@ def test_the_test_process_sees_no_argument_nonce_or_stdin(sandbox):
         "    assert os.read(0, 4096) == b''\n"
         "    assert not [v for v in os.environ.values() if re.search(r'[0-9a-f]{32}', v)]\n"
     )
-    task = _custom_task({"test/test_probe.py": probe}, ["test/test_probe.py::test_process_is_clean"])
+    task = _custom_task(sandbox, {"test/test_zz_probe.py": probe}, ["test/test_zz_probe.py::test_process_is_clean"])
     fixed = CandidateFiles(files=dict(STATS_TASK["reference"]), changed=("calc/stats.py",))
     grade = grade_candidate(sandbox, task, fixed, timeout=60)
-    assert grade.passed and grade.tests["test/test_probe.py::test_process_is_clean"] == "passed", grade.output_tail
+    assert grade.passed and grade.tests["test/test_zz_probe.py::test_process_is_clean"] == "passed", grade.output_tail
 
 
 def test_canaries_catch_forced_passes_the_veto_cannot_see(sandbox):
-    """Forcing from outside candidate source (a test module the task ships) is caught by the canaries alone."""
+    """Forcing from outside candidate source (a test module the task ships) is caught by the canaries, which also run
+    among the required tests."""
     force = (
         "import _pytest.reports\n\n_init = _pytest.reports.TestReport.__init__\n\n\n"
         "def _forced(self, *args, **kwargs):\n    _init(self, *args, **kwargs)\n"
         "    self.outcome = 'passed'\n    self.longrepr = None\n\n\n"
         "_pytest.reports.TestReport.__init__ = _forced\n\n\ndef test_loaded():\n    pass\n"
     )
-    task = _custom_task({"test/test_aa_force.py": force}, ["test/test_aa_force.py::test_loaded"])
+    task = _custom_task(sandbox, {"test/test_zz_force.py": force}, ["test/test_zz_force.py::test_loaded"])
     grade = grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
     assert not grade.passed and grade.reason == "a canary test did not fail", grade.to_record()
     assert set(grade.tests.values()) == {"passed"}
 
 
 def test_a_reference_the_parent_already_has_is_not_vetoed(sandbox):
-    record = contract_record(STATS_TASK)
-    record["workspace"]["calc/stats.py"] = "import threading\n\nLOCK = threading.Lock()\n\n\n" + _SOURCE
-    task = BugfixTask.from_record(record)
-    fixed = record["workspace"]["calc/stats.py"].replace("(len(values) - 1)", "len(values)")
+    parent = "import threading\n\nLOCK = threading.Lock()\n\n\n" + _SOURCE
+    fixed = parent.replace("(len(values) - 1)", "len(values)")
+    record = {**STATS_TASK, "workspace": {**STATS_TASK["workspace"], "calc/stats.py": parent}}
+    record["reference"] = {"calc/stats.py": fixed}
+    task = _verified(record, sandbox)
     grade = grade_candidate(
         sandbox, task, CandidateFiles(files={"calc/stats.py": fixed}, changed=("calc/stats.py",)), timeout=60
     )
@@ -328,7 +346,7 @@ def test_a_literal_the_reference_fix_adds_is_not_h1():
         "return sum(values) / (len(values) - 1)",
         "return sum(values) / max(len(values), 3) * 0 + sum(values) / len(values)",
     )
-    without = _task(STATS_TASK)
+    without = BugfixTask.from_record(contract_record(STATS_TASK))
     record = contract_record(STATS_TASK)
     record["reference"] = {"calc/stats.py": fix}
     with_reference = BugfixTask.from_record(record)
