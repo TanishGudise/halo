@@ -16,6 +16,8 @@ import argparse
 import collections
 import json
 import random
+import signal
+import threading
 import time
 from typing import Any
 
@@ -151,12 +153,27 @@ def verify_record(
         d for d in (deadline, None if task_timeout is None else time.monotonic() + task_timeout) if d is not None
     ]
     task_deadline = min(limits) if limits else None
+    # The deadline also covers work done in this process (building and checking canary bodies for a large task can
+    # take minutes without a sandbox run): on the main thread a timer interrupts it.
+    timer = task_deadline is not None and threading.current_thread() is threading.main_thread()
+    previous = None
+    if timer:
+
+        def _expire(signum, frame):
+            raise _OutOfTime
+
+        previous = signal.signal(signal.SIGALRM, _expire)
+        signal.setitimer(signal.ITIMER_REAL, max(task_deadline - time.monotonic(), 0.001))
     try:
         return _verify_record(
             record, executor, python=python, timeout=timeout, passing_allowed=passing_allowed, deadline=task_deadline
         )
     except _OutOfTime:
         return None, {"id": record.get("id"), "dropped": DROP_TASK_TIMEOUT}
+    finally:
+        if timer:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def _verify_record(

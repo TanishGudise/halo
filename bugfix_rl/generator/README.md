@@ -30,8 +30,11 @@ Every record carries `reference`, the editable files as the fix leaves them, so 
 ```bash
 python -m bugfix_rl.generator mint --newer-than-split bugfix_rl/data/split.json \
     --cache <dir> --out <dir> --max-tasks <N>
-python -m bugfix_rl.env.verify_canaries <dir>/tasks.jsonl --out <dir>/tasks.verified.jsonl
+python -m bugfix_rl.env.verify_canaries <dir>/tasks.jsonl --out <dir>/tasks.verified.jsonl \
+    --task_timeout 120 --deadline 900
 ```
+
+Both steps are time-bounded. `mint` skips a candidate that runs past `--candidate-timeout` (default 240 s; normal candidates take seconds to a minute) and kills its sandbox jobs, so one pathological candidate cannot hold up `--max-tasks`; such a skip is not cached, so a faster machine may keep that candidate. `verify_canaries` drops a task that runs past `--task_timeout` (default 120 s; each sandbox run is capped at the time left) as `task_timeout`, and `--deadline` stops the whole run, keeping the records already written.
 
 On the Halo image the sandbox is bubblewrap (`--runner bwrap`, or `auto`); the container needs `--cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined` and a fresh proc (`mkdir -p /run/fullproc && mount -t proc proc /run/fullproc`), as for training ([../train.sh](../train.sh)).
 

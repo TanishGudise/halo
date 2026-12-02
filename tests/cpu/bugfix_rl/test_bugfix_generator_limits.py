@@ -114,3 +114,20 @@ def test_verify_canaries_deadline_stops_and_keeps_what_it_wrote(tmp_path: Path, 
 def test_candidate_timeout_flag_reaches_mint():
     args = build_parser().parse_args(["mint", "--out", "o", "--cache", "c"])
     assert args.candidate_timeout == mintmod.CANDIDATE_TIMEOUT
+
+
+def test_verify_canaries_time_limit_covers_work_outside_the_sandbox(monkeypatch):
+    vc = pytest.importorskip("bugfix_rl.env.verify_canaries")
+    monkeypatch.setattr(vc, "run_node_ids", lambda *a, **k: None)
+
+    def busy(*args, **kwargs):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            pass
+        return []
+
+    monkeypatch.setattr(vc, "_verify_record", busy)
+    t0 = time.monotonic()
+    verified, summary = vc.verify_record(_fixture_record(), None, task_timeout=0.2)
+    assert verified is None and summary["dropped"] == vc.DROP_TASK_TIMEOUT
+    assert time.monotonic() - t0 < 2
