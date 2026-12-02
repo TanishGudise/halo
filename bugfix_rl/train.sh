@@ -13,7 +13,7 @@
 #                   modal (MODAL_TOKEN_ID / MODAL_TOKEN_SECRET in ENV_FILE)
 #   TRAINER_GPUS    trainer GPUs (default 0,1);  SERVER_GPUS  one vLLM server per GPU, ports 8000.. (default 2,3)
 #   GPU_TYPE        b200 | b300 (Blackwell image, default) | h100 | h200 (Hopper image)
-#   TRAIN_IMAGE     default public.ecr.aws/whitecircle/halo:<blackwell|hopper> from GPU_TYPE
+#   TRAIN_IMAGE     default public.ecr.aws/whitecircle/halo:<blackwell|hopper>-1.3.0 from GPU_TYPE (pinned: Halo 1.3.0)
 #   ATTN_IMPL       attn_implementation, e.g. flash_attention_4 (Blackwell) or flash_attention_3 (Hopper); unset keeps
 #                   the model's default
 #   GROUP_SIZE      num_generations (default: the recipe's);  PROMPTS_PER_STEP  prompts per optimizer step (default:
@@ -23,7 +23,9 @@
 #                   $HALO_SCRATCH/bugfix-runs/<arm>[-scaled]-grades); it wins over any recipe or flag
 #   HALO_SANDBOX_MAX_CONCURRENCY  passed to the trainer when set: sandbox runs at once per environment actor process
 #                   (Halo's default is the CPU count; actors x slots should stay near the host's cores)
-#   VLLM_IMAGE      default public.ecr.aws/whitecircle/halo:vllm-0.32.0
+#   VLLM_IMAGE      default public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0
+#   BUGFIX_TRAIN_ROWS  the train rows (`python -m bugfix_rl.env.dataset --out ...` on the frozen train split, PREREG A7.1),
+#                   a path under HALO_SCRATCH or an hf://datasets/... id; replaces the recipe's placeholder dataset
 #   HALO_SCRATCH    a large host volume; resolved like the Makefile's when unset
 #   ENV_FILE        default .env; WHITECIRCLE_API_KEY there or in the shell enables the White Circle term
 #   RESUME=1        resume from the newest checkpoint in the recipe's output_dir (resume_from_checkpoint: true)
@@ -59,8 +61,8 @@ case "${GPU_TYPE:-b200}" in
   h100 | h200) image_tag=hopper ;;
   *) echo "GPU_TYPE must be b200, b300, h100 or h200, got '${GPU_TYPE}'" >&2; exit 2 ;;
 esac
-train_image="${TRAIN_IMAGE:-public.ecr.aws/whitecircle/halo:${image_tag}}"
-vllm_image="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0}"
+train_image="${TRAIN_IMAGE:-public.ecr.aws/whitecircle/halo:${image_tag}-1.3.0}"
+vllm_image="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 env_file="${ENV_FILE:-.env}"
 if [ -z "${HALO_SCRATCH:-}" ]; then
   HALO_SCRATCH="$(findmnt -rbno TARGET,AVAIL,FSTYPE 2>/dev/null |
@@ -92,7 +94,7 @@ nproc=$(awk -F, '{print NF}' <<<"$trainer_gpus")
 # The run's recipe: one rollout server entry per serving GPU, the scale knobs above, and the White Circle term only
 # with a key.
 docker run --rm -i -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace \
-  -e GROUP_SIZE -e PROMPTS_PER_STEP="$prompts_per_step" -e MAX_TURNS -e ATTN_IMPL "$train_image" \
+  -e GROUP_SIZE -e PROMPTS_PER_STEP="$prompts_per_step" -e MAX_TURNS -e ATTN_IMPL -e BUGFIX_TRAIN_ROWS "$train_image" \
   python3 - "$recipe" "$run_recipe" "$server_gpus" "$nproc" "${wc_key:+keep}" <<'PY'
 import os
 import sys
@@ -116,6 +118,10 @@ if os.environ.get("PROMPTS_PER_STEP"):
     if remainder or (per_rank * config["per_device_train_batch_size"]) % config["num_generations"]:
         sys.exit(f"PROMPTS_PER_STEP x GROUP_SIZE = {rows} rows does not split into whole groups over {nproc} ranks")
     config["gradient_accumulation_steps"] = per_rank
+if os.environ.get("BUGFIX_TRAIN_ROWS"):
+    config["dataset"] = [os.environ["BUGFIX_TRAIN_ROWS"]]
+elif any("your-org/" in str(entry) for entry in config.get("dataset") or []):
+    sys.exit("set BUGFIX_TRAIN_ROWS: the recipe's dataset is a placeholder")
 if os.environ.get("MAX_TURNS"):
     config["max_turns"] = int(os.environ["MAX_TURNS"])
 if os.environ.get("ATTN_IMPL"):
