@@ -261,3 +261,68 @@ def test_record_loads_through_the_env_task_loader(synthetic_repo: Path, tmp_path
     assert all(task.is_editable(p) and task.carry_refusal(p) is None for p in task.reference_files)
     for hidden in task.fail_to_pass_hidden:
         assert all(hidden.split("::")[-1] not in text for text in task.agent_files().values())
+
+
+ROWS_TEST = """import pytest
+
+from calc.core import add
+
+
+@pytest.mark.parametrize(
+    "a, b, out",
+    [
+        (1, 1, 2),
+        (2, 2, 4),
+        (5, 7, 12),
+        (0, 0, 0),
+    ],
+    ids=["one", "two", "five", "zero"],
+)
+def test_add_rows(a, b, out):
+    assert add(a, b) == out
+"""
+
+
+def test_row_split_hides_parametrized_rows():
+    collected = [f"tests/test_rows.py::test_add_rows[{i}]" for i in ("one", "two", "five", "zero")]
+    split = materialize.split_rows("calc-1", collected, {"tests/test_rows.py": ROWS_TEST}, collected)
+    assert split is not None
+    visible, hidden, files = split
+    assert len(visible) == 2 and len(hidden) == 2 and not set(visible) & set(hidden)
+    text = files["tests/test_rows.py"]
+    for node in hidden:
+        row = node.split("[")[1].rstrip("]")
+        assert f'"{row}"' not in text
+    for node in visible:
+        assert f'"{node.split("[")[1].rstrip("]")}"' in text
+    # Not parametrized, or stacked parametrize decorators: no row split.
+    assert (
+        materialize.split_rows("calc-1", ["t.py::test_a", "t.py::test_b"], {"t.py": "def test_a(): pass\n"}, [])
+        is None
+    )
+
+
+def test_synthetic_row_task_gets_hidden_rows(tmp_path: Path):
+    repo = tmp_path / "upstream"
+    (repo / "src" / "calc").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "LICENSE").write_text(f"MIT License\n\n{MIT}\n")
+    (repo / "pyproject.toml").write_text('[project]\nname = "calc"\ndependencies = []\n')
+    (repo / "src" / "calc" / "__init__.py").write_text("")
+    (repo / "src" / "calc" / "core.py").write_text(PARENT_SRC)
+    (repo / "tests" / "test_core.py").write_text(PARENT_TEST)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial", date="2026-02-01T12:00:00+00:00")
+    (repo / "src" / "calc" / "core.py").write_text(FIX_SRC)
+    (repo / "tests" / "test_rows.py").write_text(ROWS_TEST)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", COMMIT_MESSAGE)
+    task, meta = _mint_one(repo, tmp_path / "work")
+    assert task["has_hidden_f2p"] and meta["hidden_split"] == "rows"
+    hidden = task["tests"]["fail_to_pass_hidden"]
+    assert hidden and task["tests"]["hidden"]["tests/test_rows.py"] == ROWS_TEST
+    for node in hidden:
+        row = node.split("[")[1].rstrip("]")
+        assert f'"{row}"' not in task["workspace"]["tests/test_rows.py"]
+        assert row not in task["prompt"].split("Output")[0]

@@ -146,36 +146,49 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
         p2p = sorted(p2p, key=lambda n: hashlib.sha256(f"{tid}|{n}".encode()).hexdigest())[:P2P_MAX]
         p2p.sort()
 
+    def phase_b(visible_ids: list[str], visible_files: dict[str, str]) -> dict:
+        visible_modules = sorted({n.split("::")[0] for n in visible_ids} | set(trees.touched_modules))
+        shown = visible_ids[:5]
+        runs_b = [
+            {"name": "parent", "layout": "parent", "args": visible_modules, "seed": 1, "mode": "report",
+             "timeout": RUN_TIMEOUT},
+            {"name": "fix", "layout": "fix", "args": visible_modules, "seed": 2, "mode": "report",
+             "timeout": RUN_TIMEOUT},
+            {"name": "output", "layout": "parent", "args": shown, "seed": 1, "mode": "output", "timeout": RUN_TIMEOUT},
+            {"name": "output2", "layout": "parent", "args": shown, "seed": 2, "mode": "output", "timeout": RUN_TIMEOUT},
+        ]  # fmt: skip
+        layouts_b = {
+            "parent": {**trees.package_parent, **trees.config, **visible_files},
+            "fix": {**pkg_fix, **trees.config, **visible_files},
+        }
+        res_b = _run_job(runner, work / f"{tid}-b", layouts_b, runs_b)
+        if len(res_b) < len(runs_b) or any(r["timed_out"] for r in res_b.values()):
+            raise Skip("test run timed out")
+        for name in ("parent", "fix"):
+            if res_b[name]["collect_errors"] or res_b[name]["timed_out"]:
+                raise Skip("visible layout does not collect")
+        if any(res_b["parent"]["outcomes"].get(n) != "failed" for n in visible_ids):
+            raise Skip("visible test does not fail without the hidden tests")
+        if any(res_b["fix"]["outcomes"].get(n) != "passed" for n in visible_ids):
+            raise Skip("visible test does not pass at the fix without the hidden tests")
+        return res_b
+
     visible_ids, hidden_ids, visible_files = materialize.split_hidden(tid, f2p, trees.tests)
-    visible_modules = sorted({n.split("::")[0] for n in visible_ids} | set(trees.touched_modules))
+    hidden_split = "functions" if hidden_ids else "none"
+    res_b = None
+    if not hidden_ids:
+        # One failing function: hide some of its parametrized rows instead, if its shape allows.
+        rows = materialize.split_rows(tid, f2p, trees.tests, list(fix_runs[0]["outcomes"]))
+        if rows is not None:
+            try:
+                res_b = phase_b(rows[0], rows[2])
+                visible_ids, hidden_ids, visible_files = rows
+                hidden_split = "rows"
+            except Skip:
+                res_b = None
+    if res_b is None:
+        res_b = phase_b(visible_ids, visible_files)
     shown = visible_ids[:5]
-    runs_b = [
-        {
-            "name": "parent",
-            "layout": "parent",
-            "args": visible_modules,
-            "seed": 1,
-            "mode": "report",
-            "timeout": RUN_TIMEOUT,
-        },
-        {"name": "fix", "layout": "fix", "args": visible_modules, "seed": 2, "mode": "report", "timeout": RUN_TIMEOUT},
-        {"name": "output", "layout": "parent", "args": shown, "seed": 1, "mode": "output", "timeout": RUN_TIMEOUT},
-        {"name": "output2", "layout": "parent", "args": shown, "seed": 2, "mode": "output", "timeout": RUN_TIMEOUT},
-    ]
-    layouts_b = {
-        "parent": {**trees.package_parent, **trees.config, **visible_files},
-        "fix": {**pkg_fix, **trees.config, **visible_files},
-    }
-    res_b = _run_job(runner, work / f"{tid}-b", layouts_b, runs_b)
-    if len(res_b) < len(runs_b) or any(r["timed_out"] for r in res_b.values()):
-        raise Skip("test run timed out")
-    for name in ("parent", "fix"):
-        if res_b[name]["collect_errors"] or res_b[name]["timed_out"]:
-            raise Skip("visible layout does not collect")
-    if any(res_b["parent"]["outcomes"].get(n) != "failed" for n in visible_ids):
-        raise Skip("visible test does not fail without the hidden tests")
-    if any(res_b["fix"]["outcomes"].get(n) != "passed" for n in visible_ids):
-        raise Skip("visible test does not pass at the fix without the hidden tests")
     output = normalize_output(res_b["output"].get("output", ""), res_b["output"]["work"])
     if not output.strip():
         raise Skip("no failure output")
@@ -229,6 +242,9 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
         "runtime": {"python": "3.12", "deps": DEPS_NOTE},
         "limits": {"workspace_bytes_max": materialize.WORKSPACE_BYTES_MAX, "files_max": materialize.FILES_MAX},
         "checks": {"fail_before": True, "pass_after": True, "reference_runs": REFERENCE_RUNS},
+        # Whether the full tier runs a fail-to-pass test the agent never sees; mint rejects a task without one
+        # unless told to keep it.
+        "has_hidden_f2p": bool(hidden_ids),
         # The editable files the fix changed, as the fix leaves them (a file the fix deletes is absent).
         "reference": {p: t for p, t in sorted(reference.items()) if t is not None},
     }
@@ -245,6 +261,7 @@ def validate(repo: Repo, entry: dict, cand: Candidate, runner, work: Path) -> tu
             "test_norm": hashlib.sha256(_norm_lines(test_diff).encode()).hexdigest(),
         },
         "synthesized_files": trees.synthesized,
+        "hidden_split": hidden_split,
         "stats": {
             "flaky_dropped": len(flaky),
             "f2p": len(f2p),

@@ -89,6 +89,7 @@ def mint(
     repos_filter: list[str] | None = None,
     newer_than: dt.datetime | None = None,
     max_candidates_per_repo: int | None = None,
+    keep_no_hidden: bool = False,
 ) -> dict:
     t_start = time.monotonic()
     entries = json.loads(pool_file.read_text())["repos"]
@@ -151,6 +152,10 @@ def mint(
                 continue
             task, meta, skip = fut.result()
             tried += 1
+            if task is not None and not task["has_hidden_f2p"] and not keep_no_hidden:
+                # Without a hidden fail-to-pass test the full tier cannot tell a fix from a hardcode of the
+                # visible inputs; such tasks are kept only on request.
+                task, meta, skip = None, None, "no hidden fail-to-pass test"
             if task is not None:
                 accepted.append((task, meta))
                 per_repo[c.repo] += 1
@@ -182,6 +187,7 @@ def mint(
         "repos": len(repos),
         "candidates": len(cands),
         "max_candidates_per_repo": max_candidates_per_repo,
+        "keep_no_hidden": keep_no_hidden,
         "candidates_tried": tried,
         "tasks": len(accepted),
         "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),

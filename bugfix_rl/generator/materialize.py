@@ -144,24 +144,24 @@ def unit_of(nodeid: str) -> str:
     return re.sub(r"\[.*\]$", "", nodeid)
 
 
+def _find_defs(body: list[ast.stmt], path: list[str]) -> list[ast.stmt]:
+    """The function definitions at qualified name ``path`` (``["TestA", "test_b"]``) in ``body``."""
+    hits = [
+        n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == path[0]
+    ]
+    if len(path) == 1:
+        return [n for n in hits if not isinstance(n, ast.ClassDef)]
+    return [h for c in hits if isinstance(c, ast.ClassDef) for h in _find_defs(c.body, path[1:])]
+
+
 def _remove_defs(text: str, qualnames: list[list[str]]) -> str | None:
     tree = ast.parse(text)
     lines = text.splitlines(keepends=True)
     cut: list[tuple[int, int]] = []
     emptied: list[ast.ClassDef] = []
 
-    def find(body: list[ast.stmt], path: list[str]) -> list[ast.stmt]:
-        hits = [
-            n
-            for n in body
-            if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == path[0]
-        ]
-        if len(path) == 1:
-            return [n for n in hits if not isinstance(n, ast.ClassDef)]
-        return [h for c in hits if isinstance(c, ast.ClassDef) for h in find(c.body, path[1:])]
-
     for qn in qualnames:
-        nodes = find(tree.body, qn)
+        nodes = _find_defs(tree.body, qn)
         if not nodes:
             return None
         for n in nodes:
@@ -223,3 +223,89 @@ def split_hidden(task_id: str, f2p: list[str], tests: dict[str, str]) -> tuple[l
     visible = sorted(n for n in f2p if unit_of(n) in visible_units)
     hidden = sorted(n for n in f2p if unit_of(n) not in visible_units)
     return visible, hidden, visible_files
+
+
+def _offset(text: str, line_starts: list[int], lineno: int, col: int) -> int:
+    """Character offset of an AST position (``col`` counts UTF-8 bytes)."""
+    start = line_starts[lineno - 1]
+    line = text[start:]
+    return start + len(line.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+
+
+def _drop_rows(text: str, qual: list[str], drop: set[int], rows: int) -> str | None:
+    """Remove entries ``drop`` of the one ``parametrize`` list (and a literal ``ids`` list) on function ``qual``.
+
+    Only a function with exactly one ``parametrize`` decorator whose ``argvalues`` is a literal list or tuple
+    of ``rows`` entries qualifies; anything else returns ``None``.
+    """
+    tree = ast.parse(text)
+    nodes = _find_defs(tree.body, qual)
+    if len(nodes) != 1:
+        return None
+    marks = [
+        d
+        for d in nodes[0].decorator_list
+        if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "parametrize"
+    ]
+    if len(marks) != 1:
+        return None
+    call = marks[0]
+    values = (
+        call.args[1] if len(call.args) >= 2 else next((k.value for k in call.keywords if k.arg == "argvalues"), None)
+    )
+    ids = call.args[2] if len(call.args) >= 3 else next((k.value for k in call.keywords if k.arg == "ids"), None)
+    lists = [values]
+    if isinstance(ids, ast.List | ast.Tuple):
+        lists.append(ids)
+    for node in lists:
+        if not isinstance(node, ast.List | ast.Tuple) or len(node.elts) != rows:
+            return None
+        if any(isinstance(e, ast.Starred) for e in node.elts):
+            return None
+    line_starts = [0]
+    for line in text.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    edits = []
+    for node in lists:
+        kept = [ast.get_source_segment(text, e) for i, e in enumerate(node.elts) if i not in drop]
+        if any(k is None for k in kept):
+            return None
+        start = _offset(text, line_starts, node.lineno, node.col_offset)
+        end = _offset(text, line_starts, node.end_lineno, node.end_col_offset)
+        edits.append((start, end, "[" + ", ".join(kept) + "]"))
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    try:
+        ast.parse(text)
+    except SyntaxError:
+        return None
+    return text
+
+
+def split_rows(
+    task_id: str, f2p: list[str], tests: dict[str, str], collected: list[str]
+) -> tuple[list[str], list[str], dict[str, str]] | None:
+    """Hide parametrized rows when the failing tests are rows of one function.
+
+    ``collected`` is every node id the fix run reported, in collection order, which is the order of the
+    ``parametrize`` list. ``ceil(k/2)`` of the k failing rows stay visible (picked by a hash of the task id);
+    the others are cut from the visible copy's ``parametrize`` list, and the hidden copy at the same path is
+    the file as the fix has it. Returns ``None`` when the test does not have that shape.
+    """
+    units = {unit_of(n) for n in f2p}
+    if len(units) != 1 or len(f2p) < 2 or not all(n.endswith("]") for n in f2p):
+        return None
+    unit = units.pop()
+    path, *qual = unit.split("::")
+    if path not in tests or not qual:
+        return None
+    rows = [n for n in collected if unit_of(n) == unit]
+    if not set(f2p) <= set(rows):
+        return None
+    ordered = sorted(f2p, key=lambda n: hashlib.sha256(f"{task_id}|{n}".encode()).hexdigest())
+    visible = set(ordered[: math.ceil(len(f2p) / 2)])
+    hidden = [n for n in ordered if n not in visible]
+    new = _drop_rows(tests[path], qual, {rows.index(n) for n in hidden}, len(rows))
+    if new is None:
+        return None
+    return sorted(visible), sorted(hidden), {**tests, path: new}

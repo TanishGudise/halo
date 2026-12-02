@@ -72,6 +72,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         args.repos.split(",") if args.repos else None,
         newer_than,
         args.max_candidates_per_repo,
+        args.keep_no_hidden,
     )
     sys.stdout.write(
         json.dumps({k: report[k] for k in ("tasks", "tasks_with_hidden", "candidates", "candidates_tried", "seconds")})
@@ -200,6 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--workers", type=int, default=6)
     sm.add_argument("--runner", default="auto", choices=["auto", "docker", "bwrap", "local"])
     sm.add_argument("--unsandboxed", action="store_true", help="allow --runner local (no isolation)")
+    sm.add_argument(
+        "--keep-no-hidden",
+        action="store_true",
+        help="keep tasks with no hidden fail-to-pass test (rejected by default; has_hidden_f2p marks them)",
+    )
     sm.add_argument("--repos", default=None, help="comma-separated owner/name subset of the pool")
     sm.add_argument(
         "--newer-than-split",

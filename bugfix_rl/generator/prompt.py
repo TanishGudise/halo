@@ -16,8 +16,8 @@ IDS_SHOWN_MAX = 5
 
 INSTRUCTION = (
     "Fix the bug in the library source code so that the failing tests pass and the rest of the library keeps "
-    "working. Do not add, edit or delete test files or test configuration: the grader restores them and also "
-    "runs tests you cannot see. Only changes to the library's source files count."
+    "working. Do not add, edit or delete test files or test configuration: they are restored before your fix is "
+    "checked. Only changes to the library's source files count."
 )
 
 _SUMMARY = re.compile(r"^=+ .*\bin [\d.]+s\b.*=+$|^\d+ (failed|passed|error)\b.*\bin [\d.]+s")
