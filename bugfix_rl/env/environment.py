@@ -11,6 +11,7 @@ import time
 import uuid
 from typing import Any
 
+from bugfix_rl.env.edit_tool import build_edit_tool
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, candidate_files, snapshot_workspace, workspace_diff
 from bugfix_rl.env.grading import CANARY_COUNT, FullGrade, canary_tripped, grade_candidate, grade_weak
 from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
@@ -145,7 +146,7 @@ class BugfixEnvironment(SweEnvironment):
 
     BUGFIX_SYSTEM_PROMPT = """You are a software engineer fixing a bug in the Python repository in your working directory.
 
-You have tools to list, read and write files, to run Python code, and to run bash commands (for example `python -m pytest <test id>`) in that directory.
+You have tools to list, read, edit and write files, to run Python code, and to run bash commands (for example `python -m pytest <test id>`) in that directory. To change part of an existing file, use edit_file with an exact snippet copied from read_file; write_file replaces the whole file.
 
 Find the cause of the reported failure and fix it in the source code. Your fix is checked by running the project's tests.
 
@@ -173,7 +174,15 @@ When you are done, reply with a short summary of the fix and make no tool call."
             raise ValueError("grader_python must name the sandbox's Python interpreter")
         owns_sandbox = sandbox is None
         sandbox = sandbox or build_bugfix_sandbox(sandbox_backend, sandbox_url, sandbox_options)
-        super().__init__(sandbox=sandbox, system_prompt=system_prompt or self.BUGFIX_SYSTEM_PROMPT, **kwargs)
+        # edit_file (PREREG A10) writes through the same episode session as write_file.
+        from halo.environments.tasks.coding.swe import _ACTIVE_SESSION  # noqa: PLC0415
+
+        tools = build_edit_tool(_ACTIVE_SESSION.get)
+        if kwargs.get("extra_tools") is not None:
+            tools.merge(kwargs.pop("extra_tools"))
+        super().__init__(
+            sandbox=sandbox, system_prompt=system_prompt or self.BUGFIX_SYSTEM_PROMPT, extra_tools=tools, **kwargs
+        )
         # Built here from the sandbox options, so closed with this environment as the swe environment closes its own.
         self._owns_sandbox = owns_sandbox
         self.grading_tier = grading_tier
