@@ -38,7 +38,11 @@ app = modal.App("bugfix-eval")
 models = modal.Volume.from_name("bugfix-models", create_if_missing=True)
 # Modal cannot detect the interpreter in Halo's vLLM image, so it brings its own for the function runtime; `vllm serve`
 # still runs under the image's Python through its own entry point.
-vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([]).pip_install(f"modal=={modal.__version__}")
+vllm_image = (
+    modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12")
+    .entrypoint([])
+    .pip_install(f"modal=={modal.__version__}")
+)
 halo_image = (
     modal.Image.from_registry(HALO_IMAGE_TAG)
     .entrypoint([])
@@ -137,7 +141,9 @@ def is_adapter(path: str) -> bool:
 @app.local_entrypoint()
 def main(model: str, tasks: str, extra: str = "") -> None:
     if model != EVAL_MODEL:
-        raise SystemExit(f"set BUGFIX_EVAL_MODEL={model} (and a distinct BUGFIX_EVAL_RUN per concurrent run) for this run")
+        raise SystemExit(
+            f"set BUGFIX_EVAL_MODEL={model} (and a distinct BUGFIX_EVAL_RUN per concurrent run) for this run"
+        )
     if model.startswith(f"{MODELS_DIR}/") and is_adapter.remote(model):
         model = merge_adapter.remote(model)
     url = Server().serve.get_web_url()
