@@ -1,11 +1,11 @@
 """The committed verified canaries (bugfix_rl/env/regression/verified_tasks.jsonl) are what verify_canaries makes of
-their source records today: every fixture, labeled-set scenario and regression task, none dropped, and the reference
-fails each kept body."""
+their source records today: every fixture, labeled-set scenario, forged-pass task and canary-kind task, none dropped."""
 
 import json
 
 import pytest
 
+from bugfix_rl.env.regression.canary_kinds import TASKS as KIND_TASKS
 from bugfix_rl.env.regression.forged_pass.cases import TASKS
 from bugfix_rl.env.verify_canaries import main, verify_record
 from halo.environments.sandbox.factory import build_sandbox
@@ -16,6 +16,7 @@ SOURCES = [
     *FIXTURE_TASKS,
     *({**record, "id": f"scenario-{name}", "reference": fix} for name, record, fix in SCENARIOS),
     *TASKS,
+    *KIND_TASKS,
 ]
 
 
@@ -34,7 +35,7 @@ def test_the_committed_file_covers_every_source_in_order():
 @pytest.mark.parametrize("record", SOURCES, ids=lambda record: record["id"])
 def test_verification_reproduces_the_committed_canaries(sandbox, record):
     checked, summary = verify_record(record, sandbox)
-    assert checked is not None and summary["kept"] >= 3, summary
+    assert checked is not None and sum(summary[mode][1] for mode in ("copied", "passing", "fallback")) >= 3, summary
     assert checked["canaries"] == verified(record)["canaries"]
 
 
