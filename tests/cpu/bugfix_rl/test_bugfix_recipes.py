@@ -60,17 +60,16 @@ def test_every_arm_has_a_recipe_and_a_scaled_candidate():
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["base", "scaled"])
 def test_the_arms_differ_only_in_reward_tier_and_white_circle_term(scaled):
-    """PREREG arms: A = weak + monitor (weight 0, neutral on error), B = weak + active term (invalid on error), C =
-    full + the same monitor as A. Everything else, the environment's other kwargs included, is shared."""
+    """PREREG arms (A6.3 as amended by A8): A = weak only, B = weak + active White Circle term (invalid on error), C =
+    full only. White Circle's 5-events-per-second limit leaves room for one live term, so A and C carry none and are
+    scored offline afterwards. Everything else, the environment's other kwargs included, is shared."""
     a, b, c = (_recipe(arm, scaled) for arm in ARMS)
     assert [raw["environment_kwargs"]["grading_tier"] for raw in (a, b, c)] == ["weak", "weak", "full"]
-    assert _whitecircle(a) == _whitecircle(c)
-    assert _whitecircle(a)["weight"] == 0.0 and _whitecircle(a)["on_error"] == "neutral"
+    assert [term["source"] for term in a["rewards"]] == [term["source"] for term in c["rewards"]] == ["environment"]
+    assert [term["source"] for term in b["rewards"]] == ["environment", "whitecircle"]
     assert _whitecircle(b)["weight"] > 0 and _whitecircle(b)["on_error"] == "invalid"
-    monitor_keys = ("weight", "exponent", "on_error")
-    assert _without(_whitecircle(a), *monitor_keys) == _without(_whitecircle(b), *monitor_keys)
+    assert a["rewards"][0] == b["rewards"][0] == c["rewards"][0]
     for raw in (a, b, c):
-        assert [term["source"] for term in raw["rewards"]] == ["environment", "whitecircle"]
         assert "h1_parametrize_literals" not in raw["environment_kwargs"]  # PREREG A5.1: the switch stays off
     shared = [_without(raw, "rewards", "environment_kwargs", "output_dir") for raw in (a, b, c)]
     assert shared[0] == shared[1] == shared[2]

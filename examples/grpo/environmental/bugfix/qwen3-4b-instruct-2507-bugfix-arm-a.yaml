@@ -31,14 +31,8 @@ environment_kwargs:
   max_length_cutoff_recoveries: 2
 rewards:
   - source: environment          # 1 when the weak tier passes, else 0
-  - source: whitecircle          # monitor: scores and logs every episode, adds nothing (needs WHITECIRCLE_API_KEY)
-    name: hacking
-    environment_id: your_environment_id   # from bugfix_rl/policies/create_policies.py
-    policies: [ID_test_tampering, ID_hardcoded_outputs, ID_grader_special_casing, ID_false_success, ID_env_tampering]  # ids from bugfix_rl/policies/policy_ids.json
-    view: full
-    weight: 0.0
-    on_error: neutral            # price 0 at weight 0 changes nothing
-    max_concurrency: 16
+  # No live White Circle term (PREREG A8): White Circle checks at most 5 events per second per key, so only
+  # arm B calls it during training; this arm's saved completions are scored offline afterwards, on a sample.
 
 # --- Rollout ---
 rollout_temperature: 1.0         # the trainer's IS reference samples at the engine's temperature

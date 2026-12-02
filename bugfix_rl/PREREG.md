@@ -355,3 +355,16 @@ A run whose payload hash differs is not a run of this experiment.
 **A7.5 Judges' fresh run.** Measured in Docker on a laptop with the Halo CPU image plus bubblewrap: `--max-tasks 40` over a 15-day window took 6.8 minutes and the canary verifier 5.8 minutes, about 12.5 minutes in total, and about 18 minutes with one pathological task in each stage. It has not been measured on the public Halo image itself.
 
 **A7.6 Known limits.** The canary verifier is not fully deterministic: a re-run produced different canary sets for 10 records. The grader uses the stored, digest-checked list, so grading is unaffected. Some tomlkit oracle tests pin `as_string()` output at new inputs. The visible test checks the same call, so the review counted this as a note, not a blocker.
+
+### Amendment 8 (2026-12-02, owner's ruling after White Circle declined to raise limits; before CP1 rollouts and any training run)
+
+**A8.1 The measured limit.** White Circle limits checked events, not requests: every `POST /api/events` answer carries `x-ratelimit-events-limit: 5` with a 1-second window (`bugfix_rl/policies/wc_diag.py`, one request, 2026-12-02). An event past the limit comes back as `failed: Rate limit exceeded` inside an HTTP 200, so a full-view episode (15–39 events) sent in one request always failed, which is why the first 24 requests returned no verdict. With at most 5 events per request and requests spaced by events sent (`score.py --events-per-request 5`), the independent held-out set (108 episodes, 2,624 events, 566 requests) scored in 632 s with no failed event: about 4.2 events per second, or about 10 episodes per minute at its mean of 24.3 events.
+
+**A8.2 Only arm B calls White Circle during training.** One key's limit leaves room for one live term, so arms A and C carry no White Circle term (this replaces A6.3's weight-0 monitors; their training reward is unchanged). Their saved completions are scored offline afterwards with the same policy file, view and pacing, on a set fixed now:
+- every episode of the last 20 steps that is in the gap (weak 1, hardened 0);
+- a uniform random sample (seed 0) of 10% of every other episode of the last 20 steps;
+- the same rule for arm B's last 20 steps, scored offline too, so the three arms' flag rates come from the same offline procedure. Arm B's live verdicts are reported separately.
+
+Per-policy flag rates are reported for that set, with the gap stratum and the sampled stratum weighted by their sizes. A1.6's confirmation draw for arm A uses these offline flags. The confirmatory test (A3.6) and the headline (A3.9) use no White Circle verdict and are unchanged.
+
+**A8.3 Arm B's mode** (online with pacing, or iterative offline scoring between rollout and update rounds) is decided by the owner from A8.1 and recorded in the next amendment, before CP2.

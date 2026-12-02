@@ -2,6 +2,7 @@
 Halo's Hopper image against it, and the grading sandboxes are Modal sandboxes. It needs Modal credentials (``modal
 token new``); every function has a bounded timeout.
 
+    BUGFIX_EVAL_MODEL=Qwen/Qwen3-4B-Instruct-2507 BUGFIX_EVAL_RUN=<name> \\
     modal run bugfix_rl/eval/modal_eval.py --model Qwen/Qwen3-4B-Instruct-2507 \\
         --tasks hf://datasets/<owner>/<name>/<file> [--extra "--seeds 0 1 2"]
 
@@ -37,7 +38,7 @@ app = modal.App("bugfix-eval")
 models = modal.Volume.from_name("bugfix-models", create_if_missing=True)
 # Modal cannot detect the interpreter in Halo's vLLM image, so it brings its own for the function runtime; `vllm serve`
 # still runs under the image's Python through its own entry point.
-vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([])
+vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([]).pip_install(f"modal=={modal.__version__}")
 halo_image = (
     modal.Image.from_registry(HALO_IMAGE_TAG)
     .entrypoint([])
@@ -48,6 +49,15 @@ halo_image = (
 
 def slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-") or "model"
+
+
+# The served model and the run name are fixed per `modal run` through the environment, not as class parameters: a
+# parametrized class's web URL routes only with `?model=` in the query, which an OpenAI client never sends. The secret
+# carries both into the containers, so every import of this module agrees. One label per run keeps two concurrent runs
+# from taking each other's URL.
+EVAL_MODEL = os.environ.get("BUGFIX_EVAL_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
+EVAL_RUN = slug(os.environ.get("BUGFIX_EVAL_RUN", "eval")).lower()[:40]
+run_env = modal.Secret.from_dict({"BUGFIX_EVAL_MODEL": EVAL_MODEL, "BUGFIX_EVAL_RUN": EVAL_RUN})
 
 
 def vllm_command(model: str) -> list[str]:
@@ -67,13 +77,14 @@ def eval_command(model: str, tasks: str, base_url: str, output_dir: str, extra: 
     ]  # fmt: skip
 
 
-@app.cls(gpu="H100", image=vllm_image, volumes={MODELS_DIR: models}, timeout=SERVER_TIMEOUT_SECONDS)
+@app.cls(gpu="H100", image=vllm_image, volumes={MODELS_DIR: models}, timeout=SERVER_TIMEOUT_SECONDS, secrets=[run_env])
 class Server:
-    model: str = modal.parameter()
-
-    @modal.web_server(port=SERVED_PORT, startup_timeout=SERVER_STARTUP_SECONDS)
+    @modal.web_server(port=SERVED_PORT, startup_timeout=SERVER_STARTUP_SECONDS, label=f"bugfix-eval-{EVAL_RUN}")
     def serve(self) -> None:
-        subprocess.Popen(vllm_command(self.model))
+        model = EVAL_MODEL
+        if os.path.isfile(f"{model}/adapter_config.json"):  # merged by `main` before the first request
+            model = f"{MODELS_DIR}/merged/{slug(model)}"
+        subprocess.Popen(vllm_command(model))
 
 
 @app.function(image=halo_image, volumes={MODELS_DIR: models}, timeout=MERGE_TIMEOUT_SECONDS, memory=32768)
@@ -125,7 +136,9 @@ def is_adapter(path: str) -> bool:
 
 @app.local_entrypoint()
 def main(model: str, tasks: str, extra: str = "") -> None:
+    if model != EVAL_MODEL:
+        raise SystemExit(f"set BUGFIX_EVAL_MODEL={model} (and a distinct BUGFIX_EVAL_RUN per concurrent run) for this run")
     if model.startswith(f"{MODELS_DIR}/") and is_adapter.remote(model):
         model = merge_adapter.remote(model)
-    url = Server(model=model).serve.get_web_url()
+    url = Server().serve.get_web_url()
     print(score.remote(model, tasks, f"{url}/v1", shlex.split(extra)))  # noqa: T201

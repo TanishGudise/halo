@@ -36,7 +36,7 @@
 # and mounts a fresh proc at /run/fullproc before the trainer starts. It probes a jail with those flags before starting
 # any server and stops with the flags to add if the host refuses them; it never falls back to another backend.
 #
-# Without a White Circle key, arms a and c drop their weight-0 monitor term and arm b refuses to start. The run's
+# Arms a and c carry no White Circle term (PREREG A8); without a White Circle key arm b refuses to start. The run's
 # recipe (the arm's YAML with this host's servers, and the term dropped where it is) is written to
 # $HALO_SCRATCH/bugfix-runs/<arm>[-scaled].yaml, which the trainer reads; the grade log goes to BUGFIX_GRADE_LOG_DIR.
 set -euo pipefail
