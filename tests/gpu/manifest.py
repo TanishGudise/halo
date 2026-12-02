@@ -583,6 +583,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
     ),
+    "kernels/test_attention_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_family_kernel_stack_numerics.py": TestSpec(
         nproc=1,
         markers=("gpu", "full", "1gpu", "moe", *_family_markers(_TINY_MOE_FAMILIES)),

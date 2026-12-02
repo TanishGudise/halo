@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, and the block and message attention residuals as plain matmuls, or on CUDA
+as the attention-residual kernels, which a registered warm-up compiles at load."""
 
 from __future__ import annotations
 
@@ -13,9 +14,12 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
+from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -26,6 +30,13 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+
+# The attention residuals the kernels run, Inkling 2's and Inkling-2-Mini's copies.
+_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -45,11 +56,35 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+def uses_attention_residual_kernels(block_states: torch.Tensor) -> bool:
+    """The attention residuals run on the Triton kernels (``halo/kernels/attention_residual.py``) on CUDA unless
+    ``HALO_ATTENTION_RESIDUAL_KERNELS=0``; read per call."""
+    return block_states.is_cuda and env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
+
+
+def _residual_norm_eps(norm: nn.Module) -> float:
+    """The kernels normalize with no weight, so a residual's norm that gained one is refused rather than dropped."""
+    names = [name for name, _ in norm.named_parameters()]
+    if names:
+        raise TypeError(
+            f"{type(norm).__name__} holds parameters {names}, which the attention-residual kernels would ignore; set "
+            "HALO_ATTENTION_RESIDUAL_KERNELS=0 or teach the kernels the weight."
+        )
+    return norm.eps
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks, or on CUDA
+    the one kernel per direction of ``attention_residual``. Under SDPA the memory-efficient kernel's backward holds a
+    gradient tile of a whole query block per position, three times this peak at Inkling-2-Small's width; upstream's
+    attention interface runs the eager attention for this family, the same two matmuls."""
+    if uses_attention_residual_kernels(block_states):
+        hidden_size = partial_block_states.shape[-1]
+        queries = self.query.float().view(-1, hidden_size)
+        out = attention_residual(
+            block_states, partial_block_states, queries, _residual_norm_eps(self.norm), hidden_size**-0.5
+        )
+        return out.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -80,7 +115,14 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads; on CUDA the
+    ``attention_residual`` kernels."""
+    if uses_attention_residual_kernels(block_states):
+        hidden_size = partial_block_states.shape[-1]
+        queries = self.query[loop_layer_idx].float()
+        return attention_residual(
+            block_states, partial_block_states, queries, _residual_norm_eps(self.norm), hidden_size**-0.5
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -325,8 +367,28 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def warm_inkling2_attention_residuals(model: nn.Module) -> None:
+    """Compile the attention-residual kernels each CUDA residual of ``model`` runs, at the run dtype of its block states
+    and every stack width its layers reach, so no step compiles one. Rank-local; a no-op off CUDA or with the knob
+    off."""
+    layouts = set()
+    for module in model.modules():
+        if not isinstance(module, _RESIDUAL_CLASSES) or not uses_attention_residual_kernels(module.query):
+            continue
+        config = module.config
+        blocks = -(-config.num_hidden_layers // config.n_layers_per_attn_res_block)
+        layouts.add((module.query.device, config.hidden_size, blocks))
+    if not layouts:
+        return
+    # The block states are the decoder's hidden states, in the input embedding's dtype.
+    dtype = model.get_input_embeddings().weight.dtype
+    for device, hidden, blocks in sorted(layouts, key=str):
+        warm_attention_residual_kernels(device, dtype, hidden, blocks)
+
+
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the attention-residual kernels' warm-up."""
+    register_kernel_warmup(warm_inkling2_attention_residuals)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
