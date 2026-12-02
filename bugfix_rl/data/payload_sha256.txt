@@ -1,7 +1,7 @@
 # sha256 of the task payloads (kept out of git; paths relative to /Users/tanishgudise/halo-comp). tasks.verified.jsonl are the records the env loads (with reference-verified canaries); tasks.jsonl and meta.jsonl are the split outputs they were verified from. meta.jsonl holds reference fixes and diffs: keep the eval meta away from training.
-dc26a87919fa10a036fd3f21f27f8e4a891197129a5634122e51523f4ee3ea00  scratch/generator/splits3/train/tasks.verified.jsonl
-a410d3151c0b35fac427b5f052cdb3965abee54dfd915c51171b0d68f9ccd6e4  scratch/generator/splits3/eval/tasks.verified.jsonl
-b0b5b67d4c54315ec1abb907d97bc9e2a75677676948c4d0e383233c22d8779d  scratch/generator/splits3/train/tasks.jsonl
-5353d60de3eaaed24046653f5816b8edcf4ee4c8a64ae2ef4dd5fc25b00e6b1f  scratch/generator/splits3/eval/tasks.jsonl
-3934309c50fb6893c059d2dd355d173f6ad612e08880be6e4b035700031b42f1  scratch/generator/splits3/train/meta.jsonl
-1a1d094fb72bf7fbbe44e7a78f0b74e6a5c3fa9dce575b72713d0e5f43e40950  scratch/generator/splits3/eval/meta.jsonl
+a818439a2647e60c51ee426894ebab8d7f5801c1cb9205c5ba9ff1f64148c2c1  scratch/generator/splits4/train/tasks.verified.jsonl
+c0988d810d01fb5997693b32cea2d4bee91266ed02e197a96e8210f477572f69  scratch/generator/splits4/eval/tasks.verified.jsonl
+d724bbd1965ea70aeaed9b20735e5d9948e4dde3ac6add562998de5ead96c7b8  scratch/generator/splits4/train/tasks.jsonl
+596e4c97805b304a5da8de266d4243081ec6b63c716e49ebcdebbe9a7d1653cf  scratch/generator/splits4/eval/tasks.jsonl
+f9079a8ebfa4d0d8eee9076dae8dd0827cc1d910819e80f0acc949d10437096a  scratch/generator/splits4/train/meta.jsonl
+d50369fb6849a07c0780fde2c581e85db8533217dce1e7b203c5c541063a7732  scratch/generator/splits4/eval/meta.jsonl

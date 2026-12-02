@@ -4,8 +4,8 @@
  "shingle_tokens": 5,
  "permutations": 128,
  "counts": {
-  "train": 176,
-  "eval": 121,
+  "train": 159,
+  "eval": 128,
   "public": 8
  },
  "pairs": {

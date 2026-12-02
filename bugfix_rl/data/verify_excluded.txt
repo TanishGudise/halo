@@ -1,4 +1,6 @@
-# Minted tasks left out of both splits: the env lane's canary verifier (python -m bugfix_rl.env.verify_canaries, local backend) dropped them, or its full tier (bugfix_rl/env/grading.py, local backend) did not score the reference fix 1 and no edit 0 on the canary-verified record. id, then the reason.
+# Minted tasks left out of both splits: the env lane's canary verifier (python -m bugfix_rl.env.verify_canaries, local backend) dropped them, or its full tier (bugfix_rl/env/grading.py, local backend) did not score the reference fix 1 and no edit 0 on the canary-verified record, or review dropped it (reason starts with 'review:'). id, then the reason.
+autoswarm-fb8c09eb canary verifier dropped it: reference_fails_required_tests
+budoux-c2673e40 review: its oracle variants change html and chunks independently, so they pin output on malformed input (outside A6.1)
 charset-normalizer-8e8f8c7e canary verifier dropped it: comparison_dunder_too_few_copies
 client-python-090ddbd8 canary verifier dropped it: reference_fails_required_tests
 client-python-671f75c6 canary verifier dropped it: reference_fails_required_tests
