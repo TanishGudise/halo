@@ -18,7 +18,7 @@ from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.fused_modules import (
     _fused_glu_forward,
     _native_rms_norm_class,
@@ -28,6 +28,7 @@ from halo.model_loading.liger.fused_modules import (
     native_rms_norm_forward,
 )
 from tests.common.models import TINY_LAGUNA_CONFIG, TINY_QWEN35_MOE_CONFIG
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 NativeNorm = _native_rms_norm_class(Gemma4RMSNorm, casting_mode="gemma")
 
@@ -120,7 +121,8 @@ def test_the_casting_mode_is_observable_in_bf16():
 def test_the_applier_installs_each_familys_casting_mode(spec):
     """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
     module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    names = spec.rms_norm + spec.weightless_rms_norm
+    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in names})
     apply_fused_modules(staged, spec, {"rms_norm": True})
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
@@ -142,6 +144,109 @@ def test_the_applier_installs_each_familys_casting_mode(spec):
             f"{name}: the installed {spec.rms_norm_casting_mode!r} mode mismatches the eager norm on "
             f"{installed_mismatch:.1%} of outputs, the {other_mode!r} mode on {other_mismatch:.1%}"
         )
+
+
+WEIGHTLESS_SPECS = [s for s in LIGER_FAMILY_SPECS if s.weightless_rms_norm]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("spec", WEIGHTLESS_SPECS, ids=lambda s: s.model_types[0])
+def test_the_applier_installs_the_native_kernel_on_each_weightless_norm(spec, dtype):
+    """On CPU torch's ``rms_norm`` decomposes into the eager ops, so the swap is exact here; CUDA's fused kernel is held
+    to the eager norm in tests/gpu/kernels/test_liger_family_kernels.py."""
+    module = importlib.import_module(spec.modeling_module)
+    names = spec.rms_norm + spec.weightless_rms_norm
+    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in names})
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    torch.manual_seed(0)
+    x = (torch.randn(3, 5, 4, 96) * 3).to(dtype)
+    grad = torch.randn(3, 5, 4, 96).to(dtype)
+    for name in spec.weightless_rms_norm:
+        eager_cls = getattr(module, name)
+        installed = getattr(staged, name)(1e-6)
+        assert type(installed) is not eager_cls, f"{name}: the applier installed no native norm"
+        assert type(installed).forward is native_rms_norm_forward and not installed.with_scale
+        x_eager, x_native = x.clone().requires_grad_(), x.clone().requires_grad_()
+        out_eager, out_native = eager_cls(1e-6)(x_eager), installed(x_native)
+        out_eager.backward(grad)
+        out_native.backward(grad)
+        assert out_native.dtype == out_eager.dtype == dtype
+        assert torch.equal(out_native, out_eager), f"{name}: the native norm's output differs"
+        assert torch.equal(x_native.grad, x_eager.grad), f"{name}: the native norm's input gradient differs"
+
+
+class _NormThatGrewAWeight(torch.nn.Module):
+    """A listed weightless class after an upstream change gave it a weight."""
+
+    def __init__(self, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.full((96,), 2.0))
+
+    def forward(self, hidden_states):
+        return hidden_states * self.weight
+
+
+def test_a_listed_weightless_norm_holding_a_weight_is_refused():
+    """Both appliers raise, naming the class, rather than drop the weight."""
+    spec = LigerFamilySpec(
+        model_types=("x",),
+        modeling_module="m",
+        rms_norm_kernel="native",
+        weightless_rms_norm=("_NormThatGrewAWeight",),
+    )
+    staged = SimpleNamespace(__name__="m", _NormThatGrewAWeight=_NormThatGrewAWeight)
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    with pytest.raises(TypeError, match="_NormThatGrewAWeight is listed as a weightless RMSNorm but holds parameters"):
+        staged._NormThatGrewAWeight(1e-6)
+    with pytest.raises(TypeError, match="_NormThatGrewAWeight is listed as a weightless RMSNorm but holds parameters"):
+        apply_fused_modules_to_model(_NormThatGrewAWeight(1e-6), spec, {"rms_norm": True})
+
+
+def test_a_weightless_norm_needs_the_native_kernel():
+    with pytest.raises(ValueError, match="only the native kernel serves a norm with no weight"):
+        LigerFamilySpec(model_types=("x",), modeling_module="m", weightless_rms_norm=("XUnweightedRMSNorm",))
+
+
+def test_instance_patched_weightless_norms_leave_inkling2_mini_unchanged():
+    """Every weightless norm of a built Inkling-2-Mini (block and message residuals, message gates, value norms) is
+    bound, and the model's logits and every gradient stay bit-identical on CPU."""
+    spec = _spec("inkling2_loop_text")
+
+    def run(patch: bool):
+        torch.manual_seed(0)
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name.endswith("query") or "_message_gate." in name:
+                    param.normal_(std=0.2)
+        bound = 0
+        if patch:
+            apply_fused_modules_to_model(model, spec, {"rms_norm": True})
+            bound = sum(
+                1
+                for module in model.modules()
+                if type(module).__name__ in spec.weightless_rms_norm
+                and getattr(module.forward, "func", None) is native_rms_norm_forward
+            )
+        input_ids = torch.randint(3, 400, (2, 24), generator=torch.Generator().manual_seed(1))
+        logits = model(input_ids=input_ids, use_cache=False).logits
+        logits.float().square().mean().backward()
+        grads = {name: param.grad for name, param in model.named_parameters() if param.grad is not None}
+        return bound, logits.detach(), grads
+
+    _, eager_logits, eager_grads = run(patch=False)
+    bound, native_logits, native_grads = run(patch=True)
+    weightless = sum(
+        1
+        for module in tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).modules()
+        if type(module).__name__ in spec.weightless_rms_norm
+    )
+    assert bound == weightless > 0, f"bound {bound} of {weightless} weightless norms"
+    assert torch.equal(native_logits, eager_logits)
+    assert native_grads.keys() == eager_grads.keys()
+    assert any("_message_gate." in name for name in native_grads), "premise: the looped passes take a gradient"
+    assert all(torch.equal(native_grads[name], eager_grads[name]) for name in eager_grads)
 
 
 def _spec(model_type: str):

@@ -34,6 +34,9 @@ class LigerFamilySpec:
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
     # also serves weightless norms and is several times cheaper to launch and run.
     rms_norm_kernel: _RmsNormKernel = "liger"
+    # Weightless norms, exactly `x * rsqrt(mean(x²) + eps)` normalized in fp32 and cast back once, served by the native
+    # kernel alone under the same `rms_norm` flag.
+    weightless_rms_norm: tuple[str, ...] = ()
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
     gated_rms_norm: tuple[str, ...] = ()
@@ -70,7 +73,8 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.weightless_rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
@@ -95,6 +99,11 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
                 f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+            )
+        if self.weightless_rms_norm and self.rms_norm_kernel != "native":
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} lists weightless norms {self.weightless_rms_norm} under the "
+                f"{self.rms_norm_kernel!r} kernel; only the native kernel serves a norm with no weight"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -278,14 +287,15 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("InklingRMSNorm",),
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
-    # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary.
+    # carries no weight and normalizes in fp32 before the cast back. `Inkling2SoftcappedSwiGLU` softcaps the gate factor
+    # and up half, and positions enter as learned relative logits, so there is no rotary.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        weightless_rms_norm=("Inkling2UnweightedRMSNorm",),
     ),
     # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
     LigerFamilySpec(
@@ -294,6 +304,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        weightless_rms_norm=("Inkling2LoopUnweightedRMSNorm",),
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a

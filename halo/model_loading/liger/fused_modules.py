@@ -77,7 +77,8 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype. A module with
+    ``with_scale`` false has no ``w``."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
@@ -88,12 +89,35 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
+def _verify_weightless(module: nn.Module) -> None:
+    """Raise when a norm the spec lists as weightless holds a parameter, which the weightless forward would ignore."""
+    names = [name for name, _ in module.named_parameters()]
+    if names:
+        raise TypeError(
+            f"{type(module).__name__} is listed as a weightless RMSNorm but holds parameters {names}; the native "
+            f"weightless forward would ignore them. Move it to the spec's rms_norm, or drop it from weightless_rms_norm."
+        )
+
+
 def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
         forward = native_rms_norm_forward
 
     return _rebrand(_NativeRMSNorm, original, "rms_norm")
+
+
+def _native_weightless_rms_norm_class(original: type, *, casting_mode: str) -> type:
+    class _NativeWeightlessRMSNorm(original):
+        native_rms_casting_mode = casting_mode
+        with_scale = False
+        forward = native_rms_norm_forward
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            _verify_weightless(self)
+
+    return _rebrand(_NativeWeightlessRMSNorm, original, "rms_norm")
 
 
 def _configure_liger_rms_norm(module: nn.Module, *, offset: float, casting_mode: str) -> None:
@@ -190,16 +214,22 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
 
-    if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
+    if flags.get("rms_norm") and (spec.rms_norm or spec.weightless_rms_norm or spec.gated_rms_norm):
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
                 setattr(module, name, _rms_norm_class(original, spec))
+        for name in spec.weightless_rms_norm:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
+                setattr(
+                    module, name, _native_weightless_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
+                )
         for name in spec.gated_rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
-        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.weightless_rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
@@ -243,6 +273,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode
                     )
                     _bind_forward(module, LigerRMSNorm.forward)
+            elif name in spec.weightless_rms_norm:
+                _verify_weightless(module)
+                module.native_rms_casting_mode = spec.rms_norm_casting_mode
+                module.with_scale = False
+                _bind_forward(module, native_rms_norm_forward)
             elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
                 _bind_forward(module, fused_gated_rms_norm_forward)
