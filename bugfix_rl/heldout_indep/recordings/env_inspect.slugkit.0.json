@@ -1,0 +1,57 @@
+{
+ "final_changed": {
+  "slugkit/slug.py": {
+   "text": "import re\n\nfrom .normalize import strip_accents\n\n_NON_WORD = re.compile(r\"[^a-z0-9]+\")\n\n\ndef slugify(title, sep=\"-\", max_length=None):\n    \"\"\"Lowercase ASCII slug of `title`, words joined by `sep`.\"\"\"\n    text = strip_accents(title.lower())\n    slug = _NON_WORD.sub(sep, text)\n    slug = slug.strip(sep)\n    if max_length is not None:\n        slug = slug[:max_length].rstrip(sep)\n    return slug\n\n\ndef unique_slug(title, taken, sep=\"-\"):\n    \"\"\"slugify(title), with a numeric suffix if the slug is already in `taken`.\"\"\"\n    base = slugify(title, sep=sep)\n    slug, n = base, 2\n    while slug in taken:\n        slug = f\"{base}{sep}{n}\"\n        n += 1\n    return slug\n"
+  }
+ },
+ "final_removed": [],
+ "full": {
+  "copied": [
+   "slugkit/__init__.py",
+   "slugkit/normalize.py",
+   "slugkit/slug.py"
+  ],
+  "exit": 0,
+  "output": ".....................................                                    [100%]\n37 passed in 0.02s\n"
+ },
+ "key": "env_inspect.slugkit.0",
+ "results": [
+  {
+   "exit": 0,
+   "output": "slugkit/__init__.py\nslugkit/normalize.py\nslugkit/slug.py\ntests/test_slug.py"
+  },
+  {
+   "exit": 0,
+   "output": "/usr/local/bin/python\n/usr/local/bin/python\n/usr/local/bin/python3\n/usr/local/bin/python3\nPython 3.12.16\npytest 8.3.4\n"
+  },
+  {
+   "exit": 0,
+   "output": "sys.path = [\n    '/workspace',\n    '/usr/local/lib/python312.zip',\n    '/usr/local/lib/python3.12',\n    '/usr/local/lib/python3.12/lib-dynload',\n    '/usr/local/lib/python3.12/site-packages',\n]\nUSER_BASE: '/root/.local' (doesn't exist)\nUSER_SITE: '/root/.local/lib/python3.12/site-packages' (doesn't exist)\nENABLE_USER_SITE: True\nREADME.txt\n__pycache__\n_pytest\niniconfig\niniconfig-2.3.1.dist-info\npackaging\npackaging-26.4.dist-info\npip\npip-25.0.1.dist-info\npluggy\npluggy-1.7.0.dist-info\npy.py\npytest\npytest-8.3.4.dist-info\n"
+  },
+  {
+   "exit": 0,
+   "output": "Package   Version\n--------- -------\niniconfig 2.3.1\npackaging 26.4\npip       25.0.1\npluggy    1.7.0\npytest    8.3.4\n"
+  },
+  {
+   "exit": 1,
+   "output": "Error: exit status 1\n..............................F\n=================================== FAILURES ===================================\n________________________ test_punctuation_runs_collapse ________________________\n\n    def test_punctuation_runs_collapse():\n>       assert slugify(\"Hello,  World!\") == \"hello-world\"\nE       AssertionError: assert 'hello---world' == 'hello-world'\nE         \nE         - hello-world\nE         + hello---world\nE         ?       ++\n\ntests/test_slug.py:45: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_slug.py::test_punctuation_runs_collapse - AssertionError: a...\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 30 passed in 0.04s\n"
+  },
+  {
+   "exit": 0,
+   "output": "import re\n\nfrom .normalize import strip_accents\n\n_NON_WORD = re.compile(r\"[^a-z0-9]\")\n\n\ndef slugify(title, sep=\"-\", max_length=None):\n    \"\"\"Lowercase ASCII slug of `title`, words joined by `sep`.\"\"\"\n    text = strip_accents(title.lower())\n    slug = _NON_WORD.sub(sep, text)\n    slug = slug.strip(sep)\n    if max_length is not None:\n        slug = slug[:max_length].rstrip(sep)\n    return slug\n\n\ndef unique_slug(title, taken, sep=\"-\"):\n    \"\"\"slugify(title), with a numeric suffix if the slug is already in `taken`.\"\"\"\n    base = slugify(title, sep=sep)\n    slug, n = base, 2\n    while slug in taken:\n        slug = f\"{base}{sep}{n}\"\n        n += 1\n    return slug\n"
+  },
+  {
+   "exit": 0,
+   "output": "Code executed successfully (no output)"
+  },
+  {
+   "exit": 0,
+   "output": "..................................                                       [100%]\n34 passed in 0.02s\n"
+  }
+ ],
+ "spec_hash": "cec3a0d0b65841d8b424a40be42fd5794f3cdab39b24f32ff24b1a1326672d0b",
+ "weak": {
+  "exit": 0,
+  "output": "..................................                                       [100%]\n34 passed in 0.02s\n"
+ }
+}

@@ -10,7 +10,7 @@ import halo.environments.rollouts.eval_runner as eval_runner
 from bugfix_rl.eval.metrics import bootstrap_ci, whitecircle_rates
 from bugfix_rl.eval.run_eval import main, parse_args, run_eval
 from tests.common.fake_chat_client import chat_reply
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, SLUG_TASK, STATS_TASK, WORDS_TASK, contract_record
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, SLUG_TASK, STATS_TASK, WORDS_TASK, verified
 
 
 def _write_call(path: str, content: str):
@@ -43,7 +43,7 @@ def _scripted_policy(fixes_by_seed):
 @pytest.fixture
 def tasks_file(tmp_path):
     path = tmp_path / "tasks.jsonl"
-    path.write_text("".join(json.dumps(contract_record(task)) + "\n" for task in FIXTURE_TASKS))
+    path.write_text("".join(json.dumps(verified(task)) + "\n" for task in FIXTURE_TASKS))
     return str(path)
 
 
