@@ -143,6 +143,11 @@ def test_the_ep_layer_refuses_an_activation_computing_another_function_at_its_ca
         _adopted(_module(_ClampedInsteadOfCapped))
 
 
+# The largest absolute error of an fp32 tanh near |tanh| = 1, past the gate cap: _interpreter_tanh is off by up to
+# 8.6e-8 there and torch's fp32 tanh by 5.1e-8, against float64 on this probe's draw.
+_TANH_ABS_ERR = 1e-7
+
+
 @triton.jit
 def _interpreter_tanh(x):
     """tanh for Triton's interpreter, whose libdevice ``tanh`` returns None: odd, through ``exp(-2|x|)``, which stays
@@ -169,12 +174,20 @@ def interpreted_kernel_mismatches() -> list[str]:
     out = fused_glu._glu_forward(gate.float(), up.float(), combine)
     dgate, dup = torch.empty_like(gate.float()), torch.empty_like(up.float())
     fused_glu._glu_backward(gate.float(), up.float(), dout.float(), dgate, dup, combine)
+    # dgate carries 1 - tanh(gate / cap)^2, which cancels toward 0 past the gate cap: an fp32 tanh off by
+    # _TANH_ABS_ERR, then squared and subtracted from 1 (two roundings of u = eps / 2 near 1), leaves it off by up to
+    # 2 * _TANH_ABS_ERR + 2u, and the capped up's own error adds _TANH_ABS_ERR at the bracket's peak (under 1). Both
+    # scale by |dout| * UP_CAP. At this draw that bound is 3.8e-5; the fp32 formulas reach 1.5e-5 with this tanh and
+    # 1.0e-5 with torch's, while a wrong term is off by O(1).
+    unit_roundoff = torch.finfo(torch.float32).eps / 2
+    dgate_bound = dout.abs().max().item() * UP_CAP * (3 * _TANH_ABS_ERR + 2 * unit_roundoff)
+    bounds = {"out": 1e-5, "dgate": dgate_bound, "dup": 1e-5}
     for name, got, expected in zip(
         ("out", "dgate", "dup"), (out, dgate, dup), _kernel_math(gate, up, dout), strict=True
     ):
         gap = ((got.double() - expected).abs() / expected.abs().clamp(min=1.0)).max().item()
-        if gap > 1e-5:
-            found.append(f"{name}: {gap:.2e}")
+        if not gap <= bounds[name]:
+            found.append(f"{name}: {gap:.2e} over {bounds[name]:.1e}")
     return found
 
 
