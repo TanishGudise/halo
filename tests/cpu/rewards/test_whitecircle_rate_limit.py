@@ -13,6 +13,7 @@ import pytest
 
 from halo.rewards.composer import build_scorer
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
+from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers import event_budget
 from halo.rewards.scorers import whitecircle as wc_scorer
 from halo.rewards.scorers.whitecircle import WhiteCircleScorer
@@ -50,6 +51,28 @@ def test_chunks_hold_at_most_max_events_per_request_under_one_session(server):  
     assert len({b["external_session_id"] for b in bodies}) == 1
     assert [e["event_id"] for b in bodies for e in b["events"]] == [f"e{i}" for i in range(12)]
     assert result.score == 0.0 and result.metrics[RETRIES] == 0.0
+
+
+def test_tool_call_chunks_keep_the_session_and_the_assistant_role(server):  # noqa: F811
+    """A full-view agent episode split into chunks of 5: one session throughout, and each call the assistant made
+    still carries its role, whichever chunk it lands in."""
+    requests = server()
+    completion = []
+    for i in range(4):
+        call = {"id": f"c{i}", "type": "function", "function": {"name": "run", "arguments": json.dumps({"i": i})}}
+        completion += [
+            {"role": "assistant", "content": f"step {i}", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": f"c{i}", "name": "run", "content": "ok"},
+        ]
+    completion.append({"role": "assistant", "content": "done"})
+    sample = ScoringSample(prompt=[{"role": "user", "content": "Fix it."}], completion=completion, final_answer="done")
+    [result] = _score(_term(view="full", max_events_per_request=5), [sample])
+    bodies = [json.loads(r.content) for r in requests]
+    assert [len(b["events"]) for b in bodies] == [5, 5, 4]
+    assert len({b["external_session_id"] for b in bodies}) == 1
+    calls = [e for b in bodies for e in b["events"] if "arguments" in e]
+    assert len(calls) == 4 and all(e["role"] == "assistant" for e in calls)
+    assert result.score == 1.0
 
 
 def test_rate_limited_events_are_resent_from_the_first_of_them(server, backoff):  # noqa: F811
