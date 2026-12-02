@@ -5,7 +5,7 @@
  "permutations": 128,
  "counts": {
   "train": 192,
-  "eval": 105,
+  "eval": 104,
   "public": 8
  },
  "pairs": {

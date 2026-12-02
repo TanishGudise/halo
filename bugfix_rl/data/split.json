@@ -265,7 +265,6 @@
   "charset-normalizer-39856624",
   "charset-normalizer-45dc0e3c",
   "charset-normalizer-4b335594",
-  "charset-normalizer-78ceea7d",
   "charset-normalizer-8e8f8c7e",
   "charset-normalizer-9c196dff",
   "distro-b902ba09",
@@ -361,7 +360,7 @@
  "latest_eval_fix": "2026-11-30T22:43:30Z",
  "dropped": {
   "eval_repo_before_cut": 72,
-  "train_repo_after_cut": 47,
+  "train_repo_after_cut": 46,
   "train_dedup": 0
  },
  "excluded_before_split": [
