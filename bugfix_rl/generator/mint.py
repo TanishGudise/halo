@@ -13,14 +13,22 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from bugfix_rl.generator import oracle, records
 from bugfix_rl.generator import pool as poolmod
 from bugfix_rl.generator.candidates import Candidate, find_candidates
 from bugfix_rl.generator.gitutil import GitError, Repo, clone_or_update
 from bugfix_rl.generator.materialize import Skip
 from bugfix_rl.generator.runner import RunnerError
+from bugfix_rl.generator.runner import abort as abort_jobs
 from bugfix_rl.generator.validate import validate
 
 log = logging.getLogger("bugfix_rl.generator")
+# Cap on candidates submitted ahead of the one whose result is awaited next.
+PENDING_MAX = 4000
+# Wall-clock limit for one candidate (validation and oracle tests). A normal candidate takes seconds to a minute; the
+# limit only skips pathological ones (a hanging suite runs into every pytest timeout in turn). A skipped candidate is
+# not cached, so a run on a faster machine may keep it.
+CANDIDATE_TIMEOUT = 240.0
 HERE = Path(__file__).resolve().parent
 # Results are cached per candidate under a key that changes with the generator's own code.
 _CODE_FILES = (
@@ -39,6 +47,49 @@ def code_version() -> str:
     for name in _CODE_FILES:
         h.update((HERE / name).read_bytes())
     return h.hexdigest()[:16]
+
+
+def oracle_version(version: str) -> str:
+    """Cache key of oracle results: the validated task they start from and the oracle's own code."""
+    h = hashlib.sha256(version.encode())
+    for name in oracle.code_files():
+        h.update((HERE / name).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _oracle_cached(task: dict, meta: dict, runner, cache: Path, version: str):
+    key = cache / "oracle" / oracle_version(version) / f"{task['id']}.json"
+    if key.exists():
+        data = json.loads(key.read_text())
+        return data.get("task"), data.get("meta"), data.get("skip")
+    t0 = time.monotonic()
+    try:
+        task, meta = oracle.derive(task, meta, runner, cache / "jobs")
+        out = {"task": task, "meta": meta, "skip": None}
+    except Skip as exc:
+        out = {"task": None, "meta": None, "skip": str(exc), "detail": exc.detail}
+    except (RunnerError, GitError) as exc:
+        return None, None, f"infra: {str(exc)[:200]}"
+    out["seconds"] = round(time.monotonic() - t0, 1)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text(json.dumps(out))
+    return out["task"], out["meta"], out["skip"]
+
+
+def _mint_one(repo: Repo, entry: dict, cand: Candidate, runner, cache: Path, version: str, keep_no_hidden: bool):
+    """Validate a candidate, then give a task without hidden fail-to-pass tests oracle tests or drop it."""
+    task, meta, skip = _validate_cached(repo, entry, cand, runner, cache, version)
+    if task is None:
+        return task, meta, skip
+    if not task.get("reference"):
+        return None, None, "no reference fix files"
+    records.label_hidden_source(task)
+    if task["tests"]["fail_to_pass_hidden"] or keep_no_hidden:
+        return task, meta, None
+    # Without a hidden fail-to-pass test the full tier cannot tell a fix from a hardcode of the visible inputs:
+    # derive hidden tests from the reference fix, or drop the task (kept as is only with --keep-no-hidden).
+    task, meta, skip = _oracle_cached(task, meta, runner, cache, version)
+    return task, meta, skip
 
 
 def _clone_all(entries: list[dict], cache: Path, since: dt.date, workers: int) -> dict[str, Repo]:
@@ -90,11 +141,16 @@ def mint(
     newer_than: dt.datetime | None = None,
     max_candidates_per_repo: int | None = None,
     keep_no_hidden: bool = False,
+    candidate_timeout: float | None = CANDIDATE_TIMEOUT,
 ) -> dict:
     t_start = time.monotonic()
     entries = json.loads(pool_file.read_text())["repos"]
     if repos_filter:
         entries = [e for e in entries if e["repo"] in repos_filter]
+    if newer_than is not None and newer_than.date() > since:
+        # Fresh items: nothing at or before the split's latest fix can qualify, so neither the clones nor the scan
+        # need the older history (the clone keeps HISTORY_MARGIN before the window for parent commits).
+        since = newer_than.date()
     repos = _clone_all(entries, cache, since, workers)
     t_cloned = time.monotonic()
     by_name = {e["repo"]: e for e in entries}
@@ -128,23 +184,59 @@ def mint(
     per_repo: Counter = Counter()
     skips: Counter = Counter()
     tried = 0
+    started: dict[str, float] = {}
+
+    def _timed(key: str, *args):
+        started[key] = time.monotonic()
+        return _mint_one(*args)
+
     with cf.ThreadPoolExecutor(workers) as ex:
         pending: list[tuple[Candidate, cf.Future]] = []
         it = iter(cands)
 
         def top_up():
-            while len(pending) < workers * 2:
+            # Results are taken in candidate order, but new work is submitted whenever fewer than 2 x workers
+            # candidates are still running, so one slow candidate does not leave the other workers idle.
+            while sum(1 for _, f in pending if not f.done()) < workers * 2 and len(pending) < PENDING_MAX:
                 c = next(it, None)
                 if c is None:
                     return
                 if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
                     continue
                 pending.append(
-                    (c, ex.submit(_validate_cached, repos[c.repo], by_name[c.repo], c, runner, cache, version))
+                    (
+                        c,
+                        ex.submit(
+                            _timed, c.sha, repos[c.repo], by_name[c.repo], c, runner, cache, version, keep_no_hidden
+                        ),
+                    )
                 )
 
         top_up()
         while pending and (max_tasks is None or len(accepted) < max_tasks):
+            head, head_fut = pending[0]
+            if not head_fut.done():
+                began = started.get(head.sha)
+                left = None
+                if began is not None and candidate_timeout is not None:
+                    left = candidate_timeout - (time.monotonic() - began)
+                if left is not None and left <= 0:
+                    # A candidate over the wall-clock limit is skipped and its sandbox jobs killed, so one pathological
+                    # candidate cannot hold up the ones behind it (results are taken in candidate order).
+                    pending.pop(0)
+                    abort_jobs(f"{by_name[head.repo]['slug']}-{head.sha[:8]}-")
+                    tried += 1
+                    skips["over the per-candidate time limit"] += 1
+                    log.info("skip %s@%s: over the per-candidate time limit", head.repo, head.sha[:8])
+                    top_up()
+                    continue
+                cf.wait(
+                    [f for _, f in pending if not f.done()],
+                    timeout=None if left is None else max(left, 0.5),
+                    return_when=cf.FIRST_COMPLETED,
+                )
+                top_up()
+                continue
             c, fut = pending.pop(0)
             if max_per_repo is not None and per_repo[c.repo] >= max_per_repo:
                 fut.cancel()
@@ -190,9 +282,12 @@ def mint(
         "candidates": len(cands),
         "max_candidates_per_repo": max_candidates_per_repo,
         "keep_no_hidden": keep_no_hidden,
+        "candidate_timeout": candidate_timeout,
         "candidates_tried": tried,
         "tasks": len(accepted),
         "tasks_with_hidden": sum(1 for t, _ in accepted if t["tests"]["fail_to_pass_hidden"]),
+        "hidden_source": dict(sorted(Counter(t["tests"]["hidden_source"] for t, _ in accepted).items())),
+        "oracle_version": oracle_version(version),
         "skips": dict(skips.most_common()),
         "scan_skips": dict(scan_skips.most_common()),
         "per_repo": dict(sorted(Counter(t["source"]["repo"] for t, _ in accepted).items())),

@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,7 +32,7 @@ class RunnerError(RuntimeError):
 def stage_runner(job_dir: Path) -> None:
     dest = job_dir / "_runner"
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ("job.py", "bugfix_report.py"):
+    for name in ("job.py", "bugfix_report.py", "oracle_probe.py"):
         shutil.copyfile(SANDBOX_SRC / name, dest / name)
 
 
@@ -42,8 +43,52 @@ def _parse(stdout: bytes) -> dict:
     return json.loads(lines[-1])
 
 
-def _run_group(cmd: list[str], timeout: float, on_timeout=None) -> bytes:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+# Jobs running now, by job directory: how to kill each. ``abort`` uses it to stop a candidate that ran too long.
+_ACTIVE: dict[Path, object] = {}
+_ABORTED: set[str] = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+def abort(prefix: str) -> int:
+    """Kill every running job whose directory name starts with ``prefix`` and refuse later ones; returns how many
+    were killed."""
+    with _ACTIVE_LOCK:
+        _ABORTED.add(prefix)
+        hits = [kill for job_dir, kill in _ACTIVE.items() if job_dir.name.startswith(prefix)]
+    for kill in hits:
+        with contextlib.suppress(Exception):
+            kill()
+    return len(hits)
+
+
+def _run_group(cmd: list[str], timeout: float, on_timeout=None, job_dir: Path | None = None) -> bytes:
+    if job_dir is None:
+        return _communicate(_start(cmd), timeout, on_timeout)
+    with _ACTIVE_LOCK:
+        # Checked and registered under one lock, so ``abort`` either sees this job or stops it from starting.
+        if any(job_dir.name.startswith(prefix) for prefix in _ABORTED):
+            raise RunnerError("job aborted: its candidate ran over the time limit")
+        proc = _start(cmd)
+
+        def kill():
+            if on_timeout:
+                on_timeout()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+        _ACTIVE[job_dir] = kill
+    try:
+        return _communicate(proc, timeout, on_timeout)
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE.pop(job_dir, None)
+
+
+def _start(cmd: list[str]) -> subprocess.Popen:
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+
+
+def _communicate(proc: subprocess.Popen, timeout: float, on_timeout=None) -> bytes:
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -81,7 +126,7 @@ class DockerRunner:
         )
         return {"runner": "docker", "image": self.image, "image_id": image_id}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
         cname = "bugfixgen-" + hashlib.sha256(str(job_dir).encode()).hexdigest()[:16]
         cmd = [
@@ -90,14 +135,14 @@ class DockerRunner:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--cpus", str(self.cpus), "--memory", self.memory, "--pids-limit", "512",
             "-v", f"{job_dir}:/job:ro", self.image,
-            "python", "/job/_runner/job.py", "/job", "/tmp/w",
+            "python", f"/job/_runner/{script}", "/job", "/tmp/w",
         ]  # fmt: skip
 
         def kill():
             with contextlib.suppress(subprocess.TimeoutExpired):
                 subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False, timeout=60)
 
-        return _parse(_run_group(cmd, timeout, kill))
+        return _parse(_run_group(cmd, timeout, kill, job_dir))
 
 
 class BwrapRunner:
@@ -127,10 +172,10 @@ class BwrapRunner:
     def describe(self) -> dict:
         return {"runner": "bwrap", "python": sys.version.split()[0]}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
-        cmd = [*self._prefix(job_dir), sys.executable, "/job/_runner/job.py", "/job", "/tmp/w"]
-        return _parse(_run_group(cmd, timeout))
+        cmd = [*self._prefix(job_dir), sys.executable, f"/job/_runner/{script}", "/job", "/tmp/w"]
+        return _parse(_run_group(cmd, timeout, job_dir=job_dir))
 
 
 class LocalRunner:
@@ -146,12 +191,12 @@ class LocalRunner:
     def describe(self) -> dict:
         return {"runner": "local (unsandboxed)", "python": sys.version.split()[0]}
 
-    def run(self, job_dir: Path, timeout: float) -> dict:
+    def run(self, job_dir: Path, timeout: float, script: str = "job.py") -> dict:
         stage_runner(job_dir)
         work = job_dir.parent / (job_dir.name + ".work")
-        cmd = [sys.executable, str(job_dir / "_runner" / "job.py"), str(job_dir), str(work)]
+        cmd = [sys.executable, str(job_dir / "_runner" / script), str(job_dir), str(work)]
         try:
-            return _parse(_run_group(cmd, timeout))
+            return _parse(_run_group(cmd, timeout, job_dir=job_dir))
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
