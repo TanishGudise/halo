@@ -81,7 +81,17 @@ def eval_command(model: str, tasks: str, base_url: str, output_dir: str, extra: 
     ]  # fmt: skip
 
 
-@app.cls(gpu="H100", image=vllm_image, volumes={MODELS_DIR: models}, timeout=SERVER_TIMEOUT_SECONDS, secrets=[run_env])
+# One container, many requests in flight: without these, Modal starts a new H100 container for each concurrent request
+# (CP1, 2026-12-02: about 9 H100-hours billed for about 3 of serving).
+@app.cls(
+    gpu="H100",
+    image=vllm_image,
+    volumes={MODELS_DIR: models},
+    timeout=SERVER_TIMEOUT_SECONDS,
+    secrets=[run_env],
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=128)
 class Server:
     @modal.web_server(port=SERVED_PORT, startup_timeout=SERVER_STARTUP_SECONDS, label=f"bugfix-eval-{EVAL_RUN}")
     def serve(self) -> None:

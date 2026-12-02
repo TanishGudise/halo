@@ -13,9 +13,9 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 | Partner credits | Modal $200 + Hugging Face 150 credits ($150) + NVIDIA $100 (Brev, from Thursday) = $450 |
 | Personal headroom (owner) | $750 |
 | Post-training hard cap | **$1,200** |
-| Spent to date | $9.50 (Modal, 2026-12-02) |
+| Spent to date | $42.23 (Modal, 2026-12-02, billing report) |
 | Committed (running jobs × their high estimate) | $0 |
-| Headroom against $1,200 | $1,190.50 |
+| Headroom against $1,200 | $1,157.77 |
 
 ## Per provider
 
@@ -48,3 +48,4 @@ A launch does not start if spent + running + the launch's high estimate (ESTIMAT
 | 2026-12-02 | Modal | CP1 (c) base rollouts, train split (159 tasks × 3 seeds = 477 episodes), same setup | app bugfix-eval (train-159) | $13 | $13 | | same | for A4.2 and A1.9; White Circle scoring later, offline |
 | 2026-12-02 | Modal | CP1 actuals to 21:30 UTC (Modal billing report): bugfix-eval $8.51 (first run invalid: parametrized web URL; then image fixes; then both full runs), halo-sandbox $0.99, capability $0.01 | several, all stopped | $40 wave | | **$9.50** | runs completed or stopped by id | base solve 1/384 eval, 0/477 train: write_file calls on real files truncate at 3,072 tokens and fail to parse (see PREREG notes) |
 | 2026-12-02 | Modal | CP1 re-run (A10.4a): train-split base rollouts with edit_file, 159 × 3 = 477 episodes, H100 vLLM + Modal sandboxes | app bugfix-eval (train-159-edit) | $8 | $8 | | function timeouts (server 3 h, eval 2.75 h); client disconnect stops the app | owner ruling: ~$5 expected |
+| 2026-12-02 | Modal | **CP1 wave over its cap**: Modal billing report at 22:15 UTC reads $42.23 since Dec 1 (H100 $37.23, CPU $3.11, memory $1.23, egress $0.67; sandboxes $1.85). Cause: the eval vLLM server class had no `@modal.concurrent` and no `max_containers`, so Modal started an H100 container per concurrent request; the earlier $9.50 reading lagged. Fixed in modal_eval.py (max_containers=1, concurrent inputs). No new launch until the owner rules. | all bugfix-eval apps stopped | $40 | | **$42.23** | | train re-run (A10.4a) was cut at 2 of 3 seeds by a client disconnect |
