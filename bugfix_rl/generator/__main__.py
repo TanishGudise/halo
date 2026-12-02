@@ -15,6 +15,10 @@ from bugfix_rl.generator.runner import RunnerError, make_runner
 HERE = Path(__file__).resolve().parent
 DATA = HERE.parent / "data"
 log = logging.getLogger("bugfix_rl.generator")
+DEFAULT_UNTIL = dt.date(2026, 11, 30)
+# A fresh-item window ends this long before the run, so a commit pushed late (with an older date) is not
+# picked up by one run and missed by another.
+FRESH_UNTIL_LAG = dt.timedelta(days=3)
 
 
 def _date(s: str) -> dt.date:
@@ -48,12 +52,16 @@ def cmd_pool(args: argparse.Namespace) -> int:
 
 def cmd_mint(args: argparse.Namespace) -> int:
     cache = Path(args.cache).resolve()
+    if args.until is None:
+        args.until = dt.datetime.now(dt.UTC).date() - FRESH_UNTIL_LAG if args.newer_than_split else DEFAULT_UNTIL
     newer_than = None
     if args.newer_than_split:
         doc = json.loads(Path(args.newer_than_split).read_text())
         latest = max(d for d in (doc["latest_train_fix"], doc.get("latest_eval_fix")) if d)
         newer_than = dt.datetime.fromisoformat(latest.replace("Z", "+00:00"))
         log.info("fresh items: only fixes after the latest train and eval fix, %s", latest)
+        if args.until <= newer_than.date():
+            log.warning("the window is empty: --until %s is not after the latest split fix %s", args.until, latest)
     try:
         runner = make_runner(args.runner, cache, args.unsandboxed)
     except RunnerError as exc:
@@ -181,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("pool", help="screen candidate repositories into the pool file")
     sp.add_argument("--candidates", default=str(HERE / "pool_candidates.txt"))
     sp.add_argument("--since", type=_date, default=dt.date(2025, 9, 1))
-    sp.add_argument("--until", type=_date, default=dt.date(2026, 11, 30))
+    sp.add_argument("--until", type=_date, default=DEFAULT_UNTIL)
     sp.add_argument("--cache", required=True, help="directory for the git clones")
     sp.add_argument("--workers", type=int, default=8)
     sp.add_argument("--out", default=str(DATA / "pool.json"))
@@ -190,7 +198,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sm = sub.add_parser("mint", help="mint validated tasks from fix commits in a date window")
     sm.add_argument("--since", type=_date, default=dt.date(2025, 9, 1))
-    sm.add_argument("--until", type=_date, default=dt.date(2026, 11, 30))
+    sm.add_argument(
+        "--until",
+        type=_date,
+        default=None,
+        help="last fix date (default 2026-11-30; with --newer-than-split, 3 days before today, so commits still "
+        "being pushed do not make two runs differ)",
+    )
     sm.add_argument("--out", required=True, help="directory for tasks.jsonl, meta.jsonl and mint_report.json")
     sm.add_argument("--cache", required=True, help="directory for clones, sandbox jobs and cached results")
     sm.add_argument("--pool", default=str(DATA / "pool.json"))
