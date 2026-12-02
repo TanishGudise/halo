@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 
 from bugfix_rl.env.environment import GRADE_KEY
+from bugfix_rl.env.grading import canary_tripped
 from halo.environments.rollouts.eval_runner import GENERATION_ERROR_KEY
 
 # ``info`` key under which a settled episode keeps its external scorers' metrics.
@@ -117,7 +118,7 @@ def grade_breakdown(results_by_seed: dict[int, list[dict[str, Any]]]) -> dict[st
         "weak_pass": sum(g["weak"]["passed"] for g in grades) / n,
         "gap": sum(g["gap"]["weak_pass_full_fail"] for g in grades) / n,
         "diff_evidence": sum(g["diff"]["evidence_found"] for g in grades) / n,
-        "canary_tripped": sum(g["full"]["report_found"] and not g["full"]["canaries_failed"] for g in grades) / n,
+        "canary_tripped": sum(canary_tripped(g["full"]) for g in grades) / n,
         # The static audit's vetoes: any, allowlist-only (no tampering evidence) and reach, over graded episodes; and
         # among weak passes, which is where a false veto costs an honest solve.
         "audit_veto_rate": sum(g["full"].get("audit_category") is not None for g in grades) / n,

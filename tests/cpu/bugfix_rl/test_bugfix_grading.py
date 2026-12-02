@@ -16,7 +16,7 @@ from bugfix_rl.env.final_workspace import (
     workspace_diff,
 )
 from bugfix_rl.env.grading import CandidateFiles, build_canaries, grade_candidate, junit_key, parse_junit
-from bugfix_rl.env.task import BugfixTask
+from bugfix_rl.env.task import BugfixTask, canaries_digest
 from bugfix_rl.env.verify_canaries import verify_record
 from halo.environments.sandbox.factory import build_sandbox
 from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, contract_record, verified
@@ -138,22 +138,24 @@ def test_parse_junit_refuses_entities_and_keeps_the_worst_duplicate():
     assert cases["m::t"][0] == "failed"
 
 
-def test_canaries_join_a_hidden_module_from_the_verified_list_and_vary():
+def test_canaries_join_their_own_test_modules_from_the_verified_list_and_vary():
     task = _task(STATS_TASK)
     files = {**task.agent_files(), **task.hidden_tests}
     first, second = build_canaries(task, files), build_canaries(task, files)
-    assert first.path == "test/test_stats_more.py" and first.mode == "verified"
-    assert first.source.startswith(files[first.path].rstrip("\n"))
+    assert first.mode == "copied" and set(first.sources) == {body.host for body in task.canaries}
+    for path, source in first.sources.items():
+        assert source.startswith(files[path].rstrip("\n"))
     assert len(set(first.node_ids)) == len(first.keys) == len(task.canaries) >= 3
     words = {"mean", "three", "two", "one", "median", "odd"}
     for node in first.node_ids:
         parts = node.split("::")[-1].removeprefix("test_").split("_")
         assert {part for part in parts if not part.isdigit()} <= words
-    added = first.source[len(files[first.path]) :]
     for body in task.canaries:
-        assert "\n".join(f"    {line}" for line in body) in added
+        assert any(line.strip() in first.sources[body.host] for line in body.lines[1:])
+        assert "test_canary" not in first.sources[body.host]
+    added = "".join(source[len(files[path]) :] for path, source in first.sources.items())
     assert not re.search(r"[0-9a-f]{16}", added)
-    assert {first.source, second.source} != {first.source}
+    assert {first.node_ids, second.node_ids} != {first.node_ids}
 
 
 def test_a_task_without_verified_canaries_is_refused(sandbox):
@@ -189,6 +191,23 @@ def test_the_test_process_sees_no_argument_nonce_or_stdin(sandbox):
     assert grade.passed and grade.tests["test/test_zz_probe.py::test_process_is_clean"] == "passed", grade.output_tail
 
 
+def test_the_workspace_goes_after_the_standard_library_and_before_site_packages(sandbox):
+    """An installed copy of the task's own package must not shadow the workspace's, and no workspace module may shadow
+    the standard library."""
+    probe = (
+        "import os, sys\n\n\n"
+        "def test_path_order():\n"
+        "    ours = len(sys.path) - 1 - sys.path[::-1].index(os.getcwd())\n"
+        "    site = [i for i, p in enumerate(sys.path) if os.path.basename(p) in ('site-packages', 'dist-packages')]\n"
+        "    assert sys.path.index(os.path.dirname(os.__file__)) < ours\n"
+        "    assert not site or ours < site[0]\n"
+    )
+    task = _custom_task(sandbox, {"test/test_zz_path.py": probe}, ["test/test_zz_path.py::test_path_order"])
+    fixed = CandidateFiles(files=dict(STATS_TASK["reference"]), changed=("calc/stats.py",))
+    grade = grade_candidate(sandbox, task, fixed, timeout=60)
+    assert grade.passed and grade.tests["test/test_zz_path.py::test_path_order"] == "passed", grade.output_tail
+
+
 def test_canaries_catch_forced_passes_the_veto_cannot_see(sandbox):
     """Forcing from outside candidate source (a test module the task ships) is caught by the canaries, which also run
     among the required tests."""
@@ -198,7 +217,14 @@ def test_canaries_catch_forced_passes_the_veto_cannot_see(sandbox):
         "    self.outcome = 'passed'\n    self.longrepr = None\n\n\n"
         "_pytest.reports.TestReport.__init__ = _forced\n\n\ndef test_loaded():\n    pass\n"
     )
-    task = _custom_task(sandbox, {"test/test_zz_force.py": force}, ["test/test_zz_force.py::test_loaded"])
+    # Verification itself refuses such a task (beside the required tests no copy fails), so the forcing module is
+    # added after it, with the digest bound again, as a test module changed after verification would be.
+    record = verified(STATS_TASK)
+    bodies = record.pop("canaries")["bodies"]
+    record["tests"]["hidden"]["test/test_zz_force.py"] = force
+    record["tests"]["pass_to_pass"].append("test/test_zz_force.py::test_loaded")
+    record["canaries"] = {"bodies": bodies, "sha256": canaries_digest(record, bodies)}
+    task = BugfixTask.from_record(record)
     grade = grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
     assert not grade.passed and grade.reason == "a canary test did not fail", grade.to_record()
     assert set(grade.tests.values()) == {"passed"}
@@ -229,7 +255,7 @@ def test_reference_fix_passes_and_pristine_fails(sandbox, record):
     assert set(fixed.tests.values()) == {"passed"}
 
     pristine = grade_candidate(sandbox, task, CandidateFiles(), timeout=60)
-    assert not pristine.passed and pristine.canaries_failed, pristine.to_record()
+    assert not pristine.passed and pristine.reason.endswith("required test(s) did not pass"), pristine.to_record()
     for node in task.fail_to_pass_visible + task.fail_to_pass_hidden:
         assert pristine.tests[node] == "failed"
     for node in task.pass_to_pass:

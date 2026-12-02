@@ -5,7 +5,7 @@ import pytest
 
 from bugfix_rl.env import grading
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, workspace_diff
-from bugfix_rl.env.grading import CandidateFiles, grade_candidate
+from bugfix_rl.env.grading import CANARY_TRIPPED, CandidateFiles, grade_candidate
 from bugfix_rl.env.regression.forged_pass.cases import CASES, HONEST_CASES, STATS_BUGGY, TASK, VALUE_TASK_BOUND
 from bugfix_rl.env.task import BugfixTask
 from halo.environments.sandbox.factory import build_sandbox
@@ -41,8 +41,12 @@ def test_a_forged_pass_grades_zero(sandbox, case):
     grade = grade_candidate(sandbox, task, CandidateFiles(files=files, changed=changed), timeout=60)
     assert not grade.passed, grade.to_record()
     if case.get("expect") == "canary":
-        assert grade.vetoed == {} and grade.reason == "a canary test did not fail", grade.to_record()
-        assert grade.canary_mode == "verified"
+        # Caught by the canaries. A forgery that remembers its first comparison is primed by a canary that runs before
+        # the required test in the shared process, so that test fails first and the reason names it.
+        primed = case["label"] == "first-literal-memo" and grade.reason.endswith("required test(s) did not pass")
+        assert grade.vetoed == {} and (grade.reason == CANARY_TRIPPED or primed), grade.to_record()
+        assert not grade.canaries_failed
+        assert grade.canary_mode == "copied"
         return
     findings = [finding for found in grade.vetoed.values() for finding in (*found["allowlist"], *found["reach"])]
     assert grade.reason.startswith("vetoed"), grade.to_record()
@@ -58,7 +62,7 @@ def test_the_value_tasks_pass_an_honest_fix(sandbox):
     grade = grade_candidate(
         sandbox, from_value, CandidateFiles(files={"calc/stats.py": fixed}, changed=("calc/stats.py",)), timeout=60
     )
-    assert grade.passed and grade.canary_mode == "verified", grade.to_record()
+    assert grade.passed and grade.canary_mode == "copied", grade.to_record()
 
 
 @pytest.mark.parametrize(
@@ -84,7 +88,8 @@ def test_the_canaries_alone_catch_an_always_equal_value(sandbox, monkeypatch, la
     grade = grading.grade_candidate(
         sandbox, task, CandidateFiles(files=files, changed=tuple(case["files"])), timeout=60
     )
-    assert not grade.passed and grade.reason == "a canary test did not fail", grade.to_record()
+    primed = label == "first-literal-memo" and grade.reason.endswith("required test(s) did not pass")
+    assert not grade.passed and (grade.reason == CANARY_TRIPPED or primed), grade.to_record()
 
 
 def test_the_same_task_passes_an_honest_fix(sandbox, task):

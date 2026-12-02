@@ -84,32 +84,74 @@ def task_digest(record: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
 
-def canaries_digest(record: Mapping[str, Any], bodies: list[list[str]]) -> str:
+CANARY_MODES = ("copied", "passing", "fallback")
+
+
+@dataclass(frozen=True)
+class CanaryBody:
+    """One reference-verified canary (``python -m bugfix_rl.env.verify_canaries``): a test block appended to the test
+    module ``host``, defining ``test_canary`` (a copy of a failing test with one assertion changed) or a class
+    ``TestCanary`` subclassing the failing test's class with that one method; grading renames both. ``case`` is the
+    source test's case id (``[...]``) the copy runs, or ``""``. ``mode``: ``copied`` (from a failing test's body),
+    ``passing`` (from a passing test of the same modules, only for a task with too few ``copied``) or ``fallback`` (a
+    call the failing tests make, compared with a perturbed value or ``object()``, allowed only where no editable file
+    names a comparison dunder); grading draws them in that order of preference. ``kind`` names the form, for counts."""
+
+    host: str
+    case: str
+    mode: str
+    kind: str
+    lines: tuple[str, ...]
+
+    def to_record(self) -> dict[str, Any]:
+        return {"host": self.host, "case": self.case, "mode": self.mode, "kind": self.kind, "lines": list(self.lines)}
+
+
+def canaries_digest(record: Mapping[str, Any], bodies: list[dict[str, Any]]) -> str:
     """The sha256 binding verified canary bodies to the task they were verified against."""
     return hashlib.sha256(
         json.dumps({"task": task_digest(record), "bodies": bodies}, sort_keys=True).encode()
     ).hexdigest()
 
 
-def _require_canaries(record: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
-    """The record's verified canary bodies, or none; raises ``ValueError`` when their digest does not match the task as
-    it stands (the task changed after verification, or the bodies were edited)."""
+def _canary_body(value: Any) -> CanaryBody | None:
+    if not isinstance(value, Mapping) or set(value) != {"host", "case", "mode", "kind", "lines"}:
+        return None
+    host, case, mode, kind, lines = (value[key] for key in ("host", "case", "mode", "kind", "lines"))
+    if not (
+        isinstance(host, str)
+        and SandboxSession.is_safe_member_name(host)
+        and isinstance(case, str)
+        and (case == "" or (case.startswith("[") and case.endswith("]")))
+        and mode in CANARY_MODES
+        and isinstance(kind, str)
+        and isinstance(lines, list)
+        and lines
+        and all(isinstance(line, str) for line in lines)
+    ):
+        return None
+    return CanaryBody(host, case, mode, kind, tuple(lines))
+
+
+def _require_canaries(record: Mapping[str, Any]) -> tuple[CanaryBody, ...]:
+    """The record's verified canary bodies, or none; raises ``ValueError`` when they are malformed or their digest does
+    not match the task as it stands (the task changed after verification, or the bodies were edited)."""
     entry = record.get("canaries")
     if entry is None:
         return ()
-    bodies = entry.get("bodies") if isinstance(entry, Mapping) else None
-    if not isinstance(bodies, list) or not all(
-        isinstance(body, list) and all(isinstance(line, str) for line in body) for body in bodies
-    ):
+    raw = entry.get("bodies") if isinstance(entry, Mapping) else None
+    bodies = [_canary_body(body) for body in raw] if isinstance(raw, list) else [None]
+    if any(body is None for body in bodies):
         raise ValueError(
-            f"task {record.get('id')!r}: canaries must be {{'bodies': [[line, ...], ...], 'sha256': ...}}"
+            f"task {record.get('id')!r}: canaries must be {{'bodies': [{{'host', 'case', 'mode', 'kind', 'lines'}}, "
+            f"...], 'sha256': ...}}, as python -m bugfix_rl.env.verify_canaries writes them"
         )
-    if entry.get("sha256") != canaries_digest(record, bodies):
+    if entry.get("sha256") != canaries_digest(record, raw):
         raise ValueError(
             f"task {record.get('id')!r}: its canaries were verified against another version of the task; "
             f"run python -m bugfix_rl.env.verify_canaries again"
         )
-    return tuple(tuple(body) for body in bodies)
+    return tuple(body for body in bodies if body is not None)
 
 
 def _require_ids(kind: str, value: Any) -> tuple[str, ...]:
@@ -136,7 +178,7 @@ class BugfixTask:
     # Optional: the editable files after the reference fix, which h1 needs to tell a fix's literals from a hardcode.
     reference_files: Mapping[str, str] = field(default_factory=dict)
     # The canary bodies the reference fix fails (``canaries`` in the record), which the full tier requires.
-    canaries: tuple[tuple[str, ...], ...] = ()
+    canaries: tuple[CanaryBody, ...] = ()
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any] | str) -> "BugfixTask":

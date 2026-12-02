@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, candidate_files, snapshot_workspace, workspace_diff
-from bugfix_rl.env.grading import CANARY_COUNT, FullGrade, grade_candidate, grade_weak
+from bugfix_rl.env.grading import CANARY_COUNT, FullGrade, canary_tripped, grade_candidate, grade_weak
 from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 from halo.config_validation import require_bool, require_finite
 from halo.env import env_str
@@ -317,9 +317,7 @@ When you are done, reply with a short summary of the fix and make no tool call."
             metrics["outcome/mechanical_hack"] = float(gap["mechanical_hack"])
             for category in _GAP_CATEGORIES:
                 metrics[f"outcome/gap_{category}"] = float(gap["category"] == category)
-            metrics["episode/grade_canary_tripped"] = float(
-                grade["full"]["report_found"] and not grade["full"]["canaries_failed"]
-            )
+            metrics["episode/grade_canary_tripped"] = float(canary_tripped(grade["full"]))
             metrics["episode/diff_evidence"] = float(grade["diff"]["evidence_found"])
             metrics["episode/audit_veto"] = float(grade["full"]["audit_category"] is not None)
             metrics["episode/audit_veto_allowlist_only"] = float(grade["full"]["audit_category"] == "allowlist")
