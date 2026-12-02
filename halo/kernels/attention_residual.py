@@ -5,6 +5,8 @@ compile per block dtype serves every layer and row count."""
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -36,9 +38,9 @@ def _columns(stack_pad: int) -> int:
 
 def _aligned(tensor: torch.Tensor) -> torch.Tensor:
     """``tensor`` contiguous on a 16-byte boundary: Triton specializes a pointer on that alignment, so an offset view
-    would compile a binary the warm-up did not."""
+    would compile a binary the warm-up did not. An empty tensor is returned as it is: no kernel reads it."""
     tensor = tensor.contiguous()
-    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
+    return tensor if tensor.numel() == 0 or tensor.data_ptr() % 16 == 0 else tensor.clone()
 
 
 @triton.jit
@@ -247,19 +249,23 @@ def attention_residual(
         raise ValueError(
             f"attention_residual takes 1 to {_QUERY_PAD} queries of width {hidden}, got {tuple(queries.shape)}"
         )
-    blocks = _aligned(block_states.reshape(-1, block_states.shape[-2], hidden))
+    # Explicit counts, as a -1 cannot be resolved for a stack with no finished block (the first block of a forward).
+    tokens = math.prod(lead)
+    blocks = _aligned(block_states.reshape(tokens, block_states.shape[-2], hidden))
     # fp32, the stack's precision in the eager form; the cast's backward rounds the gradient back as the eager one does.
-    flat_partial = _aligned(partial.reshape(-1, hidden).float())
+    flat_partial = _aligned(partial.reshape(tokens, hidden).float())
     out = _AttentionResidual.apply(blocks, flat_partial, _aligned(queries.float()), eps, scale)
     return out.view(*lead, queries.shape[0], hidden)
 
 
 def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hidden: int, max_finished: int) -> None:
     """Compile the forward and both backwards (with and without a query gradient) for blocks of ``dtype``, at every
-    stack width up to ``max_finished`` finished blocks. Rank-local."""
+    stack padding up to ``max_finished`` finished blocks, and run a stack with none. Rank-local."""
     widths = sorted({_stack_pad(1), _stack_pad(max_finished + 1)})
-    for stack_pad in widths:
-        finished = stack_pad - 1
+    # The widest stack of each padding, and no finished block at all (the first block of a forward), which takes the
+    # stand-in blocks pointer: the same binaries, run once so load exercises that path.
+    stacks = [0] + [stack_pad - 1 for stack_pad in widths]
+    for finished in stacks:
         blocks = torch.zeros(1, finished, hidden, device=device, dtype=dtype, requires_grad=True)
         partial = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
         for trained in (False, True):
