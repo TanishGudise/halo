@@ -4,13 +4,17 @@ batch whose rows outrun the sliding window and the relative extent and one of wh
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
+at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's; and
+a batch whose rows share one mask, which runs as one call, stays as close to float64 as one call per row."""
 
+import itertools
 import time
+from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
@@ -106,17 +110,21 @@ class _Layer(torch.nn.Module):
     training = True
 
 
-def _eager_attention(query, key, value, relative, sinks) -> torch.Tensor:
-    """The eager path of one full-attention call: the dense relative bias gathered per distance, under a causal
-    mask. Returns ``[B, Q, H, D]``."""
+def _eager_attention(query, key, value, relative, sinks, window: int | None = None) -> torch.Tensor:
+    """The eager path of one attention call over one document: the dense relative bias gathered per distance, under a
+    causal mask and, with ``window``, the sliding window. Returns ``[B, Q, H, D]``."""
     length, extent = query.shape[2], relative.shape[-1]
     positions = torch.arange(length, device=query.device)
     distance = positions[:, None] - positions[None, :]
-    index = distance.clamp(0, extent - 1)[None, None].expand(1, query.shape[1], -1, -1)
+    index = distance.clamp(0, extent - 1)[None, None].expand(*query.shape[:2], -1, -1)
     bias = relative.gather(-1, index).masked_fill((distance < 0) | (distance >= extent), 0.0)
-    causal = torch.full((length, length), float("-inf"), device=query.device, dtype=query.dtype).triu(1)[None, None]
+    hidden = (distance < 0) if window is None else (distance < 0) | (distance >= window)
+    causal = torch.zeros((length, length), device=query.device, dtype=query.dtype)
+    causal = causal.masked_fill(hidden, float("-inf"))[None, None]
+    layer = _Layer()
+    layer.num_key_value_groups = query.shape[1] // key.shape[1]
     out, _ = inkling2_modeling.eager_attention_forward(
-        _Layer(), query, key, value, causal, scaling=query.shape[-1] ** -0.5, position_bias=bias, sinks=sinks
+        layer, query, key, value, causal, scaling=query.shape[-1] ** -0.5, position_bias=bias, sinks=sinks
     )
     return out
 
@@ -229,6 +237,101 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def _batched_alone_and_exact(shape, window, dtype, batch, generator):
+    """``(together, alone, exact)``: the output and the five input gradients of one call over the batch, of one call per
+    row, and of the float64 eager attention on the same inputs; and the calls each kernel path made."""
+    heads, kv_heads, head_dim, extent, length = shape
+    sizes = (
+        (batch, heads, length, head_dim),
+        (batch, kv_heads, length, head_dim),
+        (batch, kv_heads, length, head_dim),
+        (batch, length, heads, extent),
+        (batch, heads, length, 1),
+    )
+    exact_inputs = [torch.randn(*size, device=DEV, generator=generator, dtype=torch.float64) for size in sizes]
+    exact_grad_out = torch.randn(batch, length, heads, head_dim, device=DEV, generator=generator, dtype=torch.float64)
+    inputs = [t.to(dtype).requires_grad_() for t in exact_inputs]
+    grad_out = exact_grad_out.to(dtype)
+    position_ids = torch.arange(length, device=DEV).unsqueeze(0)
+    calls = []
+    compiled = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        calls.append(query.shape[0])
+        return compiled(query, key, value, **kwargs)
+
+    def attend(query, key, value, relative, sinks):
+        out, _ = inkling2_relative_flex_attention(
+            _Layer(),
+            query,
+            key,
+            value,
+            None,
+            head_dim**-0.5,
+            sliding_window=window,
+            position_bias=relative.transpose(1, 2),
+            sinks=sinks,
+            position_ids=position_ids,
+        )
+        return out
+
+    results = []
+    with mock.patch.object(kernel, "_compiled_flex", counted):
+        for rows in ([slice(None)], [slice(row, row + 1) for row in range(batch)]):
+            calls.clear()
+            out = torch.cat([attend(*(t[row] for t in inputs)) for row in rows])
+            out.backward(grad_out)
+            results.append(([out.detach(), *(t.grad for t in inputs)], list(calls)))
+            for tensor in inputs:
+                tensor.grad = None
+    exact_leaves = [t.clone().requires_grad_() for t in exact_inputs]
+    query, key, value, relative, sinks = exact_leaves
+    exact_out = _eager_attention(query, key, value, relative.transpose(1, 2), sinks, window=window)
+    exact_out.backward(exact_grad_out)
+    results.append(([exact_out.detach(), *(t.grad for t in exact_leaves)], []))
+    return results
+
+
+def check_batched_call_matches_each_row() -> None:
+    """One call over rows that share a mask against one call per row, both against the float64 eager attention: the
+    batched call compiles its own graph (a dynamic batch, where one row's graph specializes it to 1), whose generated
+    reductions can sum in another order than one row's, so the two agree to rounding, not to the bit. On an H200 an fp32
+    query gradient differed by 3.0e-7. Two orders of one fp32 or bf16 computation are each off from the exact result by
+    at most the same worst-case rounding envelope, so the batched call's error from float64 is held to twice one row's,
+    plus one unit in the last place of the tensor's peak for a tensor that one row's call gets exactly."""
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    tiny = (4, 2, 16, 16)  # heads, KV heads, head width, relative extent
+    cases = [
+        ((*tiny, length), window, dtype, batch)
+        for length, window, dtype, batch in itertools.product(
+            (LENGTH, 129, SEVERAL_TILES), (None, 16), (torch.float32, torch.bfloat16), (2, 3)
+        )
+    ]
+    # Inkling-2-Mini's attention: 24 query and 8 KV heads of 128, relative extent 1024, on the bf16 kernel options.
+    cases += [((24, 8, 128, 1024, 1024), window, torch.bfloat16, 2) for window in (None, 1024)]
+    names = ("output", "query", "key", "value", "relative", "sinks")
+    worst = {}
+    for shape, window, dtype, batch in cases:
+        (together, together_calls), (alone, alone_calls), (exact, _) = _batched_alone_and_exact(
+            shape, window, dtype, batch, generator
+        )
+        assert together_calls == [batch] and alone_calls == [1] * batch, (together_calls, alone_calls)
+        for name, got, per_row, reference in zip(names, together, alone, exact, strict=True):
+            assert got is not None and per_row is not None, f"{name} has no gradient"
+            ulp = torch.finfo(dtype).eps * reference.abs().max().item()
+            alone_error = (per_row.double() - reference).abs().max().item()
+            together_error = (got.double() - reference).abs().max().item()
+            bound = 2 * alone_error + ulp
+            assert together_error <= bound, (
+                f"{name} at {shape}, window {window}, {dtype}, batch {batch}: the batched call is {together_error:.3e} "
+                f"from float64 against one row's {alone_error:.3e} (bound {bound:.3e})"
+            )
+            gap = (got.float() - per_row.float()).abs().max().item()
+            worst[(name, dtype)] = max(worst.get((name, dtype), 0.0), gap)
+    gaps = ", ".join(f"{name} {str(dtype).removeprefix('torch.')} {gap:.1e}" for (name, dtype), gap in worst.items())
+    log(f"  batched call within twice one row's float64 error in {len(cases)} cases; largest gaps to one row: {gaps}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +346,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "batched_call_matches_each_row", check_batched_call_matches_each_row)
     return {"checks": checks}
 
 

@@ -188,6 +188,81 @@ def test_a_padded_batch_matches_eager():
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
 
+def _attention_inputs(batch: int, length: int, dtype: torch.dtype) -> list[torch.Tensor]:
+    """Query, key, value, the relative logits laid out as the patch emits them and the sinks, all leaves."""
+    generator = torch.Generator().manual_seed(batch * length)
+    shapes = ((batch, 4, length, 16), (batch, 2, length, 16), (batch, 2, length, 16), (batch, length, 4, 16))
+    tensors = [torch.randn(*shape, generator=generator).to(dtype) for shape in shapes]
+    tensors.append(torch.randn(batch, 4, length, 1, generator=generator).to(dtype))
+    return [tensor.requires_grad_() for tensor in tensors]
+
+
+def _attend(query, key, value, relative, sinks, window, position_ids) -> torch.Tensor:
+    out, _ = kernel.inkling2_relative_flex_attention(
+        None,
+        query,
+        key,
+        value,
+        None,
+        0.25,
+        sliding_window=window,
+        position_bias=relative.transpose(1, 2),
+        sinks=sinks,
+        position_ids=position_ids,
+    )
+    return out
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize(
+    "length", [LENGTH, kernel._MIN_ROW_LENGTH, 300], ids=["padded past one tile", "one tile and one", "several tiles"]
+)
+@pytest.mark.parametrize("window", [None, 16], ids=["full", "sliding"])
+@pytest.mark.parametrize("shared_positions", [False, True], ids=["no positions", "one position row"])
+def test_rows_that_share_a_mask_run_as_one_call_equal_to_each_row_alone(dtype, length, window, shared_positions):
+    """Outputs and the gradients of query, key, value and sinks, to the dtype's default tolerance: on CPU the call
+    reaches FlexAttention's unfused fallback, whose batched matmuls can sum in another order than one row's (one fp32
+    case was 1 ulp apart); on GPU the batched call compiles its own graph and agrees to rounding too, which the GPU row
+    holds to float64. Under aot_eager on CPU FlexAttention gives a captured non-leaf tensor no gradient, so the relative
+    logits' gradient is held to eager by the GPU row."""
+    batch = 3
+    inputs = _attention_inputs(batch, length, dtype)
+    grad_out = torch.randn(batch, length, 4, 16, generator=torch.Generator().manual_seed(9)).to(dtype)
+    position_ids = torch.arange(length).unsqueeze(0) if shared_positions else None
+    calls: list = []
+    with kernel_on_cpu(calls):
+        together = _attend(*inputs, window, position_ids)
+        assert len(calls) == 1, "one call for the batch"
+        together.backward(grad_out)
+        together_grads = [tensor.grad for tensor in inputs]
+        for tensor in inputs:
+            tensor.grad = None
+        alone = torch.cat([_attend(*(t[row : row + 1] for t in inputs), window, position_ids) for row in range(batch)])
+        assert len(calls) == 1 + batch
+        alone.backward(grad_out)
+    torch.testing.assert_close(together, alone)
+    for name, got, expected in zip(
+        ("query", "key", "value", "sinks"),
+        together_grads[:3] + together_grads[4:],
+        [t.grad for t in inputs[:3] + inputs[4:]],
+        strict=True,
+    ):
+        torch.testing.assert_close(got, expected, msg=lambda message, name=name: f"{name}: {message}")
+    assert not torch.equal(together[0], together[1]), "rows that attend alike prove nothing"
+
+
+def test_rows_with_their_own_padding_or_positions_run_row_by_row():
+    inputs = _attention_inputs(2, LENGTH, torch.float32)
+    calls: list = []
+    with kernel_on_cpu(calls):
+        _attend(*inputs, None, torch.arange(LENGTH).unsqueeze(0).expand(2, -1).contiguous())
+        assert len(calls) == 2
+        kernel.inkling2_relative_flex_attention(
+            None, *inputs[:3], _left_padded(2, LENGTH), 0.25, position_bias=inputs[3].transpose(1, 2), sinks=inputs[4]
+        )
+        assert len(calls) == 4
+
+
 def test_an_uncached_forward_builds_no_dense_relative_distance():
     """transformers 5.24 builds two int64 ``[q_len, kv_len]`` distance matrices per forward, of which the kernel reads
     the shape alone: every layer gets a zero-stride view."""
@@ -330,7 +405,8 @@ def _train_only_output_projections(model) -> None:
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
 def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
-    """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
+    """Training and scoring, on a packed ``[1, N]`` row, on a padded ``[B, L]`` batch, which runs row by row, and on an
+    unpadded one, which runs as one call."""
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     if frozen:
@@ -339,25 +415,26 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     attention_mask = torch.ones_like(padded_ids)
     attention_mask[1, :9] = 0
     rows = (
-        {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
-        {"input_ids": padded_ids, "attention_mask": attention_mask},
-        {"input_ids": _ids(model, 1, 77, seed=3)},
+        ({"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))}, 1),
+        ({"input_ids": padded_ids, "attention_mask": attention_mask}, 3),
+        ({"input_ids": _ids(model, 1, 77, seed=3)}, 1),
+        ({"input_ids": _ids(model, 3, 150, seed=4)}, 1),
     )
     calls: list = []
     with kernel_on_cpu(calls):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
         # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only.
-        assert len(calls) == 2
+        # forward-only, each as one row and as a batch.
+        assert len(calls) == 4
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
-            for row in rows:
+            for row, calls_per_layer in rows:
                 for train in (True, False):
                     calls.clear()
                     with torch.set_grad_enabled(train):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    assert len(calls) == calls_per_layer * _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
