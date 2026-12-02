@@ -6,6 +6,7 @@ across two of them, shows.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import NamedTuple
 from unittest.mock import patch
 
@@ -19,15 +20,25 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_swiglu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
 
 DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
+# Inkling 2's caps on the gate's linear factor and on up.
+GATE_CAP, UP_CAP = 4.0, 25.0
 # Device memory the int64-offset case needs to hold its >2**31-element tensors.
 LARGE_NUMEL_MIN_GIB = 110
-STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
+STANDARD_PAIRS = (
+    (GluCombine.silu(), silu_mul_eager),
+    (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+    (
+        GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP),
+        partial(softcapped_swiglu_mul_eager, gate_cap=GATE_CAP, up_cap=UP_CAP),
+    ),
+)
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
 
 
@@ -236,6 +247,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP): softcapped_swiglu_mul_eager(gate, up, GATE_CAP, UP_CAP),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +255,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_swiglu",
     }
 
     def no_kernel(*_args):
@@ -283,6 +296,25 @@ def test_one_compile_serves_every_row_count():
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a row count compiled a new binary"
 
 
+def test_softcapped_swiglu_saturates_like_eager_past_both_caps():
+    """Inputs of scale 3 rarely pass up's cap of 25; at these scales most gates pass 4 and many ups pass 25, where tanh
+    saturates and its derivative vanishes. libdevice tanh and Triton's division differ from torch's in the last bits,
+    so the kernel is held to the eager form within tolerance, not to the bit."""
+    combine = GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP)
+    eager = partial(softcapped_swiglu_mul_eager, gate_cap=GATE_CAP, up_cap=UP_CAP)
+    for dtype, tol in STANDARD_DTYPE_TOLS:
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        base_gate = torch.randn(333, DIM, generator=generator, device="cuda", dtype=torch.float32).mul(12).to(dtype)
+        base_up = torch.randn(333, DIM, generator=generator, device="cuda", dtype=torch.float32).mul(40).to(dtype)
+        assert (base_up.abs() > UP_CAP).float().mean() > 0.4 and (base_gate.abs() > GATE_CAP).float().mean() > 0.6
+        fused_gate, fused_up = base_gate.clone().requires_grad_(True), base_up.clone().requires_grad_(True)
+        eager_gate, eager_up = base_gate.clone().requires_grad_(True), base_up.clone().requires_grad_(True)
+        fused = _fwd_bwd(combine, fused_gate, fused_up)
+        reference = _fwd_bwd(eager, eager_gate, eager_up)
+        rels = [max_abs_rel_err(got, expected) for got, expected in zip(fused, reference, strict=True)]
+        assert all(rel < tol for rel in rels), f"softcapped_swiglu tails {dtype} rel fwd/dgate/dup={rels}"
+
+
 def test_large_numel_int64_offset():
     """Rows address as ``row * stride`` in int64; in int32 that wraps negative past 2**31 elements (ep8 past the DeepEP
     token ceiling, where skewed routing piles >745k tokens onto a rank) and the kernel illegal-accesses."""
@@ -319,6 +351,11 @@ def run(ctx) -> dict:
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
     record_check(checks, "gptoss_bf16_matches_eager", test_gptoss_bf16_matches_eager)
+    record_check(
+        checks,
+        "softcapped_swiglu_saturates_like_eager_past_both_caps",
+        test_softcapped_swiglu_saturates_like_eager_past_both_caps,
+    )
     for variant in _SILU_VARIANTS:
         for dtype, tol in CLAMPED_DTYPE_TOLS:
             record_check(
