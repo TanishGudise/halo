@@ -115,6 +115,13 @@ def interpreted_kernel_mismatches() -> list[str]:
         for name, value, expected in zip(("out", "dblocks", "dpartial", "dqueries"), results, reference, strict=True):
             if value is None:
                 continue
+            # A stack with no finished block has an empty blocks gradient: its shape is all there is to hold.
+            if expected.numel() == 0:
+                if value.shape != expected.shape:
+                    found.append(
+                        f"{name} at {finished} blocks: shape {tuple(value.shape)}, not {tuple(expected.shape)}"
+                    )
+                continue
             gap = ((value.double() - expected.double()).abs().max() / expected.double().abs().max()).item()
             if not gap <= bound:
                 found.append(f"{name} at {finished} blocks, {n_queries} queries, {dtype}: {gap:.2e} over {bound:.1e}")
