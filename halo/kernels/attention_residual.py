@@ -1,10 +1,11 @@
 """Triton kernels for Inkling 2's attention residuals: per token, RMS-normalize the finished block states and the partial
 one, score them against a few learned queries, softmax over the blocks and sum, in fp32, forward and backward. One
-program per token with no atomic; the hidden size, the block count and the query count are runtime arguments, so one
-compile per block dtype serves every layer and row count."""
+program per token with no atomic; the hidden size, the block count and the token count are runtime arguments, so a
+block dtype compiles one binary per stack and query padding."""
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import torch
@@ -12,13 +13,13 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Padded query lanes: Inkling 2 reads one query (sliding layers, the MLP input, the final norm), three (a full layer's
-# attention input) or four (Inkling-2-Mini's messages).
-_QUERY_PAD = 4
+# Queries a call reads: one (sliding layers, the MLP input, the final norm), three (a full layer's attention input) or
+# four (Inkling-2-Mini's messages); padded to a power of two, so one query takes no padding.
+_MAX_QUERIES = 4
 # Padded stack rows: a residual over more finished blocks than this, less the partial one, is refused.
 _MAX_STACK_PAD = 16
-# Elements of one program's [rows, queries, columns] tile.
-_TILE = 4096
+# fp32 elements of one program's elementwise partial sums: the columns it sweeps at a time follow from it.
+_ACCUMULATOR = 8192
 
 
 def _stack_pad(rows: int) -> int:
@@ -32,8 +33,15 @@ def _stack_pad(rows: int) -> int:
     return 8 if rows <= 8 else _MAX_STACK_PAD
 
 
-def _columns(stack_pad: int) -> int:
-    return _TILE // (stack_pad * _QUERY_PAD)
+def _query_pad(queries: int) -> int:
+    return 1 << (queries - 1).bit_length()
+
+
+def _columns(stack_pad: int, query_pad: int) -> int:
+    """The widest power-of-two sweep whose accumulators fit ``_ACCUMULATOR``: the forward keeps one row-by-column sum of
+    squares and one per query, the backward two per query."""
+    per_column = stack_pad * max(1 + query_pad, 2 * query_pad)
+    return max(32, 1 << ((_ACCUMULATOR // per_column).bit_length() - 1))
 
 
 def _aligned(tensor: torch.Tensor) -> torch.Tensor:
@@ -55,6 +63,13 @@ def _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, 
         partial_ptr + token * hidden + cols[None, :] + 0 * rows[:, None], mask=partial_rows, other=0.0
     ).to(tl.float32)
     return blocks + partial
+
+
+@triton.jit
+def _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden):
+    return tl.load(
+        query_ptr + lanes[:, None] * hidden + cols[None, :], mask=in_query[:, None] & in_col[None, :], other=0.0
+    )
 
 
 @triton.jit(do_not_specialize=["n_finished", "n_queries", "hidden"])
@@ -79,20 +94,20 @@ def _residual_fwd_kernel(
     lanes = tl.arange(0, QUERY_PAD)
     in_stack = rows <= n_finished
     in_query = lanes < n_queries
-    squares = tl.zeros((STACK_PAD,), dtype=tl.float32)
-    dots = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
+    # Elementwise partial sums over the sweep, each reduced across the columns once after it: a reduction across the
+    # program's threads inside the sweep would stall it every tile.
+    squares = tl.zeros((STACK_PAD, BLOCK), dtype=tl.float32)
+    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col)
-        q = tl.load(
-            query_ptr + lanes[:, None] * hidden + cols[None, :], mask=in_query[:, None] & in_col[None, :], other=0.0
-        )
-        squares += tl.sum(x * x, axis=1)
-        dots += tl.sum(x[:, None, :] * q[None, :, :], axis=2)
-    rstd = tl.rsqrt(squares / hidden + eps)
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        squares += x * x
+        dots += x[:, None, :] * q[None, :, :]
+    rstd = tl.rsqrt(tl.sum(squares, axis=1) / hidden + eps)
     # (r * x) . q = r * (x . q): the score of the normalized row.
-    scores = tl.where(in_stack[:, None], dots * rstd[:, None] * scale, float("-inf"))
+    scores = tl.where(in_stack[:, None], tl.sum(dots, axis=2) * rstd[:, None] * scale, float("-inf"))
     exps = tl.exp(scores - tl.max(scores, axis=0)[None, :])
     weights = exps / tl.sum(exps, axis=0)[None, :]
     tl.store(rstd_ptr + token * STACK_PAD + rows, rstd)
@@ -101,6 +116,7 @@ def _residual_fwd_kernel(
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
         y = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col) * rstd[:, None]
+        # Summed over the stack rows, which each thread holds: no reduction across threads.
         out = tl.sum(weights[:, :, None] * y[:, None, :], axis=0)
         tl.store(
             out_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
@@ -141,36 +157,39 @@ def _residual_bwd_kernel(
     rstd = tl.load(rstd_ptr + token * STACK_PAD + rows)
     weights = tl.load(weight_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :])
     weights = tl.where(in_stack[:, None] & in_query[None, :], weights, 0.0)
-    g = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
-    dots = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
+    # Elementwise partial sums, reduced across the columns once after the sweep, as in the forward.
+    g = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
-        lane_cols = in_query[:, None] & in_col[None, :]
         y = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col) * rstd[:, None]
         dout = tl.load(
-            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :], mask=lane_cols, other=0.0
+            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
+            mask=in_query[:, None] & in_col[None, :],
+            other=0.0,
         )
-        q = tl.load(query_ptr + lanes[:, None] * hidden + cols[None, :], mask=lane_cols, other=0.0)
-        g += tl.sum(y[:, None, :] * dout[None, :, :], axis=2)
-        dots += tl.sum(y[:, None, :] * q[None, :, :], axis=2)
-    scores = dots * scale
-    dscore = weights * (g - tl.sum(weights * g, axis=0)[None, :])
-    y_dot_dy = tl.sum(weights * g + dscore * scores, axis=1)
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        g += y[:, None, :] * dout[None, :, :]
+        dots += y[:, None, :] * q[None, :, :]
+    g_sum = tl.sum(g, axis=2)
+    scores = tl.sum(dots, axis=2) * scale
+    dscore = weights * (g_sum - tl.sum(weights * g_sum, axis=0)[None, :])
+    y_dot_dy = tl.sum(weights * g_sum + dscore * scores, axis=1)
     if STORE_DSCORE:
         tl.store(dscore_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :], dscore)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
-        lane_cols = in_query[:, None] & in_col[None, :]
         y = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col) * rstd[:, None]
         dout = tl.load(
-            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :], mask=lane_cols, other=0.0
+            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
+            mask=in_query[:, None] & in_col[None, :],
+            other=0.0,
         )
-        q = tl.load(query_ptr + lanes[:, None] * hidden + cols[None, :], mask=lane_cols, other=0.0)
-        dy = tl.sum(weights[:, :, None] * dout[None, :, :], axis=1) + scale * tl.sum(
-            dscore[:, :, None] * q[None, :, :], axis=1
-        )
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        # Summed over the queries, which each thread holds.
+        dy = tl.sum(weights[:, :, None] * dout[None, :, :] + scale * dscore[:, :, None] * q[None, :, :], axis=1)
         dx = rstd[:, None] * (dy - y * (y_dot_dy / hidden)[:, None])
         block_rows = (rows < n_finished)[:, None] & in_col[None, :]
         tl.store(
@@ -191,16 +210,16 @@ class _AttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, blocks: torch.Tensor, partial: torch.Tensor, queries: torch.Tensor, eps: float, scale: float):
         tokens, finished, hidden = blocks.shape
-        stack_pad = _stack_pad(finished + 1)
+        stack_pad, query_pad = _stack_pad(finished + 1), _query_pad(queries.shape[0])
         out = torch.empty(tokens, queries.shape[0], hidden, device=blocks.device, dtype=torch.float32)
         rstd = torch.empty(tokens, stack_pad, device=blocks.device, dtype=torch.float32)
-        weights = torch.empty(tokens, stack_pad, _QUERY_PAD, device=blocks.device, dtype=torch.float32)
+        weights = torch.empty(tokens, stack_pad, query_pad, device=blocks.device, dtype=torch.float32)
         if tokens:
             # No finished block: a one-element buffer of the blocks' dtype stands in for the empty pointer, unread.
             _residual_fwd_kernel[(tokens,)](
                 blocks if finished else blocks.new_empty(1), partial, queries, out, rstd, weights,
                 finished, queries.shape[0], hidden, eps, scale,
-                STACK_PAD=stack_pad, QUERY_PAD=_QUERY_PAD, BLOCK=_columns(stack_pad),
+                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns(stack_pad, query_pad),
             )  # fmt: skip
         ctx.save_for_backward(blocks, partial, queries, rstd, weights)
         ctx.eps, ctx.scale = eps, scale
@@ -211,17 +230,18 @@ class _AttentionResidual(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         blocks, partial, queries, rstd, weights = ctx.saved_tensors
         tokens, finished, hidden = blocks.shape
-        stack_pad = rstd.shape[1]
+        stack_pad, query_pad = rstd.shape[1], weights.shape[2]
         needs_queries = ctx.needs_input_grad[2]
         dblocks, dpartial = torch.empty_like(blocks), torch.empty_like(partial)
         # One row when unread: the kernel takes a real pointer whether it stores the score gradient or not.
-        dscore = torch.empty(tokens if needs_queries else 1, stack_pad, _QUERY_PAD, device=blocks.device)
+        dscore = torch.empty(tokens if needs_queries else 1, stack_pad, query_pad, device=blocks.device)
         if tokens:
             _residual_bwd_kernel[(tokens,)](
                 blocks if finished else blocks.new_empty(1), partial, queries, _aligned(grad_out), rstd, weights,
                 dblocks if finished else blocks.new_empty(1), dpartial, dscore,
                 finished, queries.shape[0], hidden, ctx.scale,
-                STACK_PAD=stack_pad, QUERY_PAD=_QUERY_PAD, BLOCK=_columns(stack_pad), STORE_DSCORE=needs_queries,
+                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns(stack_pad, query_pad),
+                STORE_DSCORE=needs_queries,
             )  # fmt: skip
         dqueries = None
         if needs_queries:
@@ -245,9 +265,9 @@ def attention_residual(
             f"attention_residual: block_states {tuple(block_states.shape)} do not stack with partial "
             f"{tuple(partial.shape)}"
         )
-    if queries.ndim != 2 or queries.shape[1] != hidden or not 1 <= queries.shape[0] <= _QUERY_PAD:
+    if queries.ndim != 2 or queries.shape[1] != hidden or not 1 <= queries.shape[0] <= _MAX_QUERIES:
         raise ValueError(
-            f"attention_residual takes 1 to {_QUERY_PAD} queries of width {hidden}, got {tuple(queries.shape)}"
+            f"attention_residual takes 1 to {_MAX_QUERIES} queries of width {hidden}, got {tuple(queries.shape)}"
         )
     # Explicit counts, as a -1 cannot be resolved for a stack with no finished block (the first block of a forward).
     tokens = math.prod(lead)
@@ -260,7 +280,8 @@ def attention_residual(
 
 def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hidden: int, max_finished: int) -> None:
     """Compile the forward and both backwards (with and without a query gradient) for blocks of ``dtype``, at every
-    stack padding up to ``max_finished`` finished blocks, and run a stack with none. Rank-local."""
+    stack padding up to ``max_finished`` finished blocks and both query paddings, and run a stack with none.
+    Rank-local."""
     widths = sorted({_stack_pad(1), _stack_pad(max_finished + 1)})
     # The widest stack of each padding, and no finished block at all (the first block of a forward), which takes the
     # stand-in blocks pointer: the same binaries, run once so load exercises that path.
@@ -268,8 +289,9 @@ def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hi
     for finished in stacks:
         blocks = torch.zeros(1, finished, hidden, device=device, dtype=dtype, requires_grad=True)
         partial = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
-        for trained in (False, True):
-            queries = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=trained)
+        # One query, and the four lanes three and four queries share.
+        for n_queries, trained in itertools.product((1, _MAX_QUERIES), (False, True)):
+            queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32, requires_grad=trained)
             out = attention_residual(blocks, partial, queries, 1e-6, hidden**-0.5)
             inputs = (blocks, partial, queries) if trained else (blocks, partial)
             torch.autograd.grad(out, inputs, torch.ones_like(out))
