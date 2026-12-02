@@ -11,6 +11,7 @@ import pytest
 
 from bugfix_rl.generator import mint as mintmod
 from bugfix_rl.generator import runner as runnermod
+from bugfix_rl.generator.__main__ import build_parser
 from bugfix_rl.generator.candidates import Candidate
 
 
@@ -50,7 +51,8 @@ def test_mint_skips_a_candidate_over_the_time_limit(tmp_path: Path, monkeypatch)
     pool.write_text(json.dumps({"repos": [{"repo": "o/calc", "slug": "calc", "package_paths": ["calc"]}]}))
     when = dt.datetime(2026, 3, 1, tzinfo=dt.UTC)
     cands = [
-        Candidate("o/calc", f"{i:040x}", "0" * 40, when, ("calc/a.py",), ("tests/t.py",), None, None) for i in (1, 2, 3)
+        Candidate("o/calc", f"{i:040x}", "0" * 40, when, ("calc/a.py",), ("tests/t.py",), None, None)
+        for i in (1, 2, 3)
     ]
     slow = cands[1].sha  # Candidates are taken in order_key order; which one is slow does not matter.
     monkeypatch.setattr(mintmod, "_clone_all", lambda entries, cache, since, workers: {"o/calc": object()})
@@ -71,7 +73,8 @@ def test_mint_skips_a_candidate_over_the_time_limit(tmp_path: Path, monkeypatch)
 
 
 def _fixture_record() -> dict:
-    from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS
+    # Imported here: the fixtures load the env package (torch), which the generator-only tests do not need.
+    from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS  # noqa: PLC0415
 
     return json.loads(json.dumps(FIXTURE_TASKS[0]))
 
@@ -109,7 +112,5 @@ def test_verify_canaries_deadline_stops_and_keeps_what_it_wrote(tmp_path: Path, 
 
 
 def test_candidate_timeout_flag_reaches_mint():
-    from bugfix_rl.generator.__main__ import build_parser
-
     args = build_parser().parse_args(["mint", "--out", "o", "--cache", "c"])
     assert args.candidate_timeout == mintmod.CANDIDATE_TIMEOUT

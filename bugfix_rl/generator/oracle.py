@@ -28,6 +28,7 @@ A task keeps oracle tests only when at least ``ORACLE_MIN`` survive; ``mint`` dr
 import ast
 import copy
 import hashlib
+import importlib.util
 import json
 import random
 import re
@@ -35,6 +36,7 @@ import shutil
 from pathlib import Path
 
 from bugfix_rl.generator.materialize import Skip, _find_defs, unit_of
+from bugfix_rl.generator.validate import _write_layout
 
 HERE = Path(__file__).resolve().parent
 
@@ -53,7 +55,7 @@ _EQ_METHODS = frozenset({"assertEqual", "assertEquals", "assert_equal"})
 _BOOL_METHODS = frozenset({"assertTrue", "assertFalse"})
 
 # Appended to the probe copy of the test file; runs inside the sandbox under pytest.
-PROBE_HELPERS = f'''
+PROBE_HELPERS = f"""
 
 def {_REC}(_k, _i, _v):
     import ast as _ast, json as _json, os as _os
@@ -69,8 +71,15 @@ def {_REC}(_k, _i, _v):
         return False
 
     rec = {{"k": _k, "i": _i}}
+    # Paths of this run (work dir, pytest's basetemp, the temp dir) differ under the grader: never asserted.
+    import tempfile as _tempfile
+
+    _here = [_os.path.dirname(_os.environ.get("HOME", "")), _os.getcwd(), _tempfile.gettempdir()]
+    _here = [p for p in _here if len(p) > 1]
     try:
-        if _plain(_v):
+        if _plain(_v) and any(p in repr(_v) for p in _here):
+            rec.update(kind="obj", v="environment-dependent")
+        elif _plain(_v):
             r = repr(_v)
             back = _ast.literal_eval(r)
             ok = type(back) is type(_v) and back == _v and len(r) <= {LITERAL_CHARS_MAX}
@@ -89,7 +98,7 @@ def {_STATUS}(_k, _status):
 
     with open(_os.path.join(_os.environ["HOME"], "oracle_records.jsonl"), "a", encoding="utf-8") as fh:
         fh.write(_json.dumps({{"k": _k, "status": _status}}) + "\\n")
-'''
+"""
 
 
 # ---------------------------------------------------------------- static analysis of the visible test
@@ -98,12 +107,18 @@ def {_STATUS}(_k, _status):
 def _is_literal(node: ast.AST) -> bool:
     if isinstance(node, ast.Constant):
         return True
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd) and isinstance(node.operand, ast.Constant):
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub | ast.UAdd)
+        and isinstance(node.operand, ast.Constant)
+    ):
         return True
     if isinstance(node, ast.List | ast.Tuple | ast.Set):
         return all(_is_literal(e) for e in node.elts)
     if isinstance(node, ast.Dict):
-        return all(k is not None and _is_literal(k) and _is_literal(v) for k, v in zip(node.keys, node.values, strict=True))
+        return all(
+            k is not None and _is_literal(k) and _is_literal(v) for k, v in zip(node.keys, node.values, strict=True)
+        )
     return False
 
 
@@ -175,7 +190,11 @@ def _sites(fn: ast.FunctionDef) -> tuple[list[Site], dict[int, ast.AST]]:
                 site = Site(-1, "eq", actual)
             else:
                 site = Site(-1, "bool", t)
-        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+        ):
             call = node.value
             name = call.func.attr
             if name in _EQ_METHODS and len(call.args) >= 2:
@@ -190,7 +209,7 @@ def _sites(fn: ast.FunctionDef) -> tuple[list[Site], dict[int, ast.AST]]:
         site.index = i
         site.pos = _pos(_node_by_id(fn, sid))
         sites.append(site)
-    return sites, {k: v for k, v in where.items()}
+    return sites, dict(where)
 
 
 def _node_by_id(fn: ast.AST, ident: int) -> ast.AST:
@@ -229,10 +248,20 @@ def input_constants(fn: ast.FunctionDef) -> list[ast.Constant]:
                 skip |= {id(x) for x in ast.walk(expected)}
                 allowed |= {id(x) for x in ast.walk(actual)}
             else:
-                inside_calls = {id(x) for c in ast.walk(t) if isinstance(c, ast.Call) for a in [*c.args, *(k.value for k in c.keywords)] for x in ast.walk(a)}
+                inside_calls = {
+                    id(x)
+                    for c in ast.walk(t)
+                    if isinstance(c, ast.Call)
+                    for a in [*c.args, *(k.value for k in c.keywords)]
+                    for x in ast.walk(a)
+                }
                 skip |= {id(x) for x in ast.walk(t)} - inside_calls
                 allowed |= inside_calls
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+        ):
             call = node.value
             if call.func.attr in _EQ_METHODS and len(call.args) >= 2:
                 actual, expected = _eq_sides(call.args[0], call.args[1], lits)
@@ -319,11 +348,10 @@ def perturb(value: object) -> list[object]:
 def _lengthen_word(value: str | bytes) -> str | bytes | None:
     """The value with its last run of letters or digits one character longer (``"a b"`` -> ``"a bb"``)."""
     chars = value.decode("latin-1") if isinstance(value, bytes) else value
-    m = None
-    for m in re.finditer(r"[A-Za-z0-9]+", chars):
-        pass
-    if m is None:
+    runs = list(re.finditer(r"[A-Za-z0-9]+", chars))
+    if not runs:
         return None
+    m = runs[-1]
     new = chars[: m.end()] + chars[m.end() - 1] + chars[m.end() :]
     return new.encode("latin-1") if isinstance(value, bytes) else new
 
@@ -367,9 +395,7 @@ class _Rewrite(ast.NodeTransformer):
         actual = copy.deepcopy(site.actual)
         if self.mode == "probe":
             value = actual if site.kind == "eq" else ast.Call(ast.Name("bool", ast.Load()), [actual], [])
-            call = ast.Call(
-                ast.Name(_REC, ast.Load()), [ast.Constant(self.k), ast.Constant(site.index), value], []
-            )
+            call = ast.Call(ast.Name(_REC, ast.Load()), [ast.Constant(self.k), ast.Constant(site.index), value], [])
             return ast.copy_location(ast.Expr(call), node)
         recs = self.expected.get(site.index, [])
         if not recs or recs[0]["kind"] != "lit":
@@ -430,8 +456,6 @@ class Target:
 def _parametrize_module():
     """``bugfix_rl/env/parametrize.py``, the grader's own reading of parametrize rows (standard library only),
     loaded by path so the generator does not import the env package."""
-    import importlib.util
-
     spec = importlib.util.spec_from_file_location("_bugfix_env_parametrize", HERE.parent / "env" / "parametrize.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -457,7 +481,11 @@ def _bind_row(fn: ast.FunctionDef, case: str) -> ast.FunctionDef | None:
         return None
     fn.args.args = [a for a in fn.args.args if a.arg not in bindings]
     assigns = [ast.Assign([ast.Name(name, ast.Store())], copy.deepcopy(value)) for name, value in bindings.items()]
-    doc = fn.body[:1] if fn.body and isinstance(fn.body[0], ast.Expr) and isinstance(fn.body[0].value, ast.Constant) else []
+    doc = (
+        fn.body[:1]
+        if fn.body and isinstance(fn.body[0], ast.Expr) and isinstance(fn.body[0].value, ast.Constant)
+        else []
+    )
     fn.body = doc + assigns + fn.body[len(doc) :]
     return ast.fix_missing_locations(fn)
 
@@ -506,7 +534,9 @@ def repeats_visible_input(fn: ast.FunctionDef, index: int, value: object) -> boo
     that ``fn`` already contains, e.g. ``render(d, use_ascii=True)`` -> ``render(d, use_ascii=False)`` when the test
     also renders with ``use_ascii=False``. Such a copy re-runs a visible computation, not a new one."""
     before_calls = {ast.unparse(n) for n in ast.walk(fn) if isinstance(n, ast.Call)}
-    before_values = {ast.unparse(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign | ast.AnnAssign) and n.value}
+    before_values = {
+        ast.unparse(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign | ast.AnnAssign) and n.value
+    }
     changed = copy.deepcopy(fn)
     const = input_constants(changed)[index]
     const.value = value
@@ -586,8 +616,6 @@ def _free_name(text: str, base: str) -> str:
 
 
 def _run(runner, job_dir: Path, layouts: dict[str, dict[str, str]], runs: list[dict], script: str) -> dict:
-    from bugfix_rl.generator.validate import _write_layout
-
     if job_dir.exists():
         shutil.rmtree(job_dir)
     for name, files in layouts.items():
@@ -702,9 +730,13 @@ def select_variants(
         if not moved:
             why[k] = "expected values equal the visible test's"
             continue
-        if inputs is not None and all(
-            all(_same_value(rec["v"], inputs[k]) for rec in r["sites"][i]) for i in moved
-        ):
+        seen = [rec for recs in r0["sites"].values() for rec in recs]
+        if all(all(rec in seen for rec in r["sites"][i]) for i in moved):
+            # The new values are ones the visible test already computes (a call repeated with a default argument
+            # spelled out, say): nothing new is checked.
+            why[k] = "the new values already occur in the visible test"
+            continue
+        if inputs is not None and all(all(_same_value(rec["v"], inputs[k]) for rec in r["sites"][i]) for i in moved):
             why[k] = "the asserted value is the changed literal itself"
             continue
         if sum(len(rec["v"]) for recs in r["sites"].values() for rec in recs if rec["kind"] == "lit") > LITERALS_MAX:
@@ -767,7 +799,9 @@ def derive(task: dict, meta: dict, runner, work: Path) -> tuple[dict, dict]:
         for seed in range(1, REFERENCE_RUNS + 1)
         for layout in ("parent", "fix")
     ]  # fmt: skip
-    res = _run(runner, work / f"{task['id']}-oracle-probe", _layouts(task, meta, path, probe_text), runs, "oracle_probe.py")
+    res = _run(
+        runner, work / f"{task['id']}-oracle-probe", _layouts(task, meta, path, probe_text), runs, "oracle_probe.py"
+    )
     if len(res) < len(runs) or any(r["timed_out"] for r in res.values()):
         raise Skip("oracle: probe timed out")
     if any(r["collect_errors"] for r in res.values()):
@@ -779,7 +813,9 @@ def derive(task: dict, meta: dict, runner, work: Path) -> tuple[dict, dict]:
     computed_eq = {}
     for c in copies:
         lits = literal_names(c["fn"])
-        computed_eq[c["k"]] = {st.index for st in c["sites"] if st.kind == "eq" and _computed_score(st.actual, lits) >= 0}
+        computed_eq[c["k"]] = {
+            st.index for st in c["sites"] if st.kind == "eq" and _computed_score(st.actual, lits) >= 0
+        }
     inputs = {c["k"]: c["plan"][1] for c in copies if c["plan"] is not None}
     changed_before = {}
     for c in copies:
@@ -898,4 +934,10 @@ def _validate_hidden(task: dict, meta: dict, runner, work: Path, path: str, text
 
 def code_files() -> tuple[str, ...]:
     """Files (relative to the generator) whose text keys the oracle result cache."""
-    return ("oracle.py", "sandbox/oracle_probe.py", "sandbox/job.py", "sandbox/bugfix_report.py", "../env/parametrize.py")
+    return (
+        "oracle.py",
+        "sandbox/oracle_probe.py",
+        "sandbox/job.py",
+        "sandbox/bugfix_report.py",
+        "../env/parametrize.py",
+    )

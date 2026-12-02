@@ -77,7 +77,10 @@ def _mint(tmp_path: Path, fix_test: str) -> tuple[dict, dict]:
     return validate(r, entry, cands[0], TrustedRunner(), tmp_path / "work")
 
 
-ONE_TEST = BASE_TEST + "\n\ndef test_add():\n    x = add(2, 2)\n    assert x == 4, 'sum of 2 and 2'\n    assert label(7) == 'n=7'\n"
+ONE_TEST = (
+    BASE_TEST
+    + "\n\ndef test_add():\n    x = add(2, 2)\n    assert x == 4, 'sum of 2 and 2'\n    assert label(7) == 'n=7'\n"
+)
 PARAM_TEST = BASE_TEST + (
     "\n\nimport pytest\n\n\n@pytest.mark.parametrize('a, b, out', [(1, 2, 3)])\n"
     "def test_add_rows(a, b, out):\n    assert add(a, b) == out\n"
@@ -90,7 +93,9 @@ CLASS_TEST = BASE_TEST + "\n\nclass TestAdd:\n    def test_add(self):\n        a
 
 def test_single_test_task_gets_oracle_tests_that_fail_before_and_pass_after(tmp_path: Path):
     task, meta = _mint(tmp_path, ONE_TEST)
-    assert not task["tests"]["fail_to_pass_hidden"] and task["tests"]["fail_to_pass_visible"] == ["tests/test_core.py::test_add"]
+    assert not task["tests"]["fail_to_pass_hidden"] and task["tests"]["fail_to_pass_visible"] == [
+        "tests/test_core.py::test_add"
+    ]
     out, out_meta = oracle.derive(task, meta, TrustedRunner(), tmp_path / "oracle")
     hidden = out["tests"]["fail_to_pass_hidden"]
     assert oracle.ORACLE_MIN <= len(hidden) <= oracle.ORACLE_MAX
@@ -107,13 +112,17 @@ def test_single_test_task_gets_oracle_tests_that_fail_before_and_pass_after(tmp_
         assert "add(2, 2)" not in src and "_bugfix_oracle" not in src
     # Hidden tests never reach the agent.
     assert "_oracle" not in json.dumps(out["workspace"]) + json.dumps(out["tests"]["visible"]) + out["prompt"]
-    assert out_meta["oracle"]["tests"] and all(t["from"] == "tests/test_core.py::test_add" for t in out_meta["oracle"]["tests"])
+    assert out_meta["oracle"]["tests"] and all(
+        t["from"] == "tests/test_core.py::test_add" for t in out_meta["oracle"]["tests"]
+    )
 
 
 def test_oracle_methods_stay_in_their_class(tmp_path: Path):
     task, meta = _mint(tmp_path, CLASS_TEST)
     out, _ = oracle.derive(task, meta, TrustedRunner(), tmp_path / "oracle")
-    assert all(n.startswith("tests/test_core.py::TestAdd::test_add_oracle") for n in out["tests"]["fail_to_pass_hidden"])
+    assert all(
+        n.startswith("tests/test_core.py::TestAdd::test_add_oracle") for n in out["tests"]["fail_to_pass_hidden"]
+    )
 
 
 def test_parametrized_failing_row_is_bound_and_varied(tmp_path: Path):
@@ -214,9 +223,7 @@ def test_selection_rules():
             r[0] = _rec("raises KeyError", {})
             r[1] = _rec("raises KeyError", {})
     runs_r[1] = {**runs_r[1], 1: _rec("ok", {0: lit(5), 1: lit("n=7")})}
-    keep, why = oracle.select_variants(
-        runs_p, runs_r, {0: 2, 1: 2}, {0: 0, 1: 0}, None, None, {1: [False, False]}
-    )
+    keep, why = oracle.select_variants(runs_p, runs_r, {0: 2, 1: 2}, {0: 0, 1: 0}, None, None, {1: [False, False]})
     assert keep == [] and why[1] == "the changed literal comes after the point where the parent fails"
     keep, _ = oracle.select_variants(runs_p, runs_r, {0: 2, 1: 2}, {0: 0, 1: 0}, None, None, {1: [True, True]})
     assert keep == [1]
@@ -239,8 +246,11 @@ def test_records_without_a_reference_are_refused(tmp_path: Path):
     records.label_hidden_source(task)
     assert "hidden_source" not in task["tests"]  # no hidden fail-to-pass test: the field stays absent
     records.check_record(task)
-    upstream = {**task, "tests": {**task["tests"], "fail_to_pass_hidden": ["tests/test_core.py::test_x"]},
-                "has_hidden_f2p": True}
+    upstream = {
+        **task,
+        "tests": {**task["tests"], "fail_to_pass_hidden": ["tests/test_core.py::test_x"]},
+        "has_hidden_f2p": True,
+    }
     with pytest.raises(ValueError, match="hidden_source"):
         records.check_record(upstream)
     records.check_record(records.label_hidden_source(upstream))
@@ -284,4 +294,10 @@ def test_a_change_that_repeats_a_visible_call_is_not_a_variant():
     assert not oracle.repeats_visible_input(fn, 2, "r")
     target = oracle.Target("t.py::test_r", "t.py", ["test_r"], "", fn, 0)
     plans = oracle._plans(target, __import__("random").Random(0))
+    # A repeat the text cannot show (a default argument spelled out) is caught on the values: the copy's new values
+    # are ones the visible test already computes.
+    parent = {0: _rec("raises KeyError", {}), 1: _rec("raises KeyError", {})}
+    ref = {0: _rec("ok", {0: lit("u"), 1: lit("a")}), 1: _rec("ok", {0: lit("u"), 1: lit("u")})}
+    keep, why = oracle.select_variants([parent] * 3, [ref] * 3, {0: 2, 1: 2}, {0: 0, 1: 0})
+    assert keep == [] and why[1] == "the new values already occur in the visible test"
     assert (1, False) not in plans and (0, True) not in plans and (2, "q") not in plans and (3, "p") not in plans

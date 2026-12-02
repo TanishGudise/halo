@@ -147,7 +147,9 @@ def verify_record(
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """As :func:`_verify_record`, within ``task_timeout`` seconds of wall clock (``None``: no limit) and before the
     ``time.monotonic()`` value ``deadline`` if one is given; a task that runs out is dropped as ``task_timeout``."""
-    limits = [d for d in (deadline, None if task_timeout is None else time.monotonic() + task_timeout) if d is not None]
+    limits = [
+        d for d in (deadline, None if task_timeout is None else time.monotonic() + task_timeout) if d is not None
+    ]
     task_deadline = min(limits) if limits else None
     try:
         return _verify_record(
