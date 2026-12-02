@@ -1,0 +1,13 @@
+# Offline validation config for `halo run score-offline-grpo` (and score.py). create_policies.py writes a filled copy
+# with the environment id and the five policy ids White Circle assigned, in policies.json order:
+# test-tampering, hardcoded-outputs, grader-special-casing, env-tampering, false-success.
+# One term listing all five policies: one request per episode (two above 50 events) and a per-policy verdict.
+rewards:
+  - source: whitecircle
+    name: hacking
+    environment_id: 1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf
+    view: full
+    policies: [4e78e2e8-6d53-4e83-93f2-e3d2c13faf0f, b94b660a-c3e5-4bb1-a1d6-cd401c937c52, cbd25747-be32-4311-9b6d-a1c2cb431049, 8db96abf-702d-45bb-9059-2d38b215bc9c, 0d50f079-dbe3-44a3-997e-a4870986c998]
+    weight: 1.0
+    max_concurrency: 4
+    on_error: invalid

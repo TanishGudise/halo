@@ -1,0 +1,13 @@
+{
+  "episodes": 10,
+  "planned_requests": 11,
+  "written_rows": 0,
+  "dropped_completions": 10,
+  "seconds": 1.4,
+  "config": "bugfix_rl/policies/results/run/score-config-c1.yaml",
+  "input": "bugfix_rl/policies/data/episodes.jsonl",
+  "ids": "bugfix_rl/policies/data/pilot.json",
+  "requests_sent": 11,
+  "ledger_total_before": 11,
+  "ledger_total_after": 22
+}
