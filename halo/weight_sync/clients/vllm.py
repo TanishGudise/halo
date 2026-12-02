@@ -12,7 +12,7 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from halo.env import parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -138,6 +138,11 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             f"{ENGINE_RELEASE}'s deepseek_v4 loader maps per-expert w1/w2/w3 names where the gather emits the fused pair"
         ),
         **unservable_bailing_model_types(ENGINE_RELEASE),
+        **dict.fromkeys(
+            MUSE_SPARK.model_types,
+            f"{ENGINE_RELEASE} registers no Muse Spark class, and its transformers maps no muse_spark model_type; "
+            "train it with offline GRPO, which needs no server (agent-docs/models/muse-spark.md#serving)",
+        ),
     }
     # The Laguna loader registers the bias under an internal name and skips the exported hub key.
     DROPPED_BALANCING_BIAS_MODEL_TYPES = frozenset({"laguna"})
