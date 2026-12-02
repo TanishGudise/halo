@@ -18,10 +18,15 @@ summed reward, which for a five-policy term says how many policies flagged, not 
 ``run_offline_reward_scoring``, the CLI's own entry point, in this process so its requests can be counted.
 
 Budget: the running total is read from the last row of ``bugfix_rl/budget/LEDGER-policies.md``; a run whose planned
-requests would take it past the cap (400) is refused before any request. Every run that sent anything appends one row
-with the requests actually sent (``POST /api/events`` calls, the launch probe included), from a ``finally`` block so
-a run that fails part-way is still booked. Retries inside the SDK (connect errors, 429 and 503) are not counted: the
-counter sees one call per ``check_many``. Each episode is one request, plus one per further 50 events.
+requests would take it past the cap (``CAP``) is refused before any request. Every run that sent anything appends one
+row with the requests actually sent (``POST /api/events`` calls, the launch probe and the scorer's re-sends of
+rate-limited events included), from a ``finally`` block so a run that fails part-way is still booked. Retries inside
+the SDK (connect errors, 429 and 503) are not counted: the counter sees one call per ``check_many``. Each episode is
+one request per ``max_events_per_request`` events of the config's term.
+
+Rate limit: the term itself keeps White Circle's events limit (``max_events_per_request`` and
+``max_events_per_second``, both 5 in the template; the scorer's shared events budget), so a config without
+``max_events_per_second`` is refused.
 
 The reported precision and recall come only from ``bugfix_rl/heldout_indep/`` (written independently, same
 schema), passed by path; ``data/`` and ``data/dev2/`` are development sets.
@@ -50,16 +55,14 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_LEDGER = HERE.parents[0] / "budget" / "LEDGER-policies.md"
-# Raised from 400 on 2026-12-02: at 5 events per request (EVENTS_PER_WINDOW) an episode takes about 5 requests
-# instead of 1, for the same events; the usage report shows checked messages at cost 0.
+# Raised from 400 on 2026-12-02: at 5 events per request an episode takes about 5 requests instead of 1, for the
+# same events; the usage report shows checked messages at cost 0.
 CAP = 1500
 PROBE_REQUESTS = 1
 # White Circle limits checked events, not requests: `x-ratelimit-events-limit: 5` per 1 s window (measured
 # 2026-12-02 with wc_diag.py; requests are limited separately, 350 per window). An event past the limit comes back
-# `failed: Rate limit exceeded` inside a 200 answer, so each request carries at most this many events and requests
-# are spaced so a window never holds more.
+# `failed: Rate limit exceeded` inside a 200 answer; the term's max_events_per_second must not exceed this.
 EVENTS_PER_WINDOW = 5
-WINDOW_S = 1.0
 _ROW = re.compile(r"^\|(?:[^|]*\|){4}\s*(\d+)\s*\|\s*$")
 
 
@@ -93,6 +96,11 @@ def whitecircle_term(config: str):
     term = terms[0]
     if term.view is not View.FULL or len(term.policies) != 5:
         raise SystemExit(f"{config}: the term must use view: full and list the five policies")
+    if term.max_events_per_second is None or term.max_events_per_second > EVENTS_PER_WINDOW:
+        raise SystemExit(
+            f"{config}: the term must set max_events_per_second to at most the key's events limit "
+            f"({EVENTS_PER_WINDOW}) and max_events_per_request to at most that, as score-config.template.yaml does"
+        )
     return term
 
 
@@ -103,10 +111,9 @@ def completion_key(completion: Any) -> str:
 def plan(rows: list[dict], term) -> tuple[list[dict], int]:
     """Each episode's events as Halo sends them (``conversation_events``) and the requests that takes."""
     from halo.rewards.samples import samples_from_completions  # noqa: PLC0415
-    from halo.rewards.scorers import whitecircle as wc_scorer  # noqa: PLC0415
     from halo.rewards.scorers.whitecircle import conversation_events  # noqa: PLC0415
 
-    per_request = wc_scorer.MAX_EVENTS_PER_REQUEST
+    per_request = term.max_events_per_request
 
     stats = []
     for row in rows:
@@ -148,36 +155,9 @@ def guard(planned: int, spent: int, cap: int) -> None:
         raise SystemExit(f"refused: {spent} + {planned} > cap {cap}")
 
 
-def install_pacing(events_per_request: int, min_interval_s: float) -> None:
-    """At most ``events_per_request`` events per ``POST /api/events`` (the scorer splits a longer conversation into
-    consecutive requests under one session id), and requests started at least ``min_interval_s`` apart and at least
-    ``WINDOW_S`` x (events sent / ``EVENTS_PER_WINDOW``) after the previous one, across every concurrent episode."""
-    from halo.rewards.scorers import whitecircle as wc_scorer  # noqa: PLC0415
-
-    if not 1 <= events_per_request <= EVENTS_PER_WINDOW:
-        raise SystemExit(f"--events-per-request must be 1..{EVENTS_PER_WINDOW}")
-    wc_scorer.MAX_EVENTS_PER_REQUEST = events_per_request
-    PACING.update(min_interval_s=min_interval_s, lock=None, next_at=0.0)
-
-
-PACING: dict[str, Any] = {"min_interval_s": 0.0, "lock": None, "next_at": 0.0}
-
-
-async def _paced(check_many, events, *a, **k):
-    if PACING["lock"] is None:
-        PACING["lock"] = asyncio.Lock()
-    async with PACING["lock"]:
-        wait = PACING["next_at"] - time.monotonic()
-        if wait > 0:
-            await asyncio.sleep(wait)
-        started = time.monotonic()
-        PACING["next_at"] = started + max(PACING["min_interval_s"], 1.05 * WINDOW_S * len(events) / EVENTS_PER_WINDOW)
-    return await check_many(events, *a, **k)
-
-
 def install_counter(counter: dict[str, int]) -> None:
-    """Count every ``check_many`` call (one ``POST /api/events``) of every White Circle client this process builds,
-    paced by ``install_pacing``."""
+    """Count every ``check_many`` call (one ``POST /api/events``) of every White Circle client this process builds;
+    the scorer paces them itself (the term's ``max_events_per_second``)."""
     from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
 
     original = WhiteCircleScorer._connect
@@ -189,7 +169,7 @@ def install_counter(counter: dict[str, int]) -> None:
 
             async def counted(events, *a, **k):
                 counter["requests"] += 1  # counted before the await: a request that fails was still sent
-                return await _paced(check_many, events, *a, **k)
+                return await check_many(events, *a, **k)
 
             client.events.check_many = counted
             client._policies_lane_counted = True
@@ -296,12 +276,7 @@ def main() -> None:
             p.add_argument("--ledger", default=str(DEFAULT_LEDGER))
         if name == "run":
             p.add_argument("--policy-ids", required=True, help="policy_ids.json written by create_policies.py")
-        p.add_argument(
-            "--events-per-request", type=int, default=EVENTS_PER_WINDOW, help="events per POST /api/events (1..5)"
-        )
-        p.add_argument("--min-interval-s", type=float, default=0.0, help="least time between two requests' starts")
     args = parser.parse_args()
-    install_pacing(args.events_per_request, args.min_interval_s)
 
     rows = read_rows(Path(args.input), args.ids)
     term = whitecircle_term(args.config)

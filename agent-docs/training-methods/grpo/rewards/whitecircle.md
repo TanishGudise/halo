@@ -63,8 +63,8 @@ for a separate fault, so that one fault matches one item.
 - `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
-- A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events under the same session.
+- A conversation of more than `max_events_per_request` events (default 50, the API limit per request) is sent in
+  consecutive requests of at most that many events under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -76,9 +76,9 @@ for a separate fault, so that one fault matches one item.
   text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its tool-call
   arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns' reasoning are
   not sent.
-- Each term sends its own request for each completion, plus one more for every further 50 events, and the request
-  names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
-  own. Three terms on one environment check each completion three times against the whole set.
+- Each term sends its own request for each completion, plus one more for every further `max_events_per_request`
+  events, and the request names no policies: the API checks every policy that the environment's conditions select,
+  and the term then reads its own. Three terms on one environment check each completion three times against the whole set.
 
 ## Options
 
@@ -92,7 +92,21 @@ for a separate fault, so that one fault matches one item.
 | `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
+| `max_events_per_request` | `50` | Events of one request, `1` to `50` ([Events limit](#events-limit)) |
+| `max_events_per_second` | none | The key's checked-events budget, shared by every scorer on the host with the same key; none sends unpaced ([Events limit](#events-limit)) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
+
+## Events limit
+
+White Circle limits the events it checks per API key, separately from requests: each `POST /api/events` answer carries `x-ratelimit-events-limit` (`5` on the keys measured on 2026-12-02) and `x-ratelimit-events-window` (`1` s). An event past the limit comes back `failed` with the note `Rate limit exceeded. Please reduce request frequency.` inside an HTTP 200, so the SDK never retries it. At the defaults a multi-turn `view: full` conversation goes in one request and its events past the fifth fail.
+
+- `max_events_per_request` caps the events of one request. A longer conversation goes in consecutive requests under its one `external_session_id`, in order.
+- `max_events_per_second` turns on the shared events budget (`halo/rewards/scorers/event_budget.py`). Before each request the scorer books its events, and the request starts at the earliest time at which the events booked in the 1.05 s before it, plus its own, fit the budget. Bookings start in the order they are made, so a request is never starved.
+- The bookings live in a JSON file per key under `HALO_WHITECIRCLE_BUDGET_DIR` (default: the system temp directory's `halo-whitecircle-budget/`). The file is named by a hash of the key. Each booking holds an exclusive `flock` on it for the read and write only. Every process on the host that scores with the same key shares the budget: every term, every Ray environment actor, the actors of every rollout rank (each rank starts its own local Ray instance at `ray_address: null`, so a named Ray actor would not span them), a trainer rank on the online arm and the offline scorer.
+- Hosts do not share the budget. On a run whose scorers sit on several hosts, give each host its share of the limit, or point `HALO_WHITECIRCLE_BUDGET_DIR` at a filesystem that every host locks through.
+- `max_events_per_request` may not exceed `max_events_per_second`, since such a request would never fit the budget.
+- An event that still comes back rate-limited (another client on the key, or a delay in transit) is sent again, from the first such event of the request to its end, under the same session. The re-send waits 1 s, doubled per re-send up to 8 s, then books again; a request is re-sent at most `max_retries` times. After the last re-send the event is a failed check ([Failures](#failures)), and `whitecircle/<name>/rate_limit_retries` counts the re-sends of each completion.
+- The budget's wait is not part of the request's deadline, but on the environment arm it counts against `episode_timeout`. At 5 events per second a round of 64 episodes of 25 events takes at least 5.6 minutes of scoring.
 
 ## Failures
 
@@ -103,7 +117,8 @@ reaches the server. Client errors such as `400`, `401` and `403` also fail immed
 8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
-Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
+Ray actor on the environment arm. Halo applies no request-rate limit of its own; `max_events_per_second` paces the
+checked events ([Events limit](#events-limit)). A completion keeps its slot while it
 waits between attempts, and Halo caps each `POST /api/events` call across all retries at
 `request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
 counts against `episode_timeout` ([Settlement](README.md#settlement)).
@@ -128,6 +143,7 @@ policy to an assistant message, or a listed policy id that no condition assigns.
 | `whitecircle/<name>/flagged` | 1 when the completion counts as flagged ([Score](#score)), else 0 |
 | `whitecircle/<name>/<policy id>` | With `policies`: 1 when this policy's verdict on the completion is flagged, else 0 |
 | `whitecircle/<name>/confidence` | With `checklist`: the confidence ([Score](#score)) |
+| `whitecircle/<name>/rate_limit_retries` | Re-sends of the completion's events after a rate-limited event ([Events limit](#events-limit)) |
 
 In environmental GRPO, Halo saves the names of the policies with a flagged verdict in the trajectory (`reward_details`).
 

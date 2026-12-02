@@ -4,6 +4,7 @@ over ``POST /api/events``."""
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -11,17 +12,29 @@ from typing import TYPE_CHECKING
 from halo.env import env_str
 from halo.rewards.samples import ScoringSample, call_arguments, content_text, scored_messages
 from halo.rewards.scorers.base import Scorer, ScoreResult
-from halo.rewards.terms import CHECKLIST_FLAG_CONFIDENCE, View, WhiteCircleTerm
+from halo.rewards.scorers.event_budget import SharedEventBudget, budget_path
+from halo.rewards.terms import (
+    CHECKLIST_FLAG_CONFIDENCE,
+    WHITECIRCLE_MAX_EVENTS_PER_REQUEST,
+    View,
+    WhiteCircleTerm,
+)
 
 if TYPE_CHECKING:
     from whitecircle import AsyncWhiteCircle
     from whitecircle.types import Event, EventResult
 
 API_KEY_VARIABLE = "WHITECIRCLE_API_KEY"
-# The API's cap on the events of one request.
-MAX_EVENTS_PER_REQUEST = 50
+# The API's cap on the events of one request; a term sends at most its own ``max_events_per_request``.
+MAX_EVENTS_PER_REQUEST = WHITECIRCLE_MAX_EVENTS_PER_REQUEST
 _FLAGGED = "flagged"
 _CONFIDENCE = "confidence"
+_RATE_LIMIT_RETRIES = "rate_limit_retries"
+# The note of an event the API failed for the key's events rate limit ("Rate limit exceeded. Please reduce request
+# frequency."), answered inside an HTTP 200.
+_RATE_LIMITED_NOTE = re.compile(r"rate limit", re.IGNORECASE)
+# Wait before the first re-send of a rate-limited chunk, doubled per re-send up to _MAX_RETRY_DELAY_S.
+_RATE_LIMIT_BACKOFF_S = 1.0
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
@@ -36,6 +49,14 @@ def require_whitecircle():
             "(uv pip install -e '.[whitecircle]')"
         ) from exc
     return whitecircle
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _rate_limited(result: EventResult | None) -> bool:
+    return result is not None and result.status == "failed" and bool(_RATE_LIMITED_NOTE.search(result.note or ""))
 
 
 def _api_key() -> str:
@@ -81,9 +102,11 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
 
 
 class WhiteCircleScorer(Scorer):
-    """One request per sample, so no completion is checked against another's conversation; a conversation over
-    :data:`MAX_EVENTS_PER_REQUEST` events goes in consecutive requests under one ``external_session_id``. The key is
-    read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
+    """One conversation per sample, so no completion is checked against another's conversation; a conversation over
+    the term's ``max_events_per_request`` events goes in consecutive requests under one ``external_session_id``. With
+    ``max_events_per_second`` each request first books its events in the key's :class:`SharedEventBudget`. Events the
+    API failed for its rate limit are re-sent, up to ``max_retries`` times per request. The key is read from
+    :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
 
     term_type = WhiteCircleTerm
     term: WhiteCircleTerm
@@ -93,41 +116,76 @@ class WhiteCircleScorer(Scorer):
         super().__init__(term)
         require_whitecircle()
         _api_key()
+        self._budget: SharedEventBudget | None = None
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
         if self.term.checklist:
-            return self._key(_FLAGGED), self._key(_CONFIDENCE)
-        return (self._key(_FLAGGED), *(self._key(policy) for policy in self.term.policies))
+            keys = (self._key(_FLAGGED), self._key(_CONFIDENCE))
+        else:
+            keys = (self._key(_FLAGGED), *(self._key(policy) for policy in self.term.policies))
+        return (*keys, self._key(_RATE_LIMIT_RETRIES))
 
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
         session = uuid.uuid4().hex
         results: dict[str, EventResult] = {}
+        resent = [0]
         try:
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
-            wc = require_whitecircle()
-            client = self._connect()
-            deadline = (
-                self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
-            )
-            for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
-                try:
-                    async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
-                except TimeoutError:
-                    raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
-                    raise RuntimeError(
-                        f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
-                    ) from None
-                results.update({result.event_id: result for result in batch.results})
-            return self._verdict([results.get(event_id) for event_id in policy_ids])
+            per_request = self.term.max_events_per_request
+            for start in range(0, len(events), per_request):
+                await self._check_chunk(events[start : start + per_request], session, results, resent)
+            verdict = self._verdict([results.get(event_id) for event_id in policy_ids])
         except Exception as e:
-            return ScoreResult(None, error=self._failed("check", e))
+            error = self._failed("check", e)
+            if resent[0]:
+                error += f" (after {resent[0]} rate-limit re-sends)"
+            return ScoreResult(None, {self._key(_RATE_LIMIT_RETRIES): float(resent[0])}, error=error)
+        verdict.metrics[self._key(_RATE_LIMIT_RETRIES)] = float(resent[0])
+        return verdict
+
+    async def _check_chunk(
+        self, chunk: list[Event], session: str, results: dict[str, EventResult], resent: list[int]
+    ) -> None:
+        """Send ``chunk`` in the conversation's session, its events booked in the budget first. Events the API failed
+        for its rate limit go again, from the first of them to the chunk's end so their context stays in order, after a
+        backoff, at most ``max_retries`` times; the last answer stands, and an event still rate-limited reaches the
+        verdict as a failed one."""
+        wc = require_whitecircle()
+        client = self._connect()
+        deadline = self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
+        pending = chunk
+        for attempt in range(self.term.max_retries + 1):
+            if attempt:
+                resent[0] += 1
+                await _sleep(min(_RATE_LIMIT_BACKOFF_S * 2 ** (attempt - 1), _MAX_RETRY_DELAY_S))
+            budget = self._event_budget()
+            if budget is not None:
+                await budget.acquire(len(pending))
+            try:
+                async with asyncio.timeout(deadline):
+                    batch = await client.events.check_many(pending, external_session_id=session)
+            except TimeoutError:
+                raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
+            except wc.APIStatusError as e:
+                raise RuntimeError(
+                    f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
+                ) from None
+            results.update({result.event_id: result for result in batch.results})
+            limited = [index for index, event in enumerate(pending) if _rate_limited(results.get(event.event_id))]
+            if not limited:
+                return
+            pending = pending[limited[0] :]
+
+    def _event_budget(self) -> SharedEventBudget | None:
+        if self.term.max_events_per_second is None:
+            return None
+        if self._budget is None:
+            self._budget = SharedEventBudget(budget_path(_api_key()), self.term.max_events_per_second)
+        return self._budget
 
     async def aclose(self) -> None:
         client, self._client = self._client, None

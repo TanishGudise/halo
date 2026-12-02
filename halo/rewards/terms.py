@@ -430,6 +430,10 @@ class RewardModelTerm(ScoredTerm):
 CHECKLIST_FLAG_CONFIDENCE = 0.5
 
 
+# The White Circle API's cap on the events of one ``POST /api/events``.
+WHITECIRCLE_MAX_EVENTS_PER_REQUEST = 50
+
+
 @dataclass(frozen=True, kw_only=True)
 class WhiteCircleTerm(ScoredTerm):
     """The White Circle API's policy check of the completion in its conversation (``POST /api/events``) against the
@@ -438,7 +442,10 @@ class WhiteCircleTerm(ScoredTerm):
     policy ids of its items) is one judgment instead: its confidence is the fraction of items hit, its score 1 minus
     that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term
     lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
-    unavailable (503) or never-sent request."""
+    unavailable (503) or never-sent request, and separately the re-sends of a chunk whose events the API failed for its
+    events rate limit. ``max_events_per_request`` caps the events of one request (the API's own cap is
+    :data:`WHITECIRCLE_MAX_EVENTS_PER_REQUEST`); ``max_events_per_second``, when set, is the key's checked-events
+    budget that every scorer on the host sending with the same key shares."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)
@@ -451,6 +458,8 @@ class WhiteCircleTerm(ScoredTerm):
     max_retries: int = 4
     request_timeout: float = 30.0
     max_concurrency: int = 8
+    max_events_per_request: int = WHITECIRCLE_MAX_EVENTS_PER_REQUEST
+    max_events_per_second: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -468,6 +477,21 @@ class WhiteCircleTerm(ScoredTerm):
             raise ValueError(f"{owner}: list policies or a checklist, not both")
         _coerce_enum(self, "region", WhiteCircleRegion)
         require_int(owner, ge=0, max_retries=self.max_retries)
+        require_int(
+            owner,
+            ge=1,
+            le=WHITECIRCLE_MAX_EVENTS_PER_REQUEST,
+            why=" (the API caps one request at 50 events)",
+            max_events_per_request=self.max_events_per_request,
+        )
+        if self.max_events_per_second is not None:
+            require_int(owner, ge=1, max_events_per_second=self.max_events_per_second)
+            if self.max_events_per_request > self.max_events_per_second:
+                raise ValueError(
+                    f"{owner}: max_events_per_request={self.max_events_per_request} exceeds max_events_per_second="
+                    f"{self.max_events_per_second}, so one request would never fit the budget; set "
+                    f"max_events_per_request to at most {self.max_events_per_second}"
+                )
 
 
 def sources_of(*term_types: type[RewardTerm]) -> dict[str, type[RewardTerm]]:

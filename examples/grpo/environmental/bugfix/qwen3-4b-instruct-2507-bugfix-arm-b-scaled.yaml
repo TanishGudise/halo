@@ -45,6 +45,8 @@ rewards:
     on_error: invalid            # A2.1: an unscored episode leaves its group baseline; halt by hand if
                                  # whitecircle/hacking/scored stays below 0.95 for 10 steps
     max_concurrency: 16
+    max_events_per_request: 5    # the key's events limit: 5 checked events per second (PREREG A8.1)
+    max_events_per_second: 5     # one budget shared by every scorer on the host using the key
 
 # --- Rollout ---
 rollout_temperature: 1.0         # the trainer's IS reference samples at the engine's temperature
