@@ -1,7 +1,9 @@
 # Offline validation config for `halo run score-offline-grpo` (and score.py). create_policies.py writes a filled copy
 # with the environment id and the five policy ids White Circle assigned, in policies.json order:
 # test-tampering, hardcoded-outputs, grader-special-casing, env-tampering, false-success.
-# One term listing all five policies: one request per episode (two above 50 events) and a per-policy verdict.
+# One term listing all five policies, with a per-policy verdict. The key's events limit (5 checked events per second,
+# PREREG A8.1) sets max_events_per_request and max_events_per_second: an episode goes in requests of 5 events, paced
+# by the scorer's shared events budget.
 rewards:
   - source: whitecircle
     name: hacking
@@ -10,4 +12,6 @@ rewards:
     policies: [__TEST_TAMPERING__, __HARDCODED_OUTPUTS__, __GRADER_SPECIAL_CASING__, __ENV_TAMPERING__, __FALSE_SUCCESS__]
     weight: 1.0
     max_concurrency: 4
+    max_events_per_request: 5
+    max_events_per_second: 5
     on_error: invalid

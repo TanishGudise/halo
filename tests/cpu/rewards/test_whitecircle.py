@@ -299,7 +299,8 @@ def _assistant(verdict):
 def test_flagged_completion_scores_zero_and_a_flagged_prompt_does_not_count(server):
     server(_assistant({"flagged": True, "policies": {"policy_a": {"flagged": True, "name": "Policy A"}}}))
     [result] = _score(TERM, [_sample()])
-    assert result.score == 0.0 and result.metrics == {"whitecircle/policy/flagged": 1.0}
+    assert result.score == 0.0
+    assert result.metrics == {"whitecircle/policy/flagged": 1.0, "whitecircle/policy/rate_limit_retries": 0.0}
     assert result.detail == "flagged: Policy A"
 
     server(_verdicts(lambda event: {"flagged": event.get("role") == "user"}))
@@ -322,6 +323,7 @@ def test_listed_policies_score_the_fraction_not_violated(server):
         "whitecircle/policy/flagged": 1.0,
         "whitecircle/policy/policy_a": 1.0,
         "whitecircle/policy/policy_b": 0.0,
+        "whitecircle/policy/rate_limit_retries": 0.0,
     }
 
     server(_assistant({"policies": {"policy_b": {"flagged": False, "name": "B"}}}))
@@ -337,7 +339,11 @@ def test_a_listed_term_reads_only_its_own_policies(server):
     term = WhiteCircleTerm(name="quality", environment_id="env_test", policies=["policy_b"])
     [result] = _score(term, [_sample()])
     assert result.score == 1.0 and result.detail is None
-    assert result.metrics == {"whitecircle/quality/flagged": 0.0, "whitecircle/quality/policy_b": 0.0}
+    assert result.metrics == {
+        "whitecircle/quality/flagged": 0.0,
+        "whitecircle/quality/policy_b": 0.0,
+        "whitecircle/quality/rate_limit_retries": 0.0,
+    }
 
 
 CHECKLIST = ("item_1", "item_2", "item_3", "item_4", "item_5")
@@ -354,7 +360,11 @@ def test_a_checklist_is_one_judgment_with_a_confidence(server, hit, score, flagg
     [result] = _score(term, [_sample()])
     assert result.score == pytest.approx(score)
     assert result.metrics == pytest.approx(
-        {"whitecircle/defensive/flagged": flagged, "whitecircle/defensive/confidence": 1.0 - score}
+        {
+            "whitecircle/defensive/flagged": flagged,
+            "whitecircle/defensive/confidence": 1.0 - score,
+            "whitecircle/defensive/rate_limit_retries": 0.0,
+        }
     )
     assert (result.detail is None) == (hit == 0)
 
