@@ -52,8 +52,39 @@ def _kernel(blocks, partial, queries):
     return attention_residual(blocks, partial, queries, EPS, blocks.shape[-1] ** -0.5)
 
 
+def compare_to_fp64(where: str, kernel, eager, exact) -> list[str]:
+    """Each output and gradient of the kernel against float64, no worse than ``ERROR_RATIO`` times the eager fp32
+    residual's error or ``FLOOR``; an empty one by its shape, and an all-zero reference (a one-row stack's query
+    gradient) by its absolute error under ``FLOOR``. Returns the failures, one line each, and logs every comparison."""
+    failures = []
+    for name, got, stock, reference in zip(
+        ("out", "dblocks", "dpartial", "dqueries"), kernel, eager, exact, strict=True
+    ):
+        label = f"{where}, {name}"
+        if got is None:
+            failures.append(f"{label}: the kernel gave no gradient")
+            continue
+        # A stack with no finished block has an empty blocks gradient, which autograd may leave unset on the eager
+        # and reference sides: its shape is all there is to hold.
+        if got.numel() == 0 or any(t is None or t.numel() == 0 for t in (stock, reference)):
+            others = [t for t in (stock, reference) if t is not None]
+            if any(t.numel() for t in (got, *others)) or any(t.shape != got.shape for t in others):
+                failures.append(f"{label}: shapes {[tuple(t.shape) for t in (got, *others)]}")
+            continue
+        error = (got.double() - reference).abs().max().item()
+        stock_error = (stock.double() - reference).abs().max().item()
+        peak = reference.abs().max().item()
+        if peak:
+            error, stock_error = error / peak, stock_error / peak
+        bound = max(FLOOR, ERROR_RATIO * stock_error) if peak else FLOOR
+        log(f"  {label}: {error:.2e} (eager {stock_error:.2e}, {'relative' if peak else 'absolute'})")
+        if not error <= bound:
+            failures.append(f"{label}: {error:.2e} against eager's {stock_error:.2e} (bound {bound:.2e})")
+    return failures
+
+
 def test_matches_fp64_no_worse_than_eager():
-    names = ("out", "dblocks", "dpartial", "dqueries")
+    failures = []
     for finished, n_queries, hidden, dtype in (
         (0, 1, 2304, torch.float32),
         (3, 3, 2304, torch.float32),
@@ -65,25 +96,9 @@ def test_matches_fp64_no_worse_than_eager():
         exact = _vjp(_eager, blocks.double(), partial.double(), queries.double(), dout)
         eager = _vjp(_eager, blocks, partial, queries.float(), dout)
         kernel = _vjp(_kernel, blocks, partial, queries.float(), dout)
-        for name, got, stock, reference in zip(names, kernel, eager, exact, strict=True):
-            assert got is not None, f"{name} at {finished} blocks, {n_queries} queries, {dtype}: no gradient"
-            # A stack with no finished block has an empty blocks gradient: its shape is all there is to hold.
-            if reference.numel() == 0:
-                assert got.shape == stock.shape == reference.shape, (
-                    f"{name} at {finished} blocks: shape {tuple(got.shape)}, eager {tuple(stock.shape)}, "
-                    f"reference {tuple(reference.shape)}"
-                )
-                continue
-            scale = reference.abs().max().item()
-            error = (got.double() - reference).abs().max().item() / scale
-            stock_error = (stock.double() - reference).abs().max().item() / scale
-            log(
-                f"  {finished} blocks, {n_queries} queries, {hidden}, {dtype}, {name}: {error:.2e} (eager {stock_error:.2e})"
-            )
-            assert error <= max(FLOOR, ERROR_RATIO * stock_error), (
-                f"{name} at {finished} blocks, {n_queries} queries, {hidden}, {dtype}: {error:.2e} against eager's "
-                f"{stock_error:.2e}"
-            )
+        where = f"{finished} blocks, {n_queries} queries, {hidden}, {dtype}"
+        failures += compare_to_fp64(where, kernel, eager, exact)
+    assert not failures, "\n".join(failures)
 
 
 def _compiled_binaries() -> int:
