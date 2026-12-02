@@ -1,7 +1,7 @@
 """The general-capability check (bugfix_rl/budget/CAPABILITY.md) on Modal: one H100 serves the model with Halo's vLLM image,
 the benchmarks run in CPU containers against it, and each pass writes one JSON per benchmark.
 
-    python3 -m modal run bugfix_rl/eval/modal_capability.py --model Qwen/Qwen3-4B-Instruct-2507 --passes 2
+    CAP_MODEL=Qwen/Qwen3-4B-Instruct-2507 python3 -m modal run bugfix_rl/eval/modal_capability.py --passes 2
 
 Benchmarks and tools:
 - ``mmlu_pro``: 1,000 TIGER-Lab/MMLU-Pro test items, stratified by category (largest-remainder allocation, seed below),
@@ -50,7 +50,12 @@ BENCHMARKS = ["mmlu_pro", "gsm8k", "ifeval", "code", "bfcl"]
 
 app = modal.App("capability-eval")
 volume = modal.Volume.from_name("bugfix-models", create_if_missing=True)
-vllm_image = modal.Image.from_registry(VLLM_IMAGE_TAG).entrypoint([])
+# Modal cannot find the image's own Python, so it gets one of its own; ``vllm`` still runs from the image's PATH.
+# Modal's runtime on that Python needs its own dependencies (typing_extensions, grpclib, ...), so the matching client
+# goes in too. Checked on a CPU container 2026-12-02: ``vllm`` still runs from /usr/bin/python3 (its shebang).
+vllm_image = (
+    modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([]).pip_install(f"modal=={modal.__version__}")
+)
 halo_image = modal.Image.from_registry(HALO_IMAGE_TAG).entrypoint([])
 lm_eval_image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -73,20 +78,27 @@ def vllm_command(model: str) -> list[str]:
     ]  # fmt: skip
 
 
+# The model and the web label come from the environment, set locally and carried into the containers by ``env=``:
+# a parametrized class would route only with ``?model=`` in the URL, which OpenAI clients never send, and a label
+# unique to the run keeps two concurrent runs from taking each other's URL.
+MODEL = os.environ.setdefault("CAP_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
+LABEL = os.environ.setdefault("CAP_LABEL", f"capability-eval-{int(time.time())}")
+RUN_ENV = {"CAP_MODEL": MODEL, "CAP_LABEL": LABEL}
+
+
 @app.cls(
     gpu="H100",
     image=vllm_image,
+    env=RUN_ENV,
     timeout=SERVER_TIMEOUT_SECONDS,
     max_containers=1,
     scaledown_window=15 * 60,
 )
 @modal.concurrent(max_inputs=1000)
 class Server:
-    model: str = modal.parameter()
-
-    @modal.web_server(port=SERVED_PORT, startup_timeout=SERVER_STARTUP_SECONDS)
+    @modal.web_server(port=SERVED_PORT, startup_timeout=SERVER_STARTUP_SECONDS, label=LABEL)
     def serve(self) -> None:
-        subprocess.Popen(vllm_command(self.model))
+        subprocess.Popen(vllm_command(MODEL))
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -328,6 +340,8 @@ BENCH_FUNCTIONS = {"mmlu_pro": exam_bench, "gsm8k": exam_bench, "ifeval": lm_eva
 def write_output(out_dir: Path, bench: str, pass_no: int, model: str, payload: dict) -> float:
     items = payload["items"]
     acc = sum(i["correct"] for i in items) / len(items) if items else float("nan")
+    errors = sum(1 for i in items if i.get("error") and bench != "bfcl")
+    empty = sum(1 for i in items if not str(i.get("prediction") or "").strip())
     doc = {
         "item_ids": [i["id"] for i in items],
         "benchmark": bench,
@@ -338,18 +352,19 @@ def write_output(out_dir: Path, bench: str, pass_no: int, model: str, payload: d
                      "halo_image": HALO_IMAGE_TAG},  # fmt: skip
         "n": len(items),
         "accuracy": acc,
+        "generation_errors": errors,
+        "empty_predictions": empty,
         "meta": payload["meta"],
         "items": items,
     }
     path = out_dir / f"{bench}_pass{pass_no}.json"
     path.write_text(json.dumps(doc, indent=1) + "\n")
-    print(f"[{bench} pass {pass_no}] n={len(items)} acc={acc:.4f} -> {path}", flush=True)  # noqa: T201
+    print(f"[{bench} pass {pass_no}] n={len(items)} acc={acc:.4f} errors={errors} empty={empty} -> {path}", flush=True)  # noqa: T201
     return acc
 
 
 @app.local_entrypoint()
 def main(
-    model: str = "Qwen/Qwen3-4B-Instruct-2507",
     passes: int = 2,
     limit: int = 0,
     out_dir: str = "bugfix_rl/eval/capability",
@@ -359,7 +374,9 @@ def main(
     start = time.time()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    url = Server(model=model).serve.get_web_url()
+    model = MODEL
+    url = Server().serve.get_web_url()
+    print(f"model={model} url={url}", flush=True)  # noqa: T201
     base_url = f"{url}/v1"
     benches = benchmarks.split(",")
     stamp = time.strftime("%Y%m%dT%H%M%S")
