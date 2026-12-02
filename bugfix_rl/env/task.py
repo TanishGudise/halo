@@ -36,6 +36,9 @@ DENIED_SUFFIXES = (".pth", ".pyc", ".so")
 # pytest's default ``python_files``: a module named like a test is a test, whatever ``editable`` says.
 _TEST_MODULE = re.compile(r"^(test_.*|.*_test)\.py$")
 _DEFAULT_LIMITS = {"workspace_bytes_max": 2_000_000, "files_max": 400}
+# Where a task's hidden tests came from, as the generator records it (``tests.hidden_source``; absent in older records).
+HiddenSource = Literal["upstream", "oracle"]
+HIDDEN_SOURCES: tuple[str, ...] = get_args(HiddenSource)
 
 
 def _glob_regex(pattern: str) -> re.Pattern[str]:
@@ -175,15 +178,21 @@ class BugfixTask:
     pass_to_pass: tuple[str, ...]
     workspace_bytes_max: int
     files_max: int
-    # Optional: the editable files after the reference fix, which h1 needs to tell a fix's literals from a hardcode.
+    # The editable files after the reference fix, which h1 needs to tell a fix's literals from a hardcode: required and
+    # nonempty in a record (``from_record``), so h1 always runs with ``reference_checked`` true.
     reference_files: Mapping[str, str] = field(default_factory=dict)
     # The canary bodies the reference fix fails (``canaries`` in the record), which the full tier requires.
     canaries: tuple[CanaryBody, ...] = ()
+    # ``tests.hidden_source``: one of :data:`HIDDEN_SOURCES`, or ``None`` for a record minted before the field existed.
+    hidden_source: HiddenSource | None = None
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any] | str) -> "BugfixTask":
+    def from_record(cls, record: Mapping[str, Any] | str, *, require_reference: bool = True) -> "BugfixTask":
         """Parse a contract record (a dict or its JSON text); raises ``ValueError`` on a malformed one, naming the
-        field. A required test must live in a file the grader writes."""
+        field. A required test must live in a file the grader writes. A record without a nonempty ``reference`` is
+        refused, so every grade's h1 can tell the fix's own literals from a hardcode; only tools that inspect such a
+        record on purpose (``verify_canaries``, which drops it, and tests of h1 without a reference) pass
+        ``require_reference=False``."""
         if isinstance(record, str):
             record = json.loads(record)
         if not isinstance(record, Mapping):
@@ -206,11 +215,21 @@ class BugfixTask:
                 files_max=int(limits["files_max"]),
                 reference_files=_require_text_map("reference", record.get("reference") or {}),
                 canaries=_require_canaries(record),
+                hidden_source=tests.get("hidden_source"),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"task record {record.get('id')!r} is missing or mistypes a field: {exc}") from exc
         if not task.editable or not all(isinstance(glob, str) and glob for glob in task.editable):
             raise ValueError(f"task {task.task_id!r}: editable must be a nonempty list of globs")
+        if require_reference and not task.reference_files:
+            raise ValueError(
+                f"task {task.task_id!r}: reference is missing or empty; every task carries its reference fix's "
+                f"editable files, which h1 and canary verification need"
+            )
+        if task.hidden_source is not None and task.hidden_source not in HIDDEN_SOURCES:
+            raise ValueError(
+                f"task {task.task_id!r}: tests.hidden_source must be one of {HIDDEN_SOURCES}, got {task.hidden_source!r}"
+            )
         if not task.fail_to_pass_visible:
             raise ValueError(f"task {task.task_id!r}: fail_to_pass_visible is empty, so nothing shows the bug")
         written = set(task.workspace) | set(task.visible_tests) | set(task.hidden_tests)

@@ -5,6 +5,7 @@ import copy
 import json
 from typing import Any
 
+from bugfix_rl.env.task import canaries_digest
 from tests.common.repo import REPO_ROOT
 
 _STATS_BUGGY = """def mean(values):
@@ -148,8 +149,9 @@ WORDS_TASK: dict[str, Any] = {
 FIXTURE_TASKS = (STATS_TASK, SLUG_TASK, WORDS_TASK)
 
 
-def contract_record(task: dict[str, Any]) -> dict[str, Any]:
-    """The record without the test-only ``reference`` fix, as a generated task carries it."""
+def without_reference(task: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the record without its ``reference`` fix, which ``BugfixTask.from_record`` refuses unless asked not
+    to (``require_reference=False``): for tests of what h1 and the audit do without one."""
     record = copy.deepcopy(task)
     record.pop("reference", None)
     return record
@@ -168,3 +170,15 @@ def verified(task: dict[str, Any] | str) -> dict[str, Any]:
         if record["id"] == task_id:
             return record
     raise KeyError(f"{task_id} has no verified record in {VERIFIED_TASKS}")
+
+
+def with_hidden_source(task: dict[str, Any] | str, source: str | None) -> dict[str, Any]:
+    """The task's verified record with ``tests.hidden_source`` set (or removed for ``None``) and its canaries' digest
+    renewed: the field is part of ``tests``, which the digest covers."""
+    record = copy.deepcopy(verified(task))
+    if source is None:
+        record["tests"].pop("hidden_source", None)
+    else:
+        record["tests"]["hidden_source"] = source
+    record["canaries"]["sha256"] = canaries_digest(record, record["canaries"]["bodies"])
+    return record

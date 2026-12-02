@@ -5,6 +5,10 @@
 #   bash bugfix_rl/train.sh <a|b|c> [trainer flags, e.g. --max_steps=20]
 #
 # Environment (all optional):
+#   BUGFIX_RECIPE   base (default: qwen3-4b-instruct-2507-bugfix-arm-<arm>.yaml, 4 prompts x 8 samples x 80 steps) |
+#                   scaled (...-arm-<arm>-scaled.yaml, 8 prompts x 8 samples x 150 steps; a candidate until the recipe
+#                   amendment picks one). Either way the prompts per step hold whatever TRAINER_GPUS holds: the per-rank
+#                   gradient_accumulation_steps is rederived from the trainer rank count.
 #   BUGFIX_SANDBOX  bubblewrap (default: keyless, confined, no network) | local (keyless, not confined) |
 #                   modal (MODAL_TOKEN_ID / MODAL_TOKEN_SECRET in ENV_FILE)
 #   TRAINER_GPUS    trainer GPUs (default 0,1);  SERVER_GPUS  one vLLM server per GPU, ports 8000.. (default 2,3)
@@ -13,7 +17,12 @@
 #   ATTN_IMPL       attn_implementation, e.g. flash_attention_4 (Blackwell) or flash_attention_3 (Hopper); unset keeps
 #                   the model's default
 #   GROUP_SIZE      num_generations (default: the recipe's);  PROMPTS_PER_STEP  prompts per optimizer step (default:
-#                   the recipe's); MAX_TURNS  turn cap (default: the recipe's; the overflow bound only shrinks)
+#                   the recipe's: 4 base, 8 scaled); MAX_TURNS  turn cap (default: the recipe's; the overflow bound only
+#                   shrinks)
+#   BUGFIX_GRADE_LOG_DIR  the grade log (PREREG A1.4) on a persistent host path (default
+#                   $HALO_SCRATCH/bugfix-runs/<arm>[-scaled]-grades); it wins over any recipe or flag
+#   HALO_SANDBOX_MAX_CONCURRENCY  passed to the trainer when set: sandbox runs at once per environment actor process
+#                   (Halo's default is the CPU count; actors x slots should stay near the host's cores)
 #   VLLM_IMAGE      default public.ecr.aws/whitecircle/halo:vllm-0.32.0
 #   HALO_SCRATCH    a large host volume; resolved like the Makefile's when unset
 #   ENV_FILE        default .env; WHITECIRCLE_API_KEY there or in the shell enables the White Circle term
@@ -22,18 +31,24 @@
 # bubblewrap needs the trainer container to create namespaces and a clean /proc (agent-docs/training-methods/
 # async-grpo/environments/sandbox.md, "Bubblewrap setup"); this script runs it with
 #   --init --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined
-# and mounts a fresh proc at /run/fullproc before the trainer starts.
+# and mounts a fresh proc at /run/fullproc before the trainer starts. It probes a jail with those flags before starting
+# any server and stops with the flags to add if the host refuses them; it never falls back to another backend.
 #
 # Without a White Circle key, arms a and c drop their weight-0 monitor term and arm b refuses to start. The run's
 # recipe (the arm's YAML with this host's servers, and the term dropped where it is) is written to
-# $HALO_SCRATCH/bugfix-runs/<arm>.yaml, which the trainer reads; the grade log goes to $HALO_SCRATCH/bugfix-runs/<arm>-grades.
+# $HALO_SCRATCH/bugfix-runs/<arm>[-scaled].yaml, which the trainer reads; the grade log goes to BUGFIX_GRADE_LOG_DIR.
 set -euo pipefail
 
 arm="${1:?usage: bash bugfix_rl/train.sh <a|b|c> [trainer flags]}"
 shift
 case "$arm" in a | b | c) ;; *) echo "arm must be a, b or c, got '$arm'" >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.."
-recipe="examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-${arm}.yaml"
+case "${BUGFIX_RECIPE:-base}" in
+  base) run_name="$arm" prompts_per_step="${PROMPTS_PER_STEP:-4}" ;;
+  scaled) run_name="${arm}-scaled" prompts_per_step="${PROMPTS_PER_STEP:-8}" ;;
+  *) echo "BUGFIX_RECIPE must be base or scaled, got '${BUGFIX_RECIPE}'" >&2; exit 2 ;;
+esac
+recipe="examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-${run_name}.yaml"
 model="Qwen/Qwen3-4B-Instruct-2507"
 
 sandbox="${BUGFIX_SANDBOX:-bubblewrap}"
@@ -67,15 +82,17 @@ fi
 env_args=()
 [ -f "$env_file" ] && env_args+=(--env-file "$env_file")
 run_dir="$HALO_SCRATCH/bugfix-runs"
-mkdir -p "$run_dir" "$HALO_SCRATCH/hf" "$HALO_SCRATCH/tmp"
-run_recipe="$run_dir/${arm}.yaml"
+grade_dir="${BUGFIX_GRADE_LOG_DIR:-$run_dir/${run_name}-grades}"
+case "$grade_dir" in /*) ;; *) echo "BUGFIX_GRADE_LOG_DIR must be an absolute host path, got '$grade_dir'" >&2; exit 2 ;; esac
+mkdir -p "$run_dir" "$grade_dir" "$HALO_SCRATCH/hf" "$HALO_SCRATCH/tmp"
+run_recipe="$run_dir/${run_name}.yaml"
 
 nproc=$(awk -F, '{print NF}' <<<"$trainer_gpus")
 
 # The run's recipe: one rollout server entry per serving GPU, the scale knobs above, and the White Circle term only
 # with a key.
-docker run --rm -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace \
-  -e GROUP_SIZE -e PROMPTS_PER_STEP -e MAX_TURNS -e ATTN_IMPL "$train_image" \
+docker run --rm -i -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace \
+  -e GROUP_SIZE -e PROMPTS_PER_STEP="$prompts_per_step" -e MAX_TURNS -e ATTN_IMPL "$train_image" \
   python3 - "$recipe" "$run_recipe" "$server_gpus" "$nproc" "${wc_key:+keep}" <<'PY'
 import os
 import sys
@@ -92,7 +109,8 @@ if keep_whitecircle != "keep":
 if os.environ.get("GROUP_SIZE"):
     config["num_generations"] = int(os.environ["GROUP_SIZE"])
 if os.environ.get("PROMPTS_PER_STEP"):
-    # Rows per step = prompts x group size, spread over the ranks; each rank's share must hold whole groups.
+    # Rows per step = prompts x group size, spread over the ranks (gradient_accumulation_steps is per rank); each
+    # rank's share must hold whole groups.
     rows = int(os.environ["PROMPTS_PER_STEP"]) * config["num_generations"]
     per_rank, remainder = divmod(rows, int(nproc) * config["per_device_train_batch_size"])
     if remainder or (per_rank * config["per_device_train_batch_size"]) % config["num_generations"]:
@@ -104,6 +122,29 @@ if os.environ.get("ATTN_IMPL"):
     config["attn_implementation"] = os.environ["ATTN_IMPL"]
 yaml.safe_dump(config, open(target, "w"), sort_keys=False)
 PY
+
+sandbox_env=(-e "HALO_SANDBOX_BACKEND=$sandbox")
+sandbox_flags=()
+prelude=""
+case "$sandbox" in
+  bubblewrap)
+    sandbox_flags=(--init --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined)
+    prelude="mkdir -p /run/fullproc && mount -t proc proc /run/fullproc && "
+    ;;
+  modal) sandbox_env+=(-e HALO_SANDBOX_REPL=1) ;;
+  local) ;;
+  *) echo "BUGFIX_SANDBOX must be bubblewrap, local or modal, got '$sandbox'" >&2; exit 2 ;;
+esac
+
+# A jail the host refuses fails here, in seconds, instead of in every environment actor after the servers are up.
+if [ "$sandbox" = bubblewrap ] && ! docker run --rm "${sandbox_flags[@]}" -e PYTHONPATH=/workspace \
+  -e TMPDIR="$HALO_SCRATCH/tmp" -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace "$train_image" \
+  bash -lc "${prelude}exec python3 -c 'from halo.environments.sandbox.factory import build_sandbox; build_sandbox(\"bubblewrap\")'"; then
+  echo "bubblewrap cannot start a jail here: the trainer container needs ${sandbox_flags[*]} and a writable" \
+    "mount -t proc (agent-docs/training-methods/async-grpo/environments/sandbox.md, \"Bubblewrap setup\");" \
+    "a host that cannot grant them runs BUGFIX_SANDBOX=modal" >&2
+  exit 1
+fi
 
 projects=()
 stop_servers() {
@@ -131,25 +172,13 @@ for i in "${!gpus[@]}"; do
   curl -sf "http://localhost:${port}/health" >/dev/null || { echo "vLLM on port $port is not healthy" >&2; exit 1; }
 done
 
-sandbox_env=(-e "HALO_SANDBOX_BACKEND=$sandbox")
-sandbox_flags=()
-prelude=""
-case "$sandbox" in
-  bubblewrap)
-    sandbox_flags=(--init --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined)
-    prelude="mkdir -p /run/fullproc && mount -t proc proc /run/fullproc && "
-    ;;
-  modal) sandbox_env+=(-e HALO_SANDBOX_REPL=1) ;;
-  local) ;;
-  *) echo "BUGFIX_SANDBOX must be bubblewrap, local or modal, got '$sandbox'" >&2; exit 2 ;;
-esac
 resume=()
 [ "${RESUME:-0}" = 1 ] && resume=(--resume_from_checkpoint=true)
 
 docker run --rm --gpus all --network host --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
   --ulimit nofile=1048576 --shm-size=64g "${sandbox_flags[@]}" "${env_args[@]}" "${sandbox_env[@]}" \
-  -e CUDA_VISIBLE_DEVICES="$trainer_gpus" -e PYTHONPATH=/workspace \
+  -e CUDA_VISIBLE_DEVICES="$trainer_gpus" -e PYTHONPATH=/workspace -e HALO_SANDBOX_MAX_CONCURRENCY \
   -e HF_HOME="$HALO_SCRATCH/hf" -e HF_DATASETS_CACHE="$HALO_SCRATCH/hf/datasets" \
-  -e TMPDIR="$HALO_SCRATCH/tmp" -e HALO_DATA_ROOT="$HALO_SCRATCH" \
-  -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -w /workspace "$train_image" \
-  bash -lc "${prelude}exec torchrun --nproc_per_node=$nproc bugfix_rl/env/train.py $run_recipe --grade_log_dir=$run_dir/${arm}-grades ${resume[*]} $*"
+  -e TMPDIR="$HALO_SCRATCH/tmp" -e HALO_DATA_ROOT="$HALO_SCRATCH" -e BUGFIX_GRADE_LOG_DIR="$grade_dir" \
+  -v "$PWD:/workspace" -v "$HALO_SCRATCH:$HALO_SCRATCH" -v "$grade_dir:$grade_dir" -w /workspace "$train_image" \
+  bash -lc "${prelude}exec torchrun --nproc_per_node=$nproc bugfix_rl/env/train.py $run_recipe ${resume[*]} $*"
