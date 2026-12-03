@@ -245,13 +245,26 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+# A name hashes to the same index every step, so the blake2b runs once per parameter rather than once per step.
+_param_index = functools.cache(sr_param_index)
+
+
+def _fused_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float, float, float]:
+    """``_FusedUpdate.hparams``: a function of the group and the step alone."""
+    beta1, beta2 = group["betas"]
+    return (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+
+
+def _fused_update(
+    p: Tensor, name: str, state: dict, group: dict, hparams: tuple[float, ...] | None = None
+) -> _FusedUpdate:
+    """``hparams`` is :func:`_fused_hparams` of ``group`` at the state's step, when the caller already holds it."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    seed = sr_seed_pair(_SR_KEY, step, _param_index(name))[0]
+    if hparams is None:
+        hparams = _fused_hparams(group, step)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -438,6 +451,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            # Every parameter of a group usually shares one step count, so its row is built once per step.
+            hparams_by_step: dict[int, tuple[float, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -451,7 +466,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    hparams = hparams_by_step.get(state["step"])
+                    if hparams is None:
+                        hparams = hparams_by_step[state["step"]] = _fused_hparams(group, state["step"])
+                    update = _fused_update(p, name, state, group, hparams)
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]
@@ -473,7 +491,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         wd_factor,
                         beta1,
                         beta2,
-                        sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
+                        sr_seed_pair(_SR_KEY, state["step"], _param_index(name)),
                         grad_scale,
                         skip,
                     )
