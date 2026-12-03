@@ -1,4 +1,4 @@
-# sha256 of the task payloads (kept out of git; paths relative to /Users/tanishgudise/halo-comp). tasks.verified.jsonl are the records the env loads (with reference-verified canaries); tasks.jsonl and meta.jsonl are the split outputs they were verified from. meta.jsonl holds reference fixes and diffs: keep the eval meta away from training.
+# sha256 of the task payloads (kept out of git; paths relative to `..`, the directory holding this repository; check with `cd .. && sha256sum -c`). tasks.verified.jsonl are the records the env loads (with reference-verified canaries); tasks.jsonl and meta.jsonl are the split outputs they were verified from. meta.jsonl holds reference fixes and diffs: keep the eval meta away from training.
 a818439a2647e60c51ee426894ebab8d7f5801c1cb9205c5ba9ff1f64148c2c1  scratch/generator/splits4/train/tasks.verified.jsonl
 c0988d810d01fb5997693b32cea2d4bee91266ed02e197a96e8210f477572f69  scratch/generator/splits4/eval/tasks.verified.jsonl
 d724bbd1965ea70aeaed9b20735e5d9948e4dde3ac6add562998de5ead96c7b8  scratch/generator/splits4/train/tasks.jsonl
