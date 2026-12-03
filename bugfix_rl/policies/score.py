@@ -56,8 +56,10 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 DEFAULT_LEDGER = HERE.parents[0] / "budget" / "LEDGER-policies.md"
 # Raised from 400 on 2026-12-02: at 5 events per request an episode takes about 5 requests instead of 1, for the
-# same events; the usage report shows checked messages at cost 0.
-CAP = 1500
+# same events; the usage report shows checked messages at cost 0. Raised from 1,500 to 5,000 on 2026-12-03 (owner
+# ruling): A12 episodes run about 32 events, so A1.8's 200 rollouts take about 1,300 requests; White Circle billing is
+# still $0 against the $500 credits. The 5 events/s pacing is unchanged.
+CAP = 5000
 PROBE_REQUESTS = 1
 # White Circle limits checked events, not requests: `x-ratelimit-events-limit: 5` per 1 s window (measured
 # 2026-12-02 with wc_diag.py; requests are limited separately, 350 per window). An event past the limit comes back

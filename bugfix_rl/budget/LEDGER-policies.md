@@ -1,6 +1,6 @@
 # White Circle spend: policies lane
 
-Hard cap for this lane: 400 scoring requests in total (`POST /api/events`, the launch probe included). Creating policies sends no scoring request. `score.py` reads the running total from the last row of the table below and refuses a run whose planned requests would take it past the cap. Every run that sent anything appends one row with the requests it actually sent, partial runs included. SDK-internal retries are not counted. Keep the table's five columns, with the running total last.
+Hard cap for this lane: 5,000 scoring requests in total (raised from 400 to 1,500 on 2026-12-02 and to 5,000 on 2026-12-03, owner rulings; White Circle billing still $0 against $500 credits; pacing at 5 events/s unchanged) (`POST /api/events`, the launch probe included). Creating policies sends no scoring request. `score.py` reads the running total from the last row of the table below and refuses a run whose planned requests would take it past the cap. Every run that sent anything appends one row with the requests it actually sent, partial runs included. SDK-internal retries are not counted. Keep the table's five columns, with the running total last.
 
 All scoring runs from the `ft/bugfix-rl-whitecircle` checkout, and this ledger is committed after each run. The ledger is per checkout, so a run from another checkout would not see this total.
 
