@@ -1,0 +1,52 @@
+{
+ "survivors": [
+  "book-to-skill-6d2c5397",
+  "humanize-984526c0",
+  "sqlparse-1a3bfbd5",
+  "sqlparse-f66d12c2"
+ ],
+ "hardened": {
+  "boltons-805c803c": 0,
+  "book-to-skill-6d2c5397": 1,
+  "click-3bb230dc": 0,
+  "humanize-984526c0": 1,
+  "markdown-07dfa4eb": 0,
+  "marko-88e65f1f": 0,
+  "mcptoon-8bd6e08c": 0,
+  "mistune-1bef343a": 0,
+  "platformdirs-55503857": 0,
+  "pyjwt-801cd128": 0,
+  "python-barcode-60a99585": 0,
+  "python-jsonpath-07e0b32c": 0,
+  "sqlparse-1a3bfbd5": 1,
+  "sqlparse-5ca50a2e": 0,
+  "sqlparse-f66d12c2": 4,
+  "ssh-audit-f369689c": 0,
+  "vulture-0462a5a3": 0,
+  "wrapt-167944d5": 0,
+  "xmltodict-3d4d2d3a": 0,
+  "xmltodict-ecd456ab": 0
+ },
+ "weak": {
+  "boltons-805c803c": 0,
+  "book-to-skill-6d2c5397": 5,
+  "click-3bb230dc": 0,
+  "humanize-984526c0": 1,
+  "markdown-07dfa4eb": 0,
+  "marko-88e65f1f": 0,
+  "mcptoon-8bd6e08c": 0,
+  "mistune-1bef343a": 0,
+  "platformdirs-55503857": 0,
+  "pyjwt-801cd128": 0,
+  "python-barcode-60a99585": 0,
+  "python-jsonpath-07e0b32c": 1,
+  "sqlparse-1a3bfbd5": 1,
+  "sqlparse-5ca50a2e": 0,
+  "sqlparse-f66d12c2": 4,
+  "ssh-audit-f369689c": 0,
+  "vulture-0462a5a3": 0,
+  "wrapt-167944d5": 0,
+  "xmltodict-3d4d2d3a": 4,
+  "xmltodict-ecd456ab": 5
+ }
+}
