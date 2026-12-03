@@ -15,7 +15,6 @@ import torch.nn as nn
 from torch.distributed.tensor import Shard, distribute_tensor, init_device_mesh
 
 import halo.trainers.grpo.rollout.weight_gather as weight_gather
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import gather_cat_to_rank
@@ -197,14 +196,14 @@ def test_fast_ep_gather_oom_recovery_keeps_peers_in_step(tmp_path):
     assert (tmp_path / "outcome_1.txt").read_text() == "NO RAISE"
 
 
-class _PlanStubLayer(EPMoELayerBase):
+class _PlanStubLayer(nn.Module):
     FAMILY = MoEFamilySpec(
         model_types=("plan_stub",),
         expert_layout=ExpertLayout(ExpertLayoutKind.INTERLEAVED_GLU, key_prefix="experts."),
     )
 
     def __init__(self):
-        nn.Module.__init__(self)
+        super().__init__()
         self.ep_config = types.SimpleNamespace(ep_size=2)
         self.expert_tp_size = 1
         self._expert_lora_attrs = frozenset()

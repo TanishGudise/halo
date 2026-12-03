@@ -115,9 +115,15 @@ def test_dense_last_hidden_state_flattens_multi_row_varlen_and_passes_cu_seq_len
 
     def spy_packed(unwrapped, rows):
         seen_calls.append((tuple(rows.input_ids.shape), rows.kwargs.get("cu_seq_lens_q", None)))
-        # Llama eager forward rejects cu_seq_lens_q? Actually **kwargs are ignored or passed through; strip for eager CPU.
         stripped = rows._replace(kwargs={})
-        return orig_packed(unwrapped, stripped)
+        prev_attn = unwrapped.config._attn_implementation
+        unwrapped.config._attn_implementation = "eager"
+        unwrapped.model.config._attn_implementation = "eager"
+        try:
+            return orig_packed(unwrapped, stripped)
+        finally:
+            unwrapped.config._attn_implementation = prev_attn
+            unwrapped.model.config._attn_implementation = prev_attn
 
     monkeypatch.setattr(host, "_supports_varlen_microbatch", lambda _m: True)
     monkeypatch.setattr(host, "_packed_hidden_state", spy_packed)

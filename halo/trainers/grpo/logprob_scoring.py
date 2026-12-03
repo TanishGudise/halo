@@ -13,12 +13,14 @@ from typing import ClassVar
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.distributed.mesh import has_tp_dim
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -555,8 +557,12 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         # (_SCORED_BATCHES_CARRY_IMAGES=False, e.g. offline and environmental GRPO) never carry images.
         if getattr(self, "_model_accepts_multimodal", False) and getattr(self, "_SCORED_BATCHES_CARRY_IMAGES", True):
             return False
-        # Under TP-sharded lm_head, HeadProjector materializes the full [V, H] weight per rank.
-        if _tp_gathered_output_head(unwrapped_model) is not None:
+        # Under TP-sharded lm_head, HeadProjector materializes the full [V, H] weight per rank. Check live DTensor
+        # mesh dims rather than class-level _tp_plan, which HuggingFace declares even when TP is off.
+        head = embedding_module(unwrapped_model, "output")
+        if head is not None and any(
+            isinstance(param.data, DTensor) and has_tp_dim(param.data.device_mesh) for param in head.parameters()
+        ):
             return False
         return self._supports_varlen_microbatch(unwrapped_model) and self._can_resolve_output_embedding(
             unwrapped_model

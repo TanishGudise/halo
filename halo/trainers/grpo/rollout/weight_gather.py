@@ -149,13 +149,15 @@ def broadcast_cat_to_rank(
 
 
 def supports_fast_ep_gather(layer: torch.nn.Module) -> bool:
-    """Whether ``layer`` is a live ``EPMoELayerBase`` with ``expert_tp_size == 1`` using the stock gather path."""
+    """Whether ``layer`` is a live CUDA ``EPMoELayerBase`` with ``expert_tp_size == 1`` using the stock gather path."""
     return (
-        isinstance(layer, EPMoELayerBase)
+        torch.cuda.is_available()
+        and isinstance(layer, EPMoELayerBase)
         and getattr(layer, "ep_config", None) is not None
         and getattr(layer, "expert_tp_size", 1) == 1
         and type(layer).start_gather_expert_state_dict is EPMoELayerBase.start_gather_expert_state_dict
         and type(layer).gather_expert_state_dict is EPMoELayerBase.gather_expert_state_dict
+        and any(param.is_cuda for param in layer.parameters())
     )
 
 

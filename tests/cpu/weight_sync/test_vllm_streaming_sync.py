@@ -12,7 +12,6 @@ import pytest
 import torch
 
 import halo.weight_sync.clients.vllm as vllm_module
-import halo.weight_sync.transport.packed_broadcast as packed_module
 from halo.weight_sync.clients.server_calls import AsyncCall, wait_for_calls
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.staging import ArenaChunkStager, DoubleArenaChunkStager
@@ -47,7 +46,6 @@ def _streaming_vllm_client(
     monkeypatch.setattr(vllm_module, "PACKED_BUFFER_BYTES", packed_budget)
     monkeypatch.setattr(vllm_module, "WEIGHT_SYNC_CHUNK_BYTES", packed_budget)
     monkeypatch.setattr(vllm_module, "_STREAM_MAX_DECLARED_BYTES", 1024 * packed_budget)
-    monkeypatch.setattr(packed_module, "PACKED_BUFFER_BYTES", packed_budget)
 
     def fake_broadcast(buffer, index, *, group, streams, ready, cancel=None):
         group.broadcasts.append((index, buffer.clone()))
