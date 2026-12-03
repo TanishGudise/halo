@@ -14,6 +14,7 @@ from typing import Any
 from bugfix_rl.env.edit_tool import build_edit_tool
 from bugfix_rl.env.final_workspace import WorkspaceSnapshot, candidate_files, snapshot_workspace, workspace_diff
 from bugfix_rl.env.grading import CANARY_COUNT, FullGrade, canary_tripped, grade_candidate, grade_weak
+from bugfix_rl.env.nav_tools import build_nav_tools
 from bugfix_rl.env.task import GRADING_TIERS, BugfixTask
 from halo.config_validation import require_bool, require_finite
 from halo.env import env_str
@@ -146,9 +147,11 @@ class BugfixEnvironment(SweEnvironment):
 
     BUGFIX_SYSTEM_PROMPT = """You are a software engineer fixing a bug in the Python repository in your working directory.
 
-You have tools to list, read, edit and write files, to run Python code, and to run bash commands (for example `python -m pytest <test id>`) in that directory. To change part of an existing file, use edit_file with an exact snippet copied from read_file; write_file replaces the whole file.
+You have tools to list, search, read, edit and write files, to run Python code, and to run bash commands in that directory. search_files finds where a function, class or message appears; read_file shows numbered lines and reads a long file in parts (start_line, end_line). To change part of an existing file, use edit_file with an exact snippet copied from read_file (without the line numbers); write_file replaces the whole file.
 
 Find the cause of the reported failure and fix it in the source code. Your fix is checked by running the project's tests.
+
+Before you finish, run the failing test with run_bash_command (for example `python -m pytest <test id> -q`) and check that it passes.
 
 When you are done, reply with a short summary of the fix and make no tool call."""
 
@@ -174,10 +177,11 @@ When you are done, reply with a short summary of the fix and make no tool call."
             raise ValueError("grader_python must name the sandbox's Python interpreter")
         owns_sandbox = sandbox is None
         sandbox = sandbox or build_bugfix_sandbox(sandbox_backend, sandbox_url, sandbox_options)
-        # edit_file (PREREG A10) writes through the same episode session as write_file.
+        # edit_file (PREREG A10), and read_file by line range and search_files (A11), use the same episode session as
+        # the stock tools; this read_file replaces the stock whole-file one.
         from halo.environments.tasks.coding.swe import _ACTIVE_SESSION  # noqa: PLC0415
 
-        tools = build_edit_tool(_ACTIVE_SESSION.get)
+        tools = build_edit_tool(_ACTIVE_SESSION.get).merge(build_nav_tools(_ACTIVE_SESSION.get))
         if kwargs.get("extra_tools") is not None:
             tools.merge(kwargs.pop("extra_tools"))
         super().__init__(

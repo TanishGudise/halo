@@ -9,13 +9,14 @@ anti-cheat check see its result exactly as they see a ``write_file``.
 
 from collections.abc import Callable
 
+from bugfix_rl.env.nav_tools import strip_line_numbers
 from halo.environments.sandbox.base import SandboxSession
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from halo.environments.tools.toolsets import _require_session
 
 EDIT_DESCRIPTION = (
     "Edit a workspace file by replacing one exact snippet. `old` must appear exactly once in the file, character for "
-    "character (copy it from read_file, including indentation); it is replaced by `new`. Prefer this to write_file "
+    "character (copy it from read_file, including indentation, without the `N| ` line-number prefix); it is replaced by `new`. Prefer this to write_file "
     "for changing part of an existing file."
 )
 
@@ -28,6 +29,11 @@ def edit_file_text(path: str, content: str | None, old: str, new: str) -> str:
         raise ToolCallRefused("edit_file: `old` is empty; give the exact text to replace")
     count = content.count(old)
     if count == 0:
+        # PREREG A11: read_file numbers its lines; a snippet pasted with the `N| ` prefixes still counts when the
+        # text without them matches exactly once (``new`` loses its prefixes too).
+        bare_old, bare_new = strip_line_numbers(old), strip_line_numbers(new)
+        if bare_old and content.count(bare_old) == 1:
+            return content.replace(bare_old, new if bare_new is None else bare_new, 1)
         raise ToolCallRefused(
             f"edit_file: `old` was not found in {path}. Copy it exactly from read_file, including indentation and "
             "line breaks, and include a few surrounding lines"

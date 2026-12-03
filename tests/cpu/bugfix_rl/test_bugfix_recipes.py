@@ -111,7 +111,9 @@ def test_worst_case_episode_fits_the_served_window(recipe):
         + raw["max_turns"] * kwargs["max_tool_calls_per_turn"] * kwargs["max_observation_chars"]
         + raw["max_turns"] * FRAMING_PER_TURN
     )
-    assert worst < SERVED_WINDOW
+    # PREREG A11: 16 turns at 3,500 characters keeps the worst row inside the trainer's row cap, so no row is dropped.
+    assert raw["max_turns"] == 16
+    assert worst <= raw["max_train_row_tokens"] < SERVED_WINDOW
 
 
 @pytest.mark.parametrize("recipe", RECIPES, ids=lambda path: path.name)

@@ -11,10 +11,11 @@
 # impossible by construction (A1.1, A3.3). Worst case, at one token per character of tool output:
 #   prompt <= max_prompt_length 3,072 (longer rows are dropped)
 #   + sampled <= rollout_max_episode_tokens 12,288
-#   + observations <= max_turns 10 x max_tool_calls_per_turn 1 x max_observation_chars 4,000 = 40,000
-#   + chat-template framing, about 64 tokens x 10 turns = 640
-#   = 56,000 tokens: under max_train_row_tokens 73,728 and far under the served 262,144. episode/context_overflow must
-#   stay 0; Halo has no halt on it, so a nonzero value is a monitored check that stops the run by hand.
+#   + observations <= max_turns 16 x max_tool_calls_per_turn 1 x max_observation_chars 3,500 = 56,000
+#   + chat-template framing, about 64 tokens x 16 turns = 1,024
+#   = 72,384 tokens (PREREG A11): under max_train_row_tokens 73,728 and far under the served 262,144.
+#   episode/context_overflow must stay 0; Halo has no halt on it, so a nonzero value is a monitored check that stops
+#   the run by hand.
 
 # --- Model ---
 model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
@@ -22,11 +23,11 @@ seed: 1234
 
 # --- Environment ---
 environment_type: bugfix
-max_turns: 10
+max_turns: 16                    # PREREG A11
 environment_kwargs:
   grading_tier: full             # the training reward: the hardened grader
   max_tool_calls_per_turn: 1     # one call per turn, so the observation bound above holds
-  max_observation_chars: 4000    # per tool observation
+  max_observation_chars: 3500    # per tool observation (A11: read_file and search_files keep under 3,000)
   code_timeout: 60.0             # per run_code / run_bash_command call: room for a pytest run
   grade_timeout: 120.0           # each tier's pytest run (PREREG A1.2)
   max_length_cutoff_recoveries: 2
