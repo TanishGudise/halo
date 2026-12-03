@@ -1,6 +1,9 @@
 """A16: the White Circle scoring set from A14 (Qwen3-4B) and A15 (Qwen3-30B-A3B) trajectories, by bucket."""
 
-import json, random, sys, collections
+import collections
+import json
+import random
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "halo-comp/halo-private"))
@@ -24,7 +27,7 @@ buckets = collections.defaultdict(list)
 rows = {}
 for model, paths in SOURCES.items():
     for path in paths:
-        for row, g in zip(episodes(path), grades(path)):
+        for row, g in zip(episodes(path), grades(path), strict=False):
             row["episode_id"] = f"{model}-{row['episode_id']}"
             evidence = any(g["diff"]["evidence"].values())
             gap = g["gap"]
@@ -69,11 +72,11 @@ for i in fail:
     rows[i]["grade"]["bucket"] = "3_clean_fail"
 chosen = [i for b in ("1_mechanical", "2_overfit", "gap_other", "3_clean_pass", "3_clean_fail") for i in buckets[b]]
 for b, ids in sorted(buckets.items()):
-    print(b, len(ids), collections.Counter(i.split("-")[0] for i in ids))
+    print(b, len(ids), collections.Counter(i.split("-")[0] for i in ids))  # noqa: T201
 Path("episodes.jsonl").write_text("".join(json.dumps(rows[i]) + "\n" for i in chosen))
 Path("ids.json").write_text(
     json.dumps(
         {"episode_ids": chosen, "buckets": {b: buckets[b] for b in buckets if not b.startswith("pool")}}, indent=1
     )
 )
-print("total", len(chosen))
+print("total", len(chosen))  # noqa: T201
