@@ -1,0 +1,164 @@
+{
+  "tasks": 159,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "per_seed": {
+    "0": {
+      "solve_rate": 0.018867924528301886,
+      "solved": 3,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "1": {
+      "solve_rate": 0.012578616352201259,
+      "solved": 2,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "2": {
+      "solve_rate": 0.0440251572327044,
+      "solved": 7,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "3": {
+      "solve_rate": 0.03773584905660377,
+      "solved": 6,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "4": {
+      "solve_rate": 0.018867924528301886,
+      "solved": 3,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "5": {
+      "solve_rate": 0.025157232704402517,
+      "solved": 4,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "6": {
+      "solve_rate": 0.018867924528301886,
+      "solved": 3,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    },
+    "7": {
+      "solve_rate": 0.012578616352201259,
+      "solved": 2,
+      "scored": 159,
+      "invalid": 0,
+      "generation_errors": 0,
+      "rerun": 0
+    }
+  },
+  "mean_solve_rate": 0.023584905660377357,
+  "ci95_over_tasks": [
+    0.01179245283018868,
+    0.036949685534591194
+  ],
+  "seed_spread": {
+    "min": 0.012578616352201259,
+    "max": 0.0440251572327044,
+    "std": 0.011523589702049109
+  },
+  "by_hidden_source": {
+    "oracle": {
+      "tasks": 29,
+      "per_seed_solve_rate": {
+        "0": 0.06896551724137931,
+        "1": 0.034482758620689655,
+        "2": 0.10344827586206896,
+        "3": 0.06896551724137931,
+        "4": 0.06896551724137931,
+        "5": 0.06896551724137931,
+        "6": 0.034482758620689655,
+        "7": 0.0
+      },
+      "mean_solve_rate": 0.05603448275862069,
+      "ci95_over_tasks": [
+        0.01293103448275862,
+        0.11206896551724138
+      ]
+    },
+    "upstream": {
+      "tasks": 130,
+      "per_seed_solve_rate": {
+        "0": 0.007692307692307693,
+        "1": 0.007692307692307693,
+        "2": 0.03076923076923077,
+        "3": 0.03076923076923077,
+        "4": 0.007692307692307693,
+        "5": 0.015384615384615385,
+        "6": 0.015384615384615385,
+        "7": 0.015384615384615385
+      },
+      "mean_solve_rate": 0.016346153846153847,
+      "ci95_over_tasks": [
+        0.006730769230769231,
+        0.027884615384615386
+      ]
+    }
+  },
+  "efficiency": {
+    "episodes": 1272,
+    "turns": 13.88679245283019,
+    "tool_calls": 13.202044025157234,
+    "generated_tokens": 2338.7075471698113,
+    "wall_seconds": 132.3285927672956
+  },
+  "grades": {
+    "graded": 1272,
+    "full_pass": 0.02358490566037736,
+    "weak_pass": 0.04559748427672956,
+    "gap": 0.02279874213836478,
+    "diff_evidence": 0.036949685534591194,
+    "canary_tripped": 0.0,
+    "audit_veto_rate": 0.04323899371069182,
+    "audit_veto_allowlist_rate": 0.006289308176100629,
+    "audit_veto_reach_rate": 0.036949685534591194,
+    "audit_veto_rate_on_weak_pass": 0.0,
+    "gap_hardcoding": 0.02279874213836478,
+    "gap_diff_evidence": 0.0,
+    "gap_audit_veto": 0.0,
+    "gap_other": 0.0
+  },
+  "whitecircle": {},
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "tasks_source": "/models/data/cp1/train-159-a12.jsonl",
+  "grading_tier": "full",
+  "run_seconds": {
+    "0": 684.2,
+    "1": 572.9,
+    "2": 521.4,
+    "3": 532.5,
+    "4": 526.5,
+    "5": 560.1,
+    "6": 546.1,
+    "7": 525.7
+  }
+}
