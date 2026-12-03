@@ -15,11 +15,13 @@ from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLite
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.fused_modules import (
+    _configure_liger_rms_norm,
     _fused_glu_forward,
     _native_rms_norm_class,
     apply_fused_modules,
@@ -229,3 +231,47 @@ def test_an_instance_patched_fused_loss_head_refuses_torch_load():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_dense_qwen3_hands_calls_past_its_token_limit_to_liger(monkeypatch):
+    """The spec's limit reaches both the class swap and the instance binding; a call over it runs Liger's forward,
+    with the attributes Liger reads in place, and one at or under it the native kernel, which matches eager."""
+    (spec,) = [s for s in LIGER_FAMILY_SPECS if s.model_types == ("qwen3",)]
+    assert spec.rms_norm_kernel == "native" and spec.native_rms_norm_max_tokens == 16384
+    calls = []
+    monkeypatch.setattr(LigerRMSNorm, "forward", lambda self, x: calls.append(tuple(x.shape)) or x)
+
+    swapped = _native_rms_norm_class(Qwen3RMSNorm, casting_mode="llama", max_tokens=8)(96, eps=1e-6)
+    eager = Qwen3RMSNorm(96, eps=1e-6)
+    with torch.no_grad():
+        eager.weight.normal_()
+        swapped.weight.copy_(eager.weight)
+    assert (swapped.variance_epsilon, swapped.offset, swapped.casting_mode, swapped.in_place) == (
+        1e-6,
+        0.0,
+        "llama",
+        True,
+    )
+    for shape in ((2, 4, 96), (1, 8, 4, 96), (8, 96)):  # at the limit: the per-head shape counts batch x seq only
+        x = torch.randn(shape)
+        torch.testing.assert_close(swapped(x), eager(x))
+    assert calls == []
+    swapped(torch.randn(3, 3, 96))
+    swapped(torch.randn(1, 9, 4, 96))
+    swapped(torch.randn(9, 96))
+    assert calls == [(3, 3, 96), (1, 9, 4, 96), (9, 96)]
+
+    bound = Qwen3RMSNorm(96, eps=1e-6)
+    bound.native_rms_casting_mode, bound.native_rms_max_tokens = "llama", 8
+    _configure_liger_rms_norm(bound, offset=0.0, casting_mode="llama")
+    bound.forward = functools.partial(native_rms_norm_forward, bound)
+    bound(torch.randn(1, 16, 96))
+    assert calls[-1] == (1, 16, 96)
+
+
+def test_a_token_limit_needs_the_native_kernel():
+    norms = {"modeling_module": "transformers.models.qwen3.modeling_qwen3", "rms_norm": ("Qwen3RMSNorm",)}
+    with pytest.raises(ValueError, match="native_rms_norm_max_tokens"):
+        LigerFamilySpec(model_types=("x",), **norms, native_rms_norm_max_tokens=16)
+    with pytest.raises(ValueError, match="native_rms_norm_max_tokens"):
+        LigerFamilySpec(model_types=("x",), **norms, rms_norm_kernel="native", native_rms_norm_max_tokens=-1)

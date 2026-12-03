@@ -150,7 +150,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 
 | Model | model_type | Upstream applier patches | Halo's spec adds or takes over |
 |---|---|---|---|
-| Qwen3 dense | `qwen3` | RoPE, SwiGLU (`Qwen3MLP`), FLCE | takes over RMSNorm (the block norms and the per-head Q/K norms) with torch's fused `F.rms_norm` in the llama casting mode, as on `qwen3_moe` |
+| Qwen3 dense | `qwen3` | RoPE, SwiGLU (`Qwen3MLP`), FLCE | takes over RMSNorm (the block norms and the per-head Q/K norms) with torch's fused `F.rms_norm` in the llama casting mode, as on `qwen3_moe`, up to 16,384 tokens a call; larger calls run Liger's in-place kernel (`native_rms_norm_max_tokens`), as the native weight multiply keeps one more activation copy per norm |
 | Qwen3 MoE | `qwen3_moe` | RoPE, SwiGLU (`Qwen3MoeMLP`, `Qwen3MoeExperts`), FLCE | takes over RMSNorm with torch's fused `F.rms_norm` in the llama casting mode (`rms_norm_kernel="native"`: fp32 normalize, cast back, weight multiply in the activation dtype, as `Qwen3MoeRMSNorm` does) |
 | Qwen3.5 / 3.6 dense | `qwen3_5`, `qwen3_5_text` | RMSNorm, `Qwen3_5MLP`, FLCE | GDN gated norm → `fla` |
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |

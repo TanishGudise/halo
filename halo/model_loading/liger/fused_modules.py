@@ -75,9 +75,22 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
+def _norm_tokens(hidden_states: torch.Tensor) -> int:
+    """The tokens a norm call covers: batch times sequence of a ``[batch, seq, ...]`` input (a per-head norm's
+    ``[batch, seq, heads, head_dim]`` included), the rows of a ``[tokens, dim]`` one."""
+    shape = hidden_states.shape
+    return shape[0] * shape[1] if hidden_states.dim() >= 3 else shape[0]
+
+
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype. Past
+    ``native_rms_max_tokens`` (0: no limit) the call runs Liger's in-place kernel instead: the llama-mode weight
+    multiply keeps the normalized activations for its backward, which Liger's does not, a copy per norm per token
+    that the largest batches have no room for. The shape is known on the host, so the choice syncs nothing."""
+    limit = getattr(self, "native_rms_max_tokens", 0)
+    if limit and _norm_tokens(hidden_states) > limit:
+        return LigerRMSNorm.forward(self, hidden_states)
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
@@ -88,9 +101,16 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
-def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
+def _native_rms_norm_class(original: type, *, casting_mode: str, max_tokens: int = 0) -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
+        native_rms_max_tokens = max_tokens
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if max_tokens:
+                _configure_liger_rms_norm(self, offset=0.0, casting_mode=casting_mode)
+
         forward = native_rms_norm_forward
 
     return _rebrand(_NativeRMSNorm, original, "rms_norm")
@@ -120,7 +140,9 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     if spec.rms_norm_kernel == "native":
-        return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
+        return _native_rms_norm_class(
+            original, casting_mode=spec.rms_norm_casting_mode, max_tokens=spec.native_rms_norm_max_tokens
+        )
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
@@ -237,6 +259,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if name in spec.rms_norm:
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
+                    module.native_rms_max_tokens = spec.native_rms_norm_max_tokens
+                    if spec.native_rms_norm_max_tokens:
+                        _configure_liger_rms_norm(module, offset=0.0, casting_mode=spec.rms_norm_casting_mode)
                     _bind_forward(module, native_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(

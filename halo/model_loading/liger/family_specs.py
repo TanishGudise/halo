@@ -34,6 +34,9 @@ class LigerFamilySpec:
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
     # also serves weightless norms and is several times cheaper to launch and run.
     rms_norm_kernel: _RmsNormKernel = "liger"
+    # With the native kernel: a norm call over more tokens than this runs LigerRMSNorm instead (0: never). The
+    # llama-mode native norm keeps one more activation copy per norm for its backward than Liger's in-place kernel.
+    native_rms_norm_max_tokens: int = 0
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
     gated_rms_norm: tuple[str, ...] = ()
@@ -95,6 +98,13 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
                 f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+            )
+        if self.native_rms_norm_max_tokens < 0 or (
+            self.native_rms_norm_max_tokens and self.rms_norm_kernel != "native"
+        ):
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets native_rms_norm_max_tokens="
+                f"{self.native_rms_norm_max_tokens}; it takes a positive limit, and only with the native RMSNorm"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -235,12 +245,15 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         router_aux_loss_in_head=True,
     ),
     # Dense Qwen3: as Qwen3 MoE below. Upstream owns the rotary, SwiGLU and head; the norms (four per layer with the
-    # per-head Q/K norms) take torch's fused kernel in the llama mode, launch-bound at these shapes.
+    # per-head Q/K norms) take torch's fused kernel in the llama mode, launch-bound at these shapes. A call over
+    # more than 16,384 tokens runs Liger's in-place kernel: on Qwen3-4B the native norms keep 742,400 more bytes per
+    # token (17 GiB at 24,576 tokens), more than one H200 has spare at the largest batches the 4B fits.
     LigerFamilySpec(
         model_types=("qwen3",),
         modeling_module="transformers.models.qwen3.modeling_qwen3",
         rms_norm=("Qwen3RMSNorm",),
         rms_norm_kernel="native",
+        native_rms_norm_max_tokens=16384,
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
