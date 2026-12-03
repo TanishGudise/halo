@@ -6,10 +6,12 @@ import random
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / "halo-comp/halo-private"))
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
 from bugfix_rl.policies.from_trajectories import episodes
 
-A11 = Path.home() / "halo-comp/scratch/orchestrator/cp1/a11"
+# The trajectories are kept out of git, beside the repository (as the task payloads are, bugfix_rl/data/payload_sha256.txt).
+A11 = REPO.parent / "scratch/orchestrator/cp1/a11"
 SOURCES = {
     "4b": sorted((A11 / "full14/train-159-a14").glob("trajectories_seed*.jsonl")),
     "30b": sorted((A11 / "full15/train-20-a11").glob("trajectories_seed*.jsonl")),
