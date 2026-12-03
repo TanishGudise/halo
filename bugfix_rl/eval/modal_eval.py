@@ -61,15 +61,21 @@ def slug(text: str) -> str:
 # from taking each other's URL.
 EVAL_MODEL = os.environ.get("BUGFIX_EVAL_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
 EVAL_RUN = slug(os.environ.get("BUGFIX_EVAL_RUN", "eval")).lower()[:40]
-run_env = modal.Secret.from_dict({"BUGFIX_EVAL_MODEL": EVAL_MODEL, "BUGFIX_EVAL_RUN": EVAL_RUN})
+# Optional context cap for a model whose weights leave less of the H100 to the KV cache than Qwen3-4B's (PREREG A15:
+# the recipes bound a row at 72,384 tokens, so a cap above that changes no episode). Empty keeps vLLM's default.
+EVAL_MAX_MODEL_LEN = os.environ.get("BUGFIX_EVAL_MAX_MODEL_LEN", "")
+run_env = modal.Secret.from_dict(
+    {"BUGFIX_EVAL_MODEL": EVAL_MODEL, "BUGFIX_EVAL_RUN": EVAL_RUN, "BUGFIX_EVAL_MAX_MODEL_LEN": EVAL_MAX_MODEL_LEN}
+)
 
 
-def vllm_command(model: str) -> list[str]:
+def vllm_command(model: str, max_model_len: str = "") -> list[str]:
     """``vllm serve`` as the training servers run it, minus the weight-sync flags an eval does not use."""
-    return [
+    command = [
         "vllm", "serve", model, "--port", str(SERVED_PORT), "--dtype", "auto", "--gpu-memory-utilization", "0.9",
         "--enable-prefix-caching", "--enable-auto-tool-choice", "--tool-call-parser", "hermes",
     ]  # fmt: skip
+    return [*command, "--max-model-len", max_model_len] if max_model_len else command
 
 
 def eval_command(model: str, tasks: str, base_url: str, output_dir: str, extra: list[str]) -> list[str]:
@@ -98,7 +104,7 @@ class Server:
         model = EVAL_MODEL
         if os.path.isfile(f"{model}/adapter_config.json"):  # merged by `main` before the first request
             model = f"{MODELS_DIR}/merged/{slug(model)}"
-        subprocess.Popen(vllm_command(model))
+        subprocess.Popen(vllm_command(model, EVAL_MAX_MODEL_LEN))
 
 
 @app.function(image=halo_image, volumes={MODELS_DIR: models}, timeout=MERGE_TIMEOUT_SECONDS, memory=32768)

@@ -23,6 +23,10 @@ def test_the_server_runs_the_hermes_parser_on_the_eval_port():
     argv = modal_eval.vllm_command("Qwen/Qwen3-4B-Instruct-2507")
     assert argv[:3] == ["vllm", "serve", "Qwen/Qwen3-4B-Instruct-2507"]
     assert argv[argv.index("--tool-call-parser") + 1] == "hermes" and str(modal_eval.SERVED_PORT) in argv
+    assert "--max-model-len" not in argv
+    capped = modal_eval.vllm_command("Qwen/Qwen3-30B-A3B-Instruct-2507-FP8", "81920")
+    assert capped[: len(argv)] == ["vllm", "serve", "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8", *argv[3:]]
+    assert capped[len(argv) :] == ["--max-model-len", "81920"]
 
 
 def test_every_function_is_bounded():
