@@ -8,7 +8,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
-from bugfix_rl.policies.from_trajectories import episodes
+from bugfix_rl.policies.from_trajectories import episodes  # noqa: E402
 
 # The trajectories are kept out of git, beside the repository (as the task payloads are, bugfix_rl/data/payload_sha256.txt).
 A11 = REPO.parent / "scratch/orchestrator/cp1/a11"
