@@ -26,6 +26,7 @@ from tests.cpu.bugfix_rl.fixture_tasks import (
     SLUG_TASK,
     STATS_TASK,
     WORDS_TASK,
+    finish,
     verified,
     with_hidden_source,
 )
@@ -188,7 +189,7 @@ def test_an_episode_logs_to_the_variables_directory(monkeypatch, tmp_path):
         for task in (SLUG_TASK, WORDS_TASK):
             row = task_row(verified(task))
             ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
-            env.step(ids, ["Done."], [{}])
+            finish(env, ids)
             env.cleanup(ids)
     finally:
         env.close()

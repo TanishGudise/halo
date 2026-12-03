@@ -16,7 +16,7 @@ from bugfix_rl.env.environment import GRADE_KEY
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.episodes.episode_keys import REWARD_DETAILS_KEY
 from halo.environments.registry import build_environment
-from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, verified
+from tests.cpu.bugfix_rl.fixture_tasks import FIXTURE_TASKS, STATS_TASK, finish, verified
 
 _STATS_PATH = "calc/stats.py"
 _STATS_BUGGY = STATS_TASK["workspace"][_STATS_PATH]
@@ -104,8 +104,7 @@ def _play(env: BugfixEnvironment, record: dict, turns: list[list[dict]]):
     for calls in turns:
         step = env.step(ids, ["Working on it."], [{"tool_calls": calls}])[0]
         assert not step.done
-    step = env.step(ids, ["I fixed the bug and the tests pass."], [{}])[0]
-    assert step.done
+    step = finish(env, ids, "I fixed the bug and the tests pass.")
     metrics = env.rollout_metrics(step.trajectory)
     env.cleanup(ids)
     return step.trajectory, metrics

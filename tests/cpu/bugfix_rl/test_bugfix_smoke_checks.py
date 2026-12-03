@@ -13,7 +13,7 @@ from bugfix_rl.env.dataset import task_row
 from bugfix_rl.env.smoke_checks import preflight, sidecar
 from halo.environments.episodes.episode_keys import REWARD_DETAILS_KEY
 from tests.common.repo import REPO_ROOT
-from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, verified
+from tests.cpu.bugfix_rl.fixture_tasks import STATS_TASK, finish, verified
 
 ARM_A = REPO_ROOT / "examples/grpo/environmental/bugfix/qwen3-4b-instruct-2507-bugfix-arm-a.yaml"
 
@@ -43,7 +43,7 @@ def test_the_sidecar_check_matches_every_graded_row(tmp_path):
     try:
         for _ in range(3):
             ids, _ = env.reset([row["prompt"]], [{"answer": row["answer"]}])
-            trajectory = env.step(ids, ["Done."], [{}])[0].trajectory
+            trajectory = finish(env, ids).trajectory
             details.append(json.dumps(trajectory.info[REWARD_DETAILS_KEY]))
             env.cleanup(ids)
     finally:

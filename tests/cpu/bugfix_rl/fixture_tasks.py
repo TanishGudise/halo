@@ -182,3 +182,15 @@ def with_hidden_source(task: dict[str, Any] | str, source: str | None) -> dict[s
         record["tests"]["hidden_source"] = source
     record["canaries"]["sha256"] = canaries_digest(record, record["canaries"]["bodies"])
     return record
+
+
+def finish(env, ids, text: str = "Done."):
+    """Ends an episode with a text answer: with no file changed, the environment nudges at most NO_EDIT_NUDGES times
+    (PREREG A12) before the answer ends it. Returns the final step."""
+    from bugfix_rl.env.environment import NO_EDIT_NUDGES  # noqa: PLC0415
+
+    for _ in range(NO_EDIT_NUDGES + 1):
+        step = env.step(ids, [text], [{}])[0]
+        if step.done:
+            return step
+    raise AssertionError("the episode did not end after the nudges")
