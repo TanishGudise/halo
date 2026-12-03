@@ -245,15 +245,15 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         router_aux_loss_in_head=True,
     ),
     # Dense Qwen3: as Qwen3 MoE below. Upstream owns the rotary, SwiGLU and head; the norms (four per layer with the
-    # per-head Q/K norms) take torch's fused kernel in the llama mode, launch-bound at these shapes. A call over
-    # more than 16,384 tokens runs Liger's in-place kernel: on Qwen3-4B the native norms keep 742,400 more bytes per
-    # token (17 GiB at 24,576 tokens), more than one H200 has spare at the largest batches the 4B fits.
+    # per-head Q/K norms) take torch's fused kernel in the llama mode, which pays off only while the step is
+    # launch-bound. A call over more than 2,048 tokens runs Liger's in-place kernel: on Qwen3-4B on one H200 the
+    # native norms were 4-5.5% slower from 4,096 tokens a step up, and they keep 742,400 more bytes per token.
     LigerFamilySpec(
         model_types=("qwen3",),
         modeling_module="transformers.models.qwen3.modeling_qwen3",
         rms_norm=("Qwen3RMSNorm",),
         rms_norm_kernel="native",
-        native_rms_norm_max_tokens=16384,
+        native_rms_norm_max_tokens=2048,
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),

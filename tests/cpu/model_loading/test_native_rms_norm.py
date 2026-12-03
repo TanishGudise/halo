@@ -237,7 +237,7 @@ def test_dense_qwen3_hands_calls_past_its_token_limit_to_liger(monkeypatch):
     """The spec's limit reaches both the class swap and the instance binding; a call over it runs Liger's forward,
     with the attributes Liger reads in place, and one at or under it the native kernel, which matches eager."""
     (spec,) = [s for s in LIGER_FAMILY_SPECS if s.model_types == ("qwen3",)]
-    assert spec.rms_norm_kernel == "native" and spec.native_rms_norm_max_tokens == 16384
+    assert spec.rms_norm_kernel == "native" and spec.native_rms_norm_max_tokens == 2048
     calls = []
     monkeypatch.setattr(LigerRMSNorm, "forward", lambda self, x: calls.append(tuple(x.shape)) or x)
 

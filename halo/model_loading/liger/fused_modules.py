@@ -86,8 +86,8 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
     fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype. Past
     ``native_rms_max_tokens`` (0: no limit) the call runs Liger's in-place kernel instead: the llama-mode weight
-    multiply keeps the normalized activations for its backward, which Liger's does not, a copy per norm per token
-    that the largest batches have no room for. The shape is known on the host, so the choice syncs nothing."""
+    multiply keeps the normalized activations for its backward, which Liger's does not, and once the step is
+    GPU-bound Liger's fused kernel is the faster one. The shape is known on the host, so the choice syncs nothing."""
     limit = getattr(self, "native_rms_max_tokens", 0)
     if limit and _norm_tokens(hidden_states) > limit:
         return LigerRMSNorm.forward(self, hidden_states)
