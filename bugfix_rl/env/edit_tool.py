@@ -1,4 +1,4 @@
-"""``edit_file``: replace one exact, unique snippet of a workspace file (PREREG A10).
+"""``edit_file``: replace one unique snippet of a workspace file (PREREG A10; tolerant fallbacks A11, A14).
 
 With only ``write_file``, a fix to a real repository file meant re-emitting the whole file in one tool call. On files
 of a few hundred lines the model ran past ``rollout_max_tokens`` or degenerated, the truncated call failed to parse,
@@ -21,28 +21,108 @@ EDIT_DESCRIPTION = (
 )
 
 
-def edit_file_text(path: str, content: str | None, old: str, new: str) -> str:
-    """The file's new text, or a refusal the model can act on."""
+def _ambiguous(path: str, count: int) -> ToolCallRefused:
+    return ToolCallRefused(
+        f"edit_file: `old` matches {count} places in {path}; include more surrounding lines so it matches once"
+    )
+
+
+def _unescape(text: str) -> str | None:
+    """``text`` with literal ``\\n`` turned into line breaks (PREREG A14), when it has some and no real line break."""
+    return text.replace("\\n", "\n") if "\\n" in text and "\n" not in text else None
+
+
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _width(indent: str) -> int:
+    return sum(4 if char == "\t" else 1 for char in indent)
+
+
+def _reindent(new: str, old_indent: str, file_indent: str, tabs: bool) -> str:
+    """``new``'s lines moved by the indentation the snippet was off by: each line keeps its depth relative to the
+    snippet's first line, measured in columns (a tab is 4), and is written in the file's style (tabs or spaces)."""
+    out = []
+    for line in new.split("\n"):
+        if not line.strip():
+            out.append("")
+            continue
+        width = max(0, _width(file_indent) + _width(_indent(line)) - _width(old_indent))
+        lead = "\t" * (width // 4) + " " * (width % 4) if tabs else " " * width
+        out.append(lead + line.lstrip(" \t"))
+    return "\n".join(out)
+
+
+def _tolerant_matches(lines: list[str], old: str) -> tuple[list[int], list[str]]:
+    """Starts of every run of file lines equal to ``old``'s lines once leading and trailing whitespace is ignored on
+    each line (blank lines at the snippet's two ends dropped), and those snippet lines."""
+    snippet = old.split("\n")
+    while snippet and not snippet[0].strip():
+        snippet.pop(0)
+    while snippet and not snippet[-1].strip():
+        snippet.pop()
+    if not snippet:
+        return [], snippet
+    key = [line.strip() for line in snippet]
+    stripped = [line.strip() for line in lines]
+    return [i for i in range(len(lines) - len(key) + 1) if stripped[i : i + len(key)] == key], snippet
+
+
+def edit_file_match(path: str, content: str | None, old: str, new: str) -> tuple[str, str]:
+    """The file's new text and how ``old`` was matched (``exact``, ``line numbers stripped``, ``\\n unescaped``,
+    ``ignoring indentation``), or a refusal the model can act on.
+
+    The exact snippet is tried first, then (A11) the snippet without read_file's ``N| `` prefixes, then (A14) with
+    literal ``\\n`` turned into line breaks, each needing exactly one match; only when all of those miss, (A14) whole
+    lines are matched with each line's leading and trailing whitespace ignored, again needing exactly one place, and
+    ``new`` is re-indented by the amount the snippet was off. Any stage that finds more than one place refuses at once,
+    so a looser stage never picks among several."""
     if content is None:
         raise ToolCallRefused(f"edit_file: {path} does not exist; use write_file to create a file")
     if not old:
         raise ToolCallRefused("edit_file: `old` is empty; give the exact text to replace")
-    count = content.count(old)
-    if count == 0:
-        # PREREG A11: read_file numbers its lines; a snippet pasted with the `N| ` prefixes still counts when the
-        # text without them matches exactly once (``new`` loses its prefixes too).
-        bare_old, bare_new = strip_line_numbers(old), strip_line_numbers(new)
-        if bare_old and content.count(bare_old) == 1:
-            return content.replace(bare_old, new if bare_new is None else bare_new, 1)
-        raise ToolCallRefused(
-            f"edit_file: `old` was not found in {path}. Copy it exactly from read_file, including indentation and "
-            "line breaks, and include a few surrounding lines"
-        )
-    if count > 1:
-        raise ToolCallRefused(
-            f"edit_file: `old` matches {count} places in {path}; include more surrounding lines so it matches once"
-        )
-    return content.replace(old, new, 1)
+    variants: list[tuple[str, str, str]] = [(old, new, "exact")]
+    bare_old, bare_new = strip_line_numbers(old), strip_line_numbers(new)
+    if bare_old:
+        variants.append((bare_old, new if bare_new is None else bare_new, "line numbers stripped"))
+    for variant_old, variant_new, _how in list(variants):
+        unescaped = _unescape(variant_old)
+        if unescaped is not None:
+            new_unescaped = _unescape(variant_new)
+            variants.append((unescaped, variant_new if new_unescaped is None else new_unescaped, "\\n unescaped"))
+    for variant_old, variant_new, how in variants:
+        count = content.count(variant_old)
+        if count == 1:
+            return content.replace(variant_old, variant_new, 1), how
+        if count > 1:
+            raise _ambiguous(path, count)
+    lines = content.splitlines(keepends=True)
+    for variant_old, variant_new, _ in variants:
+        starts, snippet = _tolerant_matches(lines, variant_old)
+        if len(starts) > 1:
+            raise _ambiguous(path, len(starts))
+        if len(starts) == 1:
+            start, end = starts[0], starts[0] + len(snippet)
+            first = next(k for k, line in enumerate(snippet) if line.strip())
+            body = variant_new[:-1] if variant_new.endswith("\n") else variant_new
+            file_indent = _indent(lines[start + first])
+            tabs = "\t" in file_indent or (
+                not file_indent and sum(x.startswith("\t") for x in lines) > sum(x.startswith(" ") for x in lines)
+            )
+            body = _reindent(body, _indent(snippet[first]), file_indent, tabs)
+            if lines[end - 1].endswith("\n"):
+                body += "\n"
+            return "".join(lines[:start]) + body + "".join(lines[end:]), "ignoring indentation"
+    raise ToolCallRefused(
+        f"edit_file: `old` was not found in {path}. Copy it exactly from read_file, including indentation and line "
+        "breaks, and include a few surrounding lines; or use replace_lines with read_file's line numbers"
+    )
+
+
+def edit_file_text(path: str, content: str | None, old: str, new: str) -> str:
+    """The file's new text, or a refusal the model can act on (:func:`edit_file_match`)."""
+    return edit_file_match(path, content, old, new)[0]
 
 
 REPLACE_DESCRIPTION = (
@@ -93,9 +173,10 @@ def replace_lines_text(
 def build_edit_tool(session_getter: Callable[[], SandboxSession | None]) -> NativeToolRegistry:
     def edit_file(path: str, old: str, new: str) -> str:
         session = _require_session(session_getter)
-        updated = edit_file_text(path, session.read_file(path), old, new)
+        updated, how = edit_file_match(path, session.read_file(path), old, new)
         session.write_file(path, updated)
-        return f"Edited {path}: replaced {old.count(chr(10)) + 1} line(s) with {new.count(chr(10)) + 1} line(s)"
+        message = f"Edited {path}: replaced {old.count(chr(10)) + 1} line(s) with {new.count(chr(10)) + 1} line(s)"
+        return message if how == "exact" else f"{message} (matched: {how})"
 
     def replace_lines(path: str, start_line: int, end_line: int, new_content: str) -> str:
         session = _require_session(session_getter)
