@@ -10,6 +10,10 @@ from typing import Literal, get_args
 # Upstream flags a delegating spec may withhold, each mapped to the spec field that must then be non-empty.
 _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "geglu": "glu_mlp"}
 
+# Liger's two spellings of the gated-MLP flag; a non-delegating spec offers its `glu_flag`, a delegating one whichever
+# upstream declares. The kernel follows the module's own activation, not the spelling.
+GLU_FLAGS = ("swiglu", "geglu")
+
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
 _RmsNormKernel = Literal["liger", "native"]
@@ -40,6 +44,8 @@ class LigerFamilySpec:
     # MLP classes whose forward is exactly `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/
     # `down_proj`. A clamped, scaled or differently-named GLU must not be listed.
     glu_mlp: tuple[str, ...] = ()
+    # The flag a spec that does not delegate offers for `glu_mlp`, named as the family's activation is.
+    glu_flag: str = "swiglu"
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
@@ -52,6 +58,9 @@ class LigerFamilySpec:
     rope: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
+    # A power of two bounding the rows of one fused-loss chunk, whose transient logits take rows x vocab; 0 keeps
+    # Liger's chunking, which cuts any length into about vocab / hidden chunks, each a pass over the whole head.
+    fused_loss_chunk_rows: int = 0
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
     # every class a role names included. Empty for a family that only loads from transformers.
     remote_classes: tuple[str, ...] = ()
@@ -81,6 +90,16 @@ class LigerFamilySpec:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
+        if self.glu_flag not in GLU_FLAGS:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets glu_flag={self.glu_flag!r}; expected one of {GLU_FLAGS}"
+            )
+        rows = self.fused_loss_chunk_rows
+        if rows and (rows < 0 or rows & (rows - 1) or not self.causal_lm):
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets fused_loss_chunk_rows={rows}; it takes a power of two, "
+                f"and only with a causal_lm"
+            )
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_casting_mode="
@@ -269,6 +288,24 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         glu_mlp=("Gemma4TextMLP",),
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
+    ),
+    # Gemma 4's multimodal wrapper, which every Gemma 4 checkpoint loads as. The tower's norm and GLU roles above, and
+    # the wrapper's own head through the toolkit's fused loss, the softcap applied in the kernel. It does not delegate:
+    # upstream's wrapper applier would only re-run the tower swaps taken over above, and its fused forward raises on
+    # transformers 5.24 (its output class takes no `image_hidden_states`). FLCE by default: the eager head keeps the
+    # softcapped `[B*S, 262144]` plane twice in bf16 and once in fp32 for the loss, 2 MiB a token. Chunks of up to
+    # 4,096 rows, where Liger's own chunks pass over the 262k-row head 47 to 94 times a step at any length.
+    LigerFamilySpec(
+        model_types=("gemma4",),
+        modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rms_norm=("Gemma4RMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("Gemma4TextMLP",),
+        glu_flag="geglu",
+        causal_lm=("Gemma4ForConditionalGeneration",),
+        flce_default=True,
+        fused_loss_chunk_rows=4096,
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
     # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,

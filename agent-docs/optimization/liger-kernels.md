@@ -14,8 +14,9 @@ Why fusion pays, counted in HBM round trips:
 The dispatch (`halo/model_loading/liger/dispatch.py`) resolves one applier per `model_type`: Halo's
 registry for the `model_type` or the wrapper's `text_config.model_type`, then upstream Liger's
 `MODEL_TYPE_TO_APPLY_LIGER_FN` in the same order. A multimodal wrapper whose text tower a Halo spec covers
-resolves to that spec even where upstream registers the wrapper (`gemma4`). Upstream's wrapper applier then
-never runs its own text-tower swaps over the roles the spec takes over.
+resolves to that spec even where upstream registers the wrapper. Upstream's wrapper applier then
+never runs its own text-tower swaps over the roles the spec takes over. Gemma 4's wrapper (`gemma4`) has a spec of its
+own instead, whose head is the toolkit's fused loss ([below](#fused-loss-under-a-multimodal-wrapper)).
 
 Halo's registry is built from one declarative spec per family (`halo/model_loading/liger/family_specs.py`). A spec
 names the classes filling each role (RMSNorm, GLU MLP, causal-LM head), and only where the kernel computes
@@ -119,7 +120,7 @@ reach the output as they do unfused.
 ### Fused loss under a multimodal wrapper
 
 A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForConditionalGeneration` class, whose own
-forward runs `lm_head` and the loss. The wrappers are `gemma4`, `lfm2_vl`, `cohere2_vision`, `mistral3` (every
+forward runs `lm_head` and the loss. The wrappers are `lfm2_vl`, `cohere2_vision`, `mistral3` (every
 Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through `text_config.model_type` patches the text tower's
 `*ForCausalLM`, which that model never instantiates. `nemotron_h_omni` does instantiate it, but calls it with no labels
 and scores the loss itself, so the fused path never runs there either.
@@ -128,6 +129,17 @@ A fused loss there would report as applied while the logits plane materializes a
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
 whenever it resolved through the text config, warning if the config requested it, and keeps `cross_entropy`
 on.
+
+Gemma 4's wrapper is the exception: its own spec (`model_types=("gemma4",)`) names `Gemma4ForConditionalGeneration` as
+its head, so the dispatch resolves it directly and the toolkit's fused loss replaces the wrapper's forward. The head's
+`final_logit_softcapping` (30 on Gemma 4 26B-A4B) runs in Liger's cross-entropy kernel in fp32, where the eager head
+rounds its divide, tanh and multiply to bf16. The spec takes the tower's norm and GLU roles itself (`glu_flag="geglu"`)
+and does not delegate: upstream's wrapper applier would only re-run those swaps, and its fused forward raises on
+transformers 5.24 (its output class takes no `image_hidden_states`). FLCE is
+the wrapper's default (`flce_default`): the eager head keeps the softcapped `[B*S, 262144]` plane twice in bf16 and once
+in fp32 for the loss, 2 MiB a token, 32 GiB at 16,384 tokens. The fused loss runs in chunks of at most 4,096 rows
+(`fused_loss_chunk_rows`, through Liger's `chunk_mem_const`), a 2 GiB transient plane; Liger's own chunking cuts any
+length into 47 to 94 chunks (vocab / hidden is 93; 64 chunks at 16,384 tokens), each a pass over the 1.4 GiB head.
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
@@ -155,7 +167,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
-| Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
+| Gemma 4 | `gemma4_text`; the `gemma4` wrapper has its own spec, which does not delegate, with the same norm and GLU roles | FLCE (the text-only `Gemma4ForCausalLM`; the wrapper's head is Halo's, [above](#fused-loss-under-a-multimodal-wrapper)) | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
 own registry (a family it stops covering fails at import), the delegating applier re-exports upstream's exact
@@ -249,14 +261,14 @@ resolved applier's signature does not accept is dropped with a warning naming it
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |
 | `cross_entropy` | On | Keeps logits for metrics. Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
-| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
+| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash, text-only Nemotron-H and the Gemma 4 wrapper) | Fuses lm_head + CE, no logits materialization; a head's `final_logit_softcapping` runs in the kernel. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) without a spec of its own and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
 
 Precedence is generic defaults < per-model defaults < user keys, and user keys win except over the TP/CP
 force-offs ([below](#ep--cp--tp--pp-behavior)), the wrapper and prefix-LM force-offs, the
 [routed-experts](#routed-experts) force-off and the `layer_norm` force-off, which overwrite an explicit `true`.
 
 Per-model defaults are read off each applier's own signature (`_PER_MODEL_DEFAULTS`), derived from the spec's
-`flce_default`, set by the four large-vocabulary families above and nothing else.
+`flce_default`, set by the five large-vocabulary families above and nothing else.
 
 Halo overrides two library defaults. It turns TRL's `use_liger_kernel=False` to `True` through
 `_TOOLKIT_DEFAULTS` in `halo/configs/parser.py`. It reverses Liger's `fused_linear_cross_entropy=True,

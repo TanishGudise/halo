@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Liger's fused loss trains the head transform each family declares on its ``HeadTransformSpec``, or refuses it.
-The kernel is Triton-only, so torch computes the same contraction here."""
+The kernel is Triton-only, so torch computes the same contraction here. A softcapped head: test_gemma4_fused_head.py."""
 
 import types
 
@@ -33,10 +33,14 @@ FAMILIES = {
 }
 
 
-def _torch_fused_loss(hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, **kwargs):
-    """``LigerForCausalLMLoss``'s contraction on any device."""
+def _torch_fused_loss(
+    hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, final_logit_softcapping=None, **kwargs
+):
+    """``LigerForCausalLMLoss``'s contraction on any device, the softcap applied to the logits as its kernel does."""
     logits = hidden_states.reshape(-1, hidden_size) @ lm_head_weight.T
     logits = logits.view(*hidden_states.shape[:-1], -1)
+    if final_logit_softcapping is not None:
+        logits = torch.tanh(logits / final_logit_softcapping) * final_logit_softcapping
     return ForCausalLMLoss(logits, labels, vocab_size=logits.shape[-1], shift_labels=shift_labels, **kwargs)
 
 
@@ -72,13 +76,6 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(fused.loss, native.loss)
     torch.testing.assert_close(unfused.logits, native.logits)
     torch.testing.assert_close(unfused.loss, native.loss)
-
-
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
-    input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
 
 
 def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):

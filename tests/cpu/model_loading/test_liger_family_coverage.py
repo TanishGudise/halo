@@ -44,7 +44,6 @@ _LLAMA_RMS_NORM_BODY = (
 # Wrappers carry no decoder classes; their text tower may be either sibling, or the wrapper runs its own head
 # (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong.
 RESOLVED_THROUGH_TEXT_CONFIG = {
-    "gemma4": "gemma4_text",
     "lfm2_vl": "lfm2",
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
@@ -145,9 +144,11 @@ def test_a_listed_wrapper_can_only_wrap_the_family_it_is_listed_under(subtests):
     for spec, model_type in wrappers:
         with subtests.test(f"{spec.model_types[0]}:{model_type}"):
             tower = CONFIG_MAPPING[model_type]().text_config.model_type
-            assert tower in spec.model_types, (
+            # A wrapper alone in its spec is pinned to the module defining its tower's classes (Gemma 4's).
+            tower_module = CONFIG_MAPPING[tower].__module__.replace(".configuration_", ".modeling_")
+            assert tower in spec.model_types or tower_module == spec.modeling_module, (
                 f"{model_type} is a composite wrapper whose default text tower is {tower!r}, outside this "
-                f"spec's {spec.model_types}; drop it and let dispatch resolve it through text_config"
+                f"spec's {spec.model_types} and its module; drop it and let dispatch resolve it through text_config"
             )
 
 
@@ -345,10 +346,17 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 
 
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
-    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
+    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head. The fused loss
+    applies a softcap the transform reads, so the probe config sets ``final_logit_softcapping`` wherever it is declared."""
     head_class = type(head_class_name, (), {})
-    transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    config = CONFIG_MAPPING[spec.model_types[0]]()
+    for level in (config, getattr(config, "text_config", None)):
+        if level is not None and hasattr(level, "final_logit_softcapping"):
+            level.final_logit_softcapping = 30.0
+    transform = resolve_head_transform_spec(head_class).transform(config)
+    return ({"logit_scale"} if transform.logit_scale is not None else set()) | (
+        {"tanh"} if transform.softcap is not None else set()
+    )
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
@@ -364,6 +372,11 @@ def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
                 assert between <= allowed, (
                     f"{name}.forward applies {sorted(between - allowed)} between lm_head and the loss; the "
                     f"fused loss replaces both and would drop it. Declare it on the spec or drop causal_lm."
+                )
+                # The other way too: the fused loss applies a declared softcap, so the head must apply it as well.
+                assert "tanh" not in allowed or "tanh" in between, (
+                    f"{name}'s config declares final_logit_softcapping, which the fused loss would apply, but its "
+                    f"forward never caps its logits"
                 )
 
 
@@ -513,7 +526,8 @@ def test_the_applier_offers_only_the_roles_the_spec_fills(subtests):
                 assert parameters == upstream, f"{spec.model_types[0]} no longer offers upstream's kernel set"
                 continue
             assert ("rms_norm" in parameters) == bool(spec.rms_norm or spec.gated_rms_norm)
-            assert ("swiglu" in parameters) == bool(spec.glu_mlp)
+            assert (spec.glu_flag in parameters) == bool(spec.glu_mlp)
+            assert not {"swiglu", "geglu"} - {spec.glu_flag} & parameters, "a GLU flag the spec does not name"
             assert ("fused_linear_cross_entropy" in parameters) == bool(spec.causal_lm)
 
 

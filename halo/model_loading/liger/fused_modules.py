@@ -14,7 +14,7 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
-from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.model_loading.liger.family_specs import GLU_FLAGS, LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
@@ -24,9 +24,6 @@ _PATCHED_MARKER = "_halo_liger_patched_role"
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
 
-# Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
-# whichever upstream declares. The kernel follows the module's own activation, not the spelling.
-GLU_FLAGS = ("swiglu", "geglu")
 
 # The gates `fla`'s fused gated norm implements. Its kernel dispatches on the string with no else
 # branch, so a value it does not know applies no gate at all.
@@ -214,7 +211,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
+        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, spec.fused_loss_chunk_rows)
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
@@ -261,4 +258,6 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+        model.forward = MethodType(
+            build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits, spec.fused_loss_chunk_rows), model
+        )
