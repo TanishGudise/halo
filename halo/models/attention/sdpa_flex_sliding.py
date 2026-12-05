@@ -320,13 +320,6 @@ def _causal_block_scores(
     return scores
 
 
-def _accumulate_prefix(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, end: int) -> None:
-    """``out[:, :end] += a @ b`` at fp32 or wider, one batch entry at a time: each entry's key prefix is contiguous, so
-    the GEMM accumulates into it in place, where a strided ``[B, :end]`` target takes a separate add on CUDA."""
-    for entry in range(out.shape[0]):
-        bmm_fp32(a[entry : entry + 1], b[entry : entry + 1], out=out[entry : entry + 1, :end])
-
-
 class _ChunkedCausalAttention(torch.autograd.Function):
     """Causal attention over ``[B * KV, S * G, D]`` rows in blocks of query positions, each against the keys up to its
     last position, with the softmax over a block's full key rows in fp32. Forward saves its inputs, its output at fp32
@@ -361,7 +354,9 @@ class _ChunkedCausalAttention(torch.autograd.Function):
         # flash attention's backward takes it, in place of a per-block reduction over the score plane.
         row_dot = (grad_out.to(wide) * out_wide).sum(dim=-1, keepdim=True)
         grad_q = torch.empty_like(q_rows)
-        # Summed over every query block, so kept wide until the end; each block's GEMMs accumulate into its key prefix.
+        # Summed over every query block, so kept wide until the end. CUDA's fp32-output baddbmm adds each product
+        # separately (24.5 of 63.9 ms at 16,384 tokens on a B300), contiguous target or not; one call per block keeps
+        # that to two adds, where one per batch entry would multiply the launches on a large batch.
         grad_k = k_rows.new_zeros(k_rows.shape, dtype=wide)
         grad_v = v_rows.new_zeros(v_rows.shape, dtype=wide)
         for start in range(0, seq, block):
@@ -369,7 +364,7 @@ class _ChunkedCausalAttention(torch.autograd.Function):
             rows = slice(start * group, end * group)
             probabilities = _causal_block_scores(q_rows, k_rows, start, end, group, scaling)
             probabilities.sub_(logsumexp[:, rows, None]).exp_()
-            _accumulate_prefix(probabilities.to(v_rows.dtype).transpose(1, 2), grad_out[:, rows], grad_v, end)
+            bmm_fp32(probabilities.to(v_rows.dtype).transpose(1, 2), grad_out[:, rows], out=grad_v[:, :end])
             # p * (dp - dO . O), then the logit scale.
             grad_scores = bmm_fp32(grad_out[:, rows], v_rows[:, :end].transpose(1, 2))
             grad_scores.sub_(row_dot[:, rows]).mul_(probabilities)
@@ -378,7 +373,7 @@ class _ChunkedCausalAttention(torch.autograd.Function):
             del probabilities
             grad_scores = grad_scores.to(q_rows.dtype)
             grad_q[:, rows] = torch.bmm(grad_scores, k_rows[:, :end])
-            _accumulate_prefix(grad_scores.transpose(1, 2), q_rows[:, rows], grad_k, end)
+            bmm_fp32(grad_scores.transpose(1, 2), q_rows[:, rows], out=grad_k[:, :end])
         return grad_q, grad_k.to(k_rows.dtype), grad_v.to(v_rows.dtype), None, None, None
 
 
