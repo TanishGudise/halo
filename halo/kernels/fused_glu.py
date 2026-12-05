@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 # ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
 _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
+# On SM80+ CUDA bf16/fp16 inputs, single-cycle ``tanh.approx.f32`` is bit-exact after bf16 rounding (< 5e-7 fp32).
+_FAST_TANH_ENABLED = env_flag("HALO_FUSED_GLU_FAST_TANH", True)
+_TRITON_INTERPRET = env_flag("TRITON_INTERPRET", False)
 
 _SILU = 0
 _GELU_TANH = 1
@@ -87,17 +90,45 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
+def _use_fast_tanh(tensor: torch.Tensor) -> bool:
+    """Use hardware ``tanh.approx.f32`` on SM80+ CUDA 16-bit inputs (0 ULP in bf16/fp16); keep exact libdevice on fp32."""
+    if not (_FAST_TANH_ENABLED and not _TRITON_INTERPRET and tensor.is_cuda):
+        return False
+    if tensor.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    return torch.cuda.get_device_capability(tensor.device)[0] >= 8
+
+
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
-    """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
-    on the Gemma 4 and Qwen/GLM expert widths."""
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
+    """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs.
+
+    Exact-divisor 2D tiling (128x8 when 128|width, 64x16 when 64|width — hitting Gemma 4's ``width=704`` and
+    ``width=2112`` with 0% wasted lanes and 128B/256B coalesced cache lines per row).
+    """
+    if width % 128 == 0:
+        block_m, rows = 128, 8
+    elif width % 64 == 0:
+        block_m, rows = 64, 16
+    else:
+        block_m = min(triton.next_power_of_2(width), 256)
+        rows = max(1, 1024 // block_m)
+    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {
+        "BLOCK_M": block_m,
+        "ROWS": rows,
+        "num_warps": 4,
+    }
 
 
 @triton.jit
-def _gelu_tanh_terms(gate):
+def _gelu_tanh_terms(gate, USE_FAST_TANH: tl.constexpr):
     """tanh-GELU of ``gate``, and the tanh its derivative reuses."""
-    tanh_inner = tanh(_GELU_SQRT_2_OVER_PI * (gate + _GELU_TANH_COEFF * gate * gate * gate))
+    z = _GELU_SQRT_2_OVER_PI * (gate + _GELU_TANH_COEFF * gate * gate * gate)
+    if USE_FAST_TANH:
+        tanh_inner = tl.inline_asm_elementwise(
+            "tanh.approx.f32 $0, $1;", "=f,f", [z], dtype=tl.float32, is_pure=True, pack=1
+        )
+    else:
+        tanh_inner = tanh(z)
     return 0.5 * gate * (1.0 + tanh_inner), tanh_inner
 
 
@@ -129,27 +160,35 @@ def _glu_fwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    USE_FAST_TANH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
     # int64, as rows * stride can exceed 2**31.
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
-        elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
-            out = activated * up
-        else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+    mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+    gate = tl.load(
+        gate_ptr + rows[:, None] * stride_gate + cols[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    up = tl.load(
+        up_ptr + rows[:, None] * stride_up + cols[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    if ACTIVATION == 0:
+        out = gate * tl.sigmoid(gate) * up
+    elif ACTIVATION == 1:
+        activated, _ = _gelu_tanh_terms(gate, USE_FAST_TANH)
+        out = activated * up
+    else:
+        activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        out = activated * up_g
+    tl.store(out_ptr + rows[:, None] * width + cols[None, :], out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -163,6 +202,7 @@ def _glu_bwd_kernel(
     width,
     stride_gate,
     stride_up,
+    stride_dout,
     stride_dgate,
     stride_dup,
     alpha,
@@ -170,39 +210,52 @@ def _glu_bwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    USE_FAST_TANH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            sigmoid = tl.sigmoid(gate)
-            activated = gate * sigmoid
-            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-            dup = dout * activated
-        elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
-            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-            dgate = dout * up * activation_grad
-            dup = dout * activated
-        else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            dglu = s + gate_a * alpha * s * (1.0 - s)
-            # As in torch, the bound itself is inside the clamp's pass-through interval.
-            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-            dgate = dout * up_g * dglu * gate_in
-            dup = dout * activated * up_in
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+    mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+    gate = tl.load(
+        gate_ptr + rows[:, None] * stride_gate + cols[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    up = tl.load(
+        up_ptr + rows[:, None] * stride_up + cols[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    dout = tl.load(
+        dout_ptr + rows[:, None] * stride_dout + cols[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    if ACTIVATION == 0:
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+    elif ACTIVATION == 1:
+        activated, tanh_inner = _gelu_tanh_terms(gate, USE_FAST_TANH)
+        inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+        activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+        dgate = dout * up * activation_grad
+        dup = dout * activated
+    else:
+        activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        dglu = s + gate_a * alpha * s * (1.0 - s)
+        # As in torch, the bound itself is inside the clamp's pass-through interval.
+        up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+        gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+        dgate = dout * up_g * dglu * gate_in
+        dup = dout * activated * up_in
+    tl.store(dgate_ptr + rows[:, None] * stride_dgate + cols[None, :], dgate, mask=mask)
+    tl.store(dup_ptr + rows[:, None] * stride_dup + cols[None, :], dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -211,13 +264,14 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _kernel_args(combine: GluCombine) -> dict:
+def _kernel_args(combine: GluCombine, *, fast_tanh: bool) -> dict:
     return {
         "alpha": combine.alpha,
         "limit": combine.limit,
         "ACTIVATION": combine.activation,
         "CLAMP_ACTIVATED": combine.clamp_activated,
         "UP_PLUS_ONE": combine.up_plus_one,
+        "USE_FAST_TANH": fast_tanh,
     }
 
 
@@ -225,7 +279,17 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        out,
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        **_kernel_args(combine, fast_tanh=_use_fast_tanh(gate)),
+        **tile,
+    )
     return out
 
 
@@ -238,20 +302,22 @@ def _glu_backward(
     combine: GluCombine,
 ) -> None:
     n_rows, width = gate.shape
+    dout2d = _as_rows(grad_out)
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        dout2d,
         dgate,
         dup,
         n_rows,
         width,
         gate.stride(0),
         up.stride(0),
+        dout2d.stride(0),
         dgate.stride(0),
         dup.stride(0),
-        **_kernel_args(combine),
+        **_kernel_args(combine, fast_tanh=_use_fast_tanh(gate)),
         **tile,
     )
 

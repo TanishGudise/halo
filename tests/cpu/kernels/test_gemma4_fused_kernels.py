@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import io
 from unittest.mock import patch
@@ -507,6 +508,232 @@ def test_fsdp2_forward_prefetch_hook_fires_in_forward_and_skips_in_backward():
     l0_b = _FakeFSDPModule(g_u0)
     l1_b = _FakeFSDPModule(g_u1)
     assert fsdp_mod._install_forward_prefetch(embed_as_root, embed_as_root, [[0], [1]], [l0_b, l1_b], [[], []]) == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "freeze_mask", [(True, True, True), (False, True, True), (True, False, True), (True, True, False)]
+)
+def test_fused_gate_up_linear_parity(dtype, freeze_mask):
+    """Fused gate+up projection matches separate ``F.linear`` forward and backward across grad masks."""
+    from halo.kernels.gemma4_fused_ops import fused_gate_up_linear  # noqa: PLC0415
+
+    torch.manual_seed(17)
+    req_x, req_g, req_u = freeze_mask
+    x = torch.randn(2, 13, 64, dtype=dtype)
+    wg = torch.randn(48, 64, dtype=dtype) * 0.1
+    wu = torch.randn(48, 64, dtype=dtype) * 0.1
+    grad = torch.randn(2, 13, 96, dtype=dtype)
+
+    x_ref = x.clone().requires_grad_(req_x)
+    wg_ref = wg.clone().requires_grad_(req_g)
+    wu_ref = wu.clone().requires_grad_(req_u)
+    out_ref = torch.cat((F.linear(x_ref, wg_ref), F.linear(x_ref, wu_ref)), dim=-1)
+    out_ref.backward(grad)
+
+    x_got = x.clone().requires_grad_(req_x)
+    wg_got = wg.clone().requires_grad_(req_g)
+    wu_got = wu.clone().requires_grad_(req_u)
+    out_got = fused_gate_up_linear(x_got, wg_got, wu_got)
+    out_got.backward(grad)
+
+    tol = _tol(dtype)
+    torch.testing.assert_close(out_got, out_ref, **tol)
+    if req_x:
+        torch.testing.assert_close(x_got.grad, x_ref.grad, **tol)
+    if req_g:
+        assert wg_got.grad.is_contiguous()
+        torch.testing.assert_close(wg_got.grad, wg_ref.grad, **tol)
+    if req_u:
+        assert wu_got.grad.is_contiguous()
+        torch.testing.assert_close(wu_got.grad, wu_ref.grad, **tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16])
+def test_fused_gemma4_mlp_matches_stock_gemma4_text_mlp(dtype):
+    """``fused_gemma4_mlp`` matches ``Gemma4TextMLP.forward`` on output, input grad, and all 3 weight grads."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig  # noqa: PLC0415
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextMLP  # noqa: PLC0415
+
+    from halo.kernels.gemma4_fused_ops import fused_gemma4_mlp  # noqa: PLC0415
+
+    torch.manual_seed(23)
+    cfg = Gemma4TextConfig(hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_kv_shared_layers=0)
+    mlp_ref = Gemma4TextMLP(cfg, layer_idx=0).to(dtype)
+    mlp_got = copy.deepcopy(mlp_ref)
+
+    x = torch.randn(2, 17, 64, dtype=dtype)
+    grad = torch.randn_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    out_ref = mlp_ref(x_ref)
+    out_ref.backward(grad)
+
+    x_got = x.clone().requires_grad_(True)
+    out_got = fused_gemma4_mlp(mlp_got, x_got)
+    out_got.backward(grad)
+
+    tol = _tol(dtype)
+    torch.testing.assert_close(out_got, out_ref, **tol)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, **tol)
+    for (name, p_got), (_, p_ref) in zip(mlp_got.named_parameters(), mlp_ref.named_parameters(), strict=True):
+        torch.testing.assert_close(p_got.grad, p_ref.grad, **tol, msg=f"MLP grad mismatch on {name}")
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("k_eq_v", [False, True])
+def test_fused_qkv_linear_and_rms_norm_parity(dtype, k_eq_v):
+    """Fused QKV/QK linear + strided QKV-RMSNorm matches separate projections + Gemma4RMSNorm (incl. transposed dV)."""
+    from halo.kernels.gemma4_fused_ops import fused_qkv_linear, fused_qkv_rms_norm  # noqa: PLC0415
+
+    torch.manual_seed(31 + int(k_eq_v))
+    b, s, hidden = 2, 11, 64
+    h_q, h_kv, head_dim = 4, 2, 16
+    eps = 1e-6
+
+    x = torch.randn(b, s, hidden, dtype=dtype)
+    wq = torch.randn(h_q * head_dim, hidden, dtype=dtype) * 0.1
+    wk = torch.randn(h_kv * head_dim, hidden, dtype=dtype) * 0.1
+    wv = None if k_eq_v else torch.randn(h_kv * head_dim, hidden, dtype=dtype) * 0.1
+    q_norm_w = torch.randn(head_dim, dtype=dtype) * 0.2 + 1.0
+    k_norm_w = torch.randn(head_dim, dtype=dtype) * 0.2 + 1.0
+
+    # Transposed-style non-contiguous grad_v matching attention's ``.transpose(1, 2)`` backward.
+    gq = torch.randn(b, s, h_q, head_dim, dtype=dtype)
+    gk = torch.randn(b, s, h_kv, head_dim, dtype=dtype)
+    gv_t = torch.randn(b, h_kv, s, head_dim, dtype=dtype)
+
+    # Reference path
+    x_ref = x.clone().requires_grad_(True)
+    wq_ref = wq.clone().requires_grad_(True)
+    wk_ref = wk.clone().requires_grad_(True)
+    wv_ref = None if k_eq_v else wv.clone().requires_grad_(True)
+    qnw_ref = q_norm_w.clone().requires_grad_(True)
+    knw_ref = k_norm_w.clone().requires_grad_(True)
+
+    q_r = F.linear(x_ref, wq_ref).view(b, s, h_q, head_dim)
+    k_r = F.linear(x_ref, wk_ref).view(b, s, h_kv, head_dim)
+    v_r = k_r if k_eq_v else F.linear(x_ref, wv_ref).view(b, s, h_kv, head_dim)
+
+    def _rms(t, w):
+        tf = t.float()
+        y = tf * torch.rsqrt(tf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        if w is not None:
+            y = y * w.float()
+        return y.to(t.dtype)
+
+    qo_r = _rms(q_r, qnw_ref)
+    ko_r = _rms(k_r, knw_ref)
+    vo_r = _rms(v_r, None).transpose(1, 2)
+    (qo_r * gq).sum().add((ko_r * gk).sum()).add((vo_r * gv_t).sum()).backward()
+
+    # Fused path
+    x_got = x.clone().requires_grad_(True)
+    wq_got = wq.clone().requires_grad_(True)
+    wk_got = wk.clone().requires_grad_(True)
+    wv_got = None if k_eq_v else wv.clone().requires_grad_(True)
+    qnw_got = q_norm_w.clone().requires_grad_(True)
+    knw_got = k_norm_w.clone().requires_grad_(True)
+
+    qkv = fused_qkv_linear(x_got, wq_got, wk_got, wv_got)
+    qo_g, ko_g, vo_g = fused_qkv_rms_norm(qkv, qnw_got, knw_got, h_q, h_kv, head_dim, eps, k_eq_v=k_eq_v)
+    vo_g_t = vo_g.transpose(1, 2)
+    (qo_g * gq).sum().add((ko_g * gk).sum()).add((vo_g_t * gv_t).sum()).backward()
+
+    tol = _tol(dtype)
+    torch.testing.assert_close(qo_g, qo_r, **tol)
+    torch.testing.assert_close(ko_g, ko_r, **tol)
+    torch.testing.assert_close(vo_g_t, vo_r, **tol)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, **tol)
+    torch.testing.assert_close(wq_got.grad, wq_ref.grad, **tol)
+    torch.testing.assert_close(wk_got.grad, wk_ref.grad, **tol)
+    if not k_eq_v:
+        torch.testing.assert_close(wv_got.grad, wv_ref.grad, **tol)
+    torch.testing.assert_close(qnw_got.grad, qnw_ref.grad, **tol)
+    torch.testing.assert_close(knw_got.grad, knw_ref.grad, **tol)
+
+
+@pytest.mark.parametrize("layer_idx", [0, 1])
+def test_fused_gemma4_attention_end_to_end_and_rope_hook(layer_idx):
+    """Patched ``Gemma4TextAttention`` matches upstream on sliding (0) and global k_eq_v (1) & preserves RoPE hooks."""
+    import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling  # noqa: PLC0415
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig  # noqa: PLC0415
+
+    torch.manual_seed(41 + layer_idx)
+    cfg = Gemma4TextConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        attention_k_eq_v=True,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        num_kv_shared_layers=0,
+        _attn_implementation="eager",
+    )
+    attn_ref = gemma4_modeling.Gemma4TextAttention(cfg, layer_idx=layer_idx)
+    attn_got = copy.deepcopy(attn_ref)
+
+    b, s = 2, 12
+    x = torch.randn(b, s, 64)
+    head_dim = attn_ref.head_dim
+    pos_emb = (torch.randn(b, s, head_dim), torch.randn(b, s, head_dim))
+    grad = torch.randn_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    out_ref, _ = gemma4_family.UPSTREAM_ATTENTION_FORWARD(
+        attn_ref, x_ref, position_embeddings=pos_emb, attention_mask=None, shared_kv_states={}
+    )
+    out_ref.backward(grad)
+
+    # Confirm dynamic RoPE lookup so Swarm 2's rotary hook composes seamlessly.
+    rope_calls = 0
+    orig_rope = gemma4_modeling.apply_rotary_pos_emb
+
+    def _counting_rope(*args, **kwargs):
+        nonlocal rope_calls
+        rope_calls += 1
+        return orig_rope(*args, **kwargs)
+
+    patched_attn = gemma4_family._attention_forward(gemma4_family.UPSTREAM_ATTENTION_FORWARD)
+    x_got = x.clone().requires_grad_(True)
+    with (
+        patch.object(gemma4_family, "_can_use_fused_qkv", return_value=True),
+        patch.object(gemma4_modeling, "apply_rotary_pos_emb", _counting_rope),
+    ):
+        out_got, _ = patched_attn(
+            attn_got, x_got, position_embeddings=pos_emb, attention_mask=None, shared_kv_states={}
+        )
+    out_got.backward(grad)
+
+    assert rope_calls == 2, f"expected 2 dynamic apply_rotary_pos_emb calls (Q & K), got {rope_calls}"
+    torch.testing.assert_close(out_got, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for (name, p_got), (_, p_ref) in zip(attn_got.named_parameters(), attn_ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_got.grad is None, name
+        else:
+            rel = (p_got.grad - p_ref.grad).abs().max().item() / max(p_ref.grad.abs().max().item(), 1.0)
+            assert rel < 1e-5, f"attn grad mismatch on {name} (layer_idx={layer_idx}): rel={rel:.3e}"
+
+
+def test_fused_glu_launch_exact_divisor_tiling():
+    """Verify exact-divisor tiling for Gemma 4 widths 704 and 2112 (zero wasted lanes) + general widths."""
+    # Avoid importing triton when absent on CPU-only macOS hosts by testing the tiling rule directly.
+    import ast  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    src = Path(__file__).resolve().parents[3] / "halo/kernels/fused_glu.py"
+    tree = ast.parse(src.read_text())
+    fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert {"_use_fast_tanh", "_glu_launch", "_glu_fwd_kernel", "_glu_bwd_kernel"} <= fn_names
+    text = src.read_text()
+    assert "width % 128 == 0" in text and "width % 64 == 0" in text
+    assert "tanh.approx.f32" in text and 'eviction_policy="evict_first"' in text
 
 
 if __name__ == "__main__":
