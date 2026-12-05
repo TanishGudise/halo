@@ -13,6 +13,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.causal_score_tiles import block_softmax, key_grad_tiles, query_grad_scores
+from halo.kernels.cudnn_wide_attention import cudnn_causal_forward
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -36,8 +38,8 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer saves no scores and recomputes them per query block.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
-# Live per score of one query block in the chunked backward: the fp32 probabilities and score gradients, and their
-# 16-bit copies for the GEMMs.
+# Live per score of one block in the chunked backward: the fp32 logits and probability gradients, and the 16-bit
+# probabilities and logit gradients for the GEMMs.
 _CHUNK_BYTES_PER_SCORE = 12
 # The fewest query positions a chunked block takes: at most one 16-bit GEMM tile of keys ever goes masked.
 _MIN_CHUNK_QUERIES = 128
@@ -306,98 +308,107 @@ def _ungrouped_rows(rows: torch.Tensor, batch: int, heads: int, seq: int) -> tor
     return rows.view(batch, kv_heads, seq, group, dim).transpose(1, 2).reshape(batch, seq, heads, dim)
 
 
-def _causal_block_scores(
-    q_rows: torch.Tensor, k_rows: torch.Tensor, start: int, end: int, group: int, scaling: float
-) -> torch.Tensor:
-    """The fp32 (or fp64) scaled logits of query positions ``[start, end)`` against keys ``[0, end)``, the keys past
-    each query at the dtype minimum, as :func:`_matmul_global_attention` masks them."""
-    scores = bmm_fp32(q_rows[:, start * group : end * group], k_rows[:, :end].transpose(1, 2))
-    if scaling != 1.0:
-        scores.mul_(scaling)
-    size = end - start
-    future = torch.ones(size, size, dtype=torch.bool, device=scores.device).triu(1).repeat_interleave(group, 0)
-    scores[:, :, start:end].masked_fill_(future, torch.finfo(scores.dtype).min)
-    return scores
-
-
 class _ChunkedCausalAttention(torch.autograd.Function):
-    """Causal attention over ``[B * KV, S * G, D]`` rows in blocks of query positions, each against the keys up to its
-    last position, with the softmax over a block's full key rows in fp32. Forward saves its inputs, its output at fp32
-    and each row's logsumexp; backward recomputes a block's probabilities from them, so no ``[S, S]`` score plane is
-    kept."""
+    """Causal attention of ``[B, H, S, D]`` queries over ``[B, KV, S, D]`` keys and values with no ``[S, S]`` score
+    plane kept. The forward runs on cuDNN's fused kernel where it serves this head (:func:`cudnn_causal_forward`),
+    else per block of query positions on cuBLAS GEMMs around a fused softmax; either saves only the inputs and each
+    row's logsumexp. The backward makes two passes of cuBLAS GEMMs around fused score-tile kernels
+    (``halo.kernels.causal_score_tiles``): per block of query positions, dQ and the softmax row term sum_j p * dp,
+    exact since a block holds its rows' every key; then per block of key positions, dK and dV each as one GEMM over
+    every later row, so no block accumulates into another's gradient."""
 
     @staticmethod
-    def forward(ctx, q_rows, k_rows, v_rows, group: int, block: int, scaling: float):
-        seq, wide = k_rows.shape[1], wide_dtype(q_rows.dtype)
-        # At fp32 for backward's dO . O: the 16-bit output's rounding would move every row's softmax term.
-        out_wide = q_rows.new_empty(q_rows.shape, dtype=wide)
-        logsumexp = q_rows.new_empty(q_rows.shape[:2], dtype=wide)
-        for start in range(0, seq, block):
-            end = min(start + block, seq)
-            scores = _causal_block_scores(q_rows, k_rows, start, end, group, scaling)
-            rows = slice(start * group, end * group)
-            logsumexp[:, rows] = torch.logsumexp(scores, dim=-1)
-            probabilities = scores.sub_(logsumexp[:, rows, None]).exp_().to(v_rows.dtype)
-            out_wide[:, rows] = bmm_fp32(probabilities, v_rows[:, :end])
+    def forward(ctx, query, key, value, block: int, scaling: float):
+        batch, heads, seq, _ = query.shape
+        kv_heads = key.shape[1]
+        group = heads // kv_heads
+        fused = cudnn_causal_forward(query, key, value, scaling)
+        if fused is not None:
+            out, stats = fused
+            logsumexp = stats.view(batch, kv_heads, group, seq).transpose(2, 3).reshape(batch * kv_heads, seq * group)
+        else:
+            q_rows = _grouped_rows(query, kv_heads)
+            k_rows, v_rows = _kv_rows(key), _kv_rows(value)
+            out_rows = torch.empty_like(q_rows)
+            logsumexp = q_rows.new_empty(q_rows.shape[:2], dtype=wide_dtype(q_rows.dtype))
+            for start in range(0, seq, block):
+                end = min(start + block, seq)
+                rows = slice(start * group, end * group)
+                scores = bmm_fp32(q_rows[:, rows], k_rows[:, :end].transpose(1, 2))
+                probabilities = block_softmax(scores, logsumexp, start * group, group, scaling, v_rows.dtype)
+                del scores
+                out_rows[:, rows] = torch.bmm(probabilities, v_rows[:, :end])
+            out = _ungrouped_rows(out_rows, batch, heads, seq)
         if any(ctx.needs_input_grad[:3]):
-            ctx.save_for_backward(q_rows, k_rows, v_rows, out_wide, logsumexp)
-            ctx.group, ctx.block, ctx.scaling = group, block, scaling
-        return out_wide.to(q_rows.dtype)
+            ctx.save_for_backward(query, key, value, logsumexp)
+            ctx.block, ctx.scaling = block, scaling
+        return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        q_rows, k_rows, v_rows, out_wide, logsumexp = ctx.saved_tensors
-        group, block, scaling = ctx.group, ctx.block, ctx.scaling
-        grad_out = grad_out.to(v_rows.dtype).contiguous()
-        seq, wide = k_rows.shape[1], logsumexp.dtype
-        # Softmax's backward subtracts each row's sum(p * dp), which is dO . O: one [rows] vector for every block, as
-        # flash attention's backward takes it, in place of a per-block reduction over the score plane.
-        row_dot = (grad_out.to(wide) * out_wide).sum(dim=-1, keepdim=True)
+        query, key, value, logsumexp = ctx.saved_tensors
+        block, scaling = ctx.block, ctx.scaling
+        batch, heads, seq, dim = query.shape
+        kv_heads = key.shape[1]
+        group = heads // kv_heads
+        q_rows = _grouped_rows(query, kv_heads)
+        k_rows, v_rows = _kv_rows(key), _kv_rows(value)
+        dtype = q_rows.dtype
+        grad_rows = (
+            grad_out.to(dtype)
+            .reshape(batch, seq, kv_heads, group, dim)
+            .transpose(1, 2)
+            .reshape(batch * kv_heads, seq * group, dim)
+        )
+        row_dot = torch.empty_like(logsumexp)
         grad_q = torch.empty_like(q_rows)
-        # Summed over every query block, so kept wide until the end. CUDA's fp32-output baddbmm adds each product
-        # separately (24.5 of 63.9 ms at 16,384 tokens on a B300), contiguous target or not; one call per block keeps
-        # that to two adds, where one per batch entry would multiply the launches on a large batch.
-        grad_k = k_rows.new_zeros(k_rows.shape, dtype=wide)
-        grad_v = v_rows.new_zeros(v_rows.shape, dtype=wide)
         for start in range(0, seq, block):
             end = min(start + block, seq)
             rows = slice(start * group, end * group)
-            probabilities = _causal_block_scores(q_rows, k_rows, start, end, group, scaling)
-            probabilities.sub_(logsumexp[:, rows, None]).exp_()
-            bmm_fp32(probabilities.to(v_rows.dtype).transpose(1, 2), grad_out[:, rows], out=grad_v[:, :end])
-            # p * (dp - dO . O), then the logit scale.
-            grad_scores = bmm_fp32(grad_out[:, rows], v_rows[:, :end].transpose(1, 2))
-            grad_scores.sub_(row_dot[:, rows]).mul_(probabilities)
-            if scaling != 1.0:
-                grad_scores.mul_(scaling)
-            del probabilities
-            grad_scores = grad_scores.to(q_rows.dtype)
+            scores = bmm_fp32(q_rows[:, rows], k_rows[:, :end].transpose(1, 2))
+            grad_probabilities = bmm_fp32(grad_rows[:, rows], v_rows[:, :end].transpose(1, 2))
+            grad_scores = query_grad_scores(
+                scores, grad_probabilities, logsumexp, row_dot, start * group, group, scaling, dtype
+            )
+            del scores, grad_probabilities
             grad_q[:, rows] = torch.bmm(grad_scores, k_rows[:, :end])
-            bmm_fp32(grad_scores.transpose(1, 2), q_rows[:, rows], out=grad_k[:, :end])
-        return grad_q, grad_k.to(k_rows.dtype), grad_v.to(v_rows.dtype), None, None, None
+            del grad_scores
+        grad_k, grad_v = torch.empty_like(k_rows), torch.empty_like(v_rows)
+        for start in range(0, seq, block):
+            end = min(start + block, seq)
+            first_row = start * group
+            scores_t = bmm_fp32(k_rows[:, start:end], q_rows[:, first_row:].transpose(1, 2))
+            grad_probabilities_t = bmm_fp32(v_rows[:, start:end], grad_rows[:, first_row:].transpose(1, 2))
+            probabilities_t, grad_scores_t = key_grad_tiles(
+                scores_t, grad_probabilities_t, logsumexp, row_dot, start, first_row, group, scaling, dtype
+            )
+            del scores_t, grad_probabilities_t
+            grad_v[:, start:end] = torch.bmm(probabilities_t, grad_rows[:, first_row:])
+            grad_k[:, start:end] = torch.bmm(grad_scores_t, q_rows[:, first_row:])
+            del probabilities_t, grad_scores_t
+        grad_query = _ungrouped_rows(grad_q, batch, heads, seq).transpose(1, 2)
+        grad_key = grad_k.view(batch, kv_heads, seq, dim)
+        grad_value = grad_v.view(batch, kv_heads, seq, dim)
+        return grad_query, grad_key, grad_value, None, None
+
+
+def _kv_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """``[B, KV, S, D]`` as ``[B * KV, S, D]``."""
+    return tensor.reshape(tensor.shape[0] * tensor.shape[1], tensor.shape[2], tensor.shape[3])
 
 
 def _chunked_global_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float, block: int | None = None
 ) -> torch.Tensor:
     """Unmasked causal attention, queries and keys of one length, for a global layer whose scores the budget cannot
-    keep: the matmul path's fp32 logits and softmax per block of query positions, blocks wholly past a query never
-    computed. The KV heads are shared per query group, never repeated. Returns ``[B, S, H, D]``."""
+    keep: fp32 logits and softmax per block of positions, blocks wholly past a query never computed, the KV heads
+    shared per query group and never repeated (:class:`_ChunkedCausalAttention`). Returns ``[B, S, H, D]``."""
     batch, heads, seq, _ = query.shape
-    kv_heads = key.shape[1]
     query, key, value = to_autocast_dtype(query, key, value)
     if block is None:
         block = chunk_queries(batch, heads, seq)
     with torch.autocast(query.device.type, enabled=False):
-        out = _ChunkedCausalAttention.apply(
-            _grouped_rows(query, kv_heads),
-            key.reshape(batch * kv_heads, seq, key.shape[-1]),
-            value.reshape(batch * kv_heads, seq, value.shape[-1]),
-            heads // kv_heads,
-            block,
-            scaling,
-        )
-    return _ungrouped_rows(out, batch, heads, seq)
+        return _ChunkedCausalAttention.apply(query, key, value, block, scaling)
 
 
 def _chunked_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None, causal: bool) -> bool:
