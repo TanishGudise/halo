@@ -51,6 +51,10 @@ ETP only shards the expert FFN weights (gate/up/down), leaving attention untouch
 
 `finalize_loaded_model()` (`halo/model_loading/finalization.py`), run by every load path, restores two buffers that meta-device init drops. A `_NON_PERSISTENT_FIXERS` fixer (`halo/model_loading/buffer_repair.py`) restores `embed_scale`, the `sqrt(hidden_dim)` scaled-word-embedding factor, from the `scalar_embed_scale` the embedding keeps beside it. The `_ROTARY_FIXERS` chain recomputes the per-layer-type RoPE `inv_freq` buffers, `full_attention_inv_freq` and `sliding_attention_inv_freq`, in FP32.
 
+## Rotary
+
+Gemma 4's `apply_rotary_pos_emb` takes one tensor at a time, which Liger's `(q, k, cos, sin)` kernel cannot replace, so upstream Liger leaves it eager: five kernels forward and about nine backward per call, twice a layer, some 840 launches a step on 26B-A4B. `apply_family_patches` (`halo/model_loading/model_preparation.py`) points it at `halo/kernels/rotate_half_rotary.py`, one Triton launch forward and one backward per call on CUDA. Each product and the sum round to the input dtype where the eager expression rounds, so bf16 training is bit for bit the eager one (`tests/cpu/kernels/test_rotate_half_rotary.py`, under Triton's interpreter, down to a tiny model's loss and gradients). The global layers' proportional rotary needs no case of its own: their `cos`/`sin` carry `cos = 1`, `sin = 0` on the unrotated tail. `HALO_FUSED_ROTARY=0` keeps the eager rotary.
+
 ## Export
 
 An exported `config.json` states the full-attention layers' geometry as transformers 5.24's

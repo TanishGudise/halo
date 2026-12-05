@@ -19,6 +19,7 @@ from transformers.models.auto.modeling_auto import (
 
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
+from halo.kernels.rotate_half_rotary import install_gemma4_fused_rotary
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
@@ -215,6 +216,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
+    # Else Gemma 4's single-tensor rotary runs eager, five kernels forward and about nine backward per call, twice a
+    # layer: some 840 launches a step on 26B-A4B, which Liger's two-tensor kernel cannot take over.
+    if model_type_matches(model_config, "gemma4"):
+        install_gemma4_fused_rotary()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
