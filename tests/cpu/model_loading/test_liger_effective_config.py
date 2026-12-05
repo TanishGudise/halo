@@ -35,7 +35,12 @@ from tests.common.liger_appliers import liger_applier
 from tests.common.prefix_lm import tiny_paligemma_config, tiny_paligemma_processor
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
 
-_PRE_LOAD_STAMPS = (dispatch.LIGER_APPLIED_CONFIG_ATTR, dispatch.LIGER_CP_FUSED_LOSS_ATTR, RESOLVED_SINKS_RESET_ATTR)
+_PRE_LOAD_STAMPS = (
+    dispatch.LIGER_APPLIED_CONFIG_ATTR,
+    dispatch.LIGER_REQUESTED_FLAGS_ATTR,
+    dispatch.LIGER_CP_FUSED_LOSS_ATTR,
+    RESOLVED_SINKS_RESET_ATTR,
+)
 
 
 class _RecordingApplier:
@@ -415,6 +420,18 @@ def test_no_cp_leaves_no_fused_loss_stamp(monkeypatch):
     config = _zaya_like_config()
     dispatch.apply_liger_kernel(config, {"fused_linear_cross_entropy": True}, cp_size=1)
     assert not hasattr(config, dispatch.LIGER_CP_FUSED_LOSS_ATTR)
+
+
+def test_the_requested_flags_are_stamped_apart_from_the_defaults(monkeypatch):
+    """``warn_if_flce_unreachable`` reads them: Zaya applies FLCE by default, which is not a request."""
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "zaya", _RecordingApplier())
+    config = _zaya_like_config()
+    dispatch.apply_liger_kernel(config, {})
+    assert getattr(config, dispatch.LIGER_REQUESTED_FLAGS_ATTR) == ()
+    assert not dispatch.fused_loss_requested(config)
+    dispatch.apply_liger_kernel(config, {"fused_linear_cross_entropy": True, "rope": False})
+    assert getattr(config, dispatch.LIGER_REQUESTED_FLAGS_ATTR) == ("fused_linear_cross_entropy",)
+    assert dispatch.fused_loss_requested(config)
 
 
 def _is_stamp(key: str) -> bool:

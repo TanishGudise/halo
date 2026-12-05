@@ -16,14 +16,15 @@ from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 _LOGGER_NAME = "halo.model_loading.liger.dispatch"
 
 
-def _config(applied):
+def _config(applied, requested=("fused_linear_cross_entropy",)):
     config = SimpleNamespace()
     if applied is not None:
         config._halo_liger_applied_config = applied
+        config._halo_liger_requested_flags = requested
     return config
 
 
-def test_warns_when_flce_applied(caplog):
+def test_warns_when_requested_flce_is_applied(caplog):
     with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
         warn_if_flce_unreachable(_config({"fused_linear_cross_entropy": True}), "OfflineGRPOTrainer")
     assert any("unreachable on OfflineGRPOTrainer" in r.message for r in caplog.records)
@@ -38,6 +39,15 @@ def test_silent_when_flce_not_applied(caplog, applied):
     # matters.
     with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
         warn_if_flce_unreachable(_config(applied), "DistributedOnlineGRPOTrainer")
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("requested", [(), ("cross_entropy",), None], ids=str)
+def test_silent_when_flce_is_the_familys_default(caplog, requested):
+    # Gemma 4's wrapper and the large-vocabulary families apply FLCE unasked; without labels their forward returns the
+    # logits the unpatched head does, so every GRPO run on them would warn about nothing the run set.
+    with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        warn_if_flce_unreachable(_config({"fused_linear_cross_entropy": True}, requested), "OfflineGRPOTrainer")
     assert not caplog.records
 
 

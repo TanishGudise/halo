@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 # The effective Liger config the classes were patched with, stamped run-scoped on ``model.config`` for the
 # post-load TRL flag reconciliation to read back.
 LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
+# The flags the run's `liger_kernel_config` set true, stamped beside it: a default the toolkit chose is not a request.
+LIGER_REQUESTED_FLAGS_ATTR = "_halo_liger_requested_flags"
 # Under CP, whether the run resolves ``fused_linear_cross_entropy`` on for the family: the Ulysses wrapper, which
 # scores the loss outside the model's forward, then runs the fused kernel over its chunk itself.
 LIGER_CP_FUSED_LOSS_ATTR = "_halo_liger_cp_fused_loss"
@@ -76,6 +78,11 @@ def fused_loss_applied(model_config) -> bool:
     """Whether the classes were patched with ``fused_linear_cross_entropy`` on."""
     applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
     return bool(applied.get("fused_linear_cross_entropy"))
+
+
+def fused_loss_requested(model_config) -> bool:
+    """Whether the run's ``liger_kernel_config`` asked for ``fused_linear_cross_entropy``, not the family's default."""
+    return "fused_linear_cross_entropy" in (getattr(model_config, LIGER_REQUESTED_FLAGS_ATTR, None) or ())
 
 
 def _liger_model_types(model_config) -> tuple[str | None, str | None]:
@@ -245,9 +252,10 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
 
 
 def warn_if_flce_unreachable(model_config: AutoConfig, trainer_name: str) -> None:
-    """Warn when FLCE was applied but the trainer's loss passes no ``labels``; the patch site does not know the trainer
-    and re-applying would not unpatch the forward."""
-    if fused_loss_applied(model_config) and is_global_main_process():
+    """Warn when the run asked for FLCE but the trainer's loss passes no ``labels``; the patch site does not know the
+    trainer and re-applying would not unpatch the forward. A family's default FLCE stays silent: its forward without
+    labels returns the logits as the unpatched head does, and nothing the run set goes unserved."""
+    if fused_loss_applied(model_config) and fused_loss_requested(model_config) and is_global_main_process():
         logger.warning(
             f"Liger fused_linear_cross_entropy is applied but unreachable on {trainer_name}: its "
             f"loss runs outside the model's forward and never passes labels, so the fused path "
@@ -455,6 +463,7 @@ def apply_liger_kernel(
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
     applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
+    set_config_field_run_scoped(model_config, LIGER_REQUESTED_FLAGS_ATTR, tuple(sorted(requested)))
     return applied_config
 
 

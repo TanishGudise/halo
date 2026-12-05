@@ -269,6 +269,56 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
         assert got <= 1.5 * floor, f"{name}: matmul error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
 
 
+def test_unmasked_global_layers_past_the_budget_run_chunked():
+    """Past the budget (patched to 0) an unmasked row's global layers run chunked matmul attention, in blocks shorter
+    than the row, as close to fp64 as mem-efficient SDPA at Gemma 4's global shape and logit scale."""
+    seq, heads, kv_heads, dim = 1536, 16, 2, 512
+    group = heads // kv_heads
+    generator = torch.Generator(device="cuda").manual_seed(2)
+
+    def rms_normed(*shape):
+        x = torch.randn(*shape, device="cuda", generator=generator)
+        return (x * x.pow(2).mean(-1, keepdim=True).rsqrt()).bfloat16().requires_grad_()
+
+    q, k, v = rms_normed(2, heads, seq, dim), rms_normed(2, kv_heads, seq, dim), rms_normed(2, kv_heads, seq, dim)
+    grad = torch.randn(2, seq, heads, dim, device="cuda", generator=generator).bfloat16()
+    q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+    causal = torch.ones(seq, seq, dtype=torch.bool, device="cuda").tril()
+    scores = q64 @ k64.repeat_interleave(group, 1).transpose(-1, -2)
+    expected = torch.softmax(scores.masked_fill(~causal, float("-inf")), -1) @ v64.repeat_interleave(group, 1)
+    expected.transpose(1, 2).backward(grad.double())
+
+    def errors(out):
+        out.backward(grad)
+        errs = [fro_rel_err(out, expected.transpose(1, 2))]
+        errs += [fro_rel_err(t.grad, t64.grad) for t, t64 in ((q, q64), (k, k64), (v, v64))]
+        for t in (q, k, v):
+            t.grad = None
+        return errs
+
+    calls = []
+    chunked_path = _counting(sdpa_flex_sliding._ChunkedCausalAttention.apply, calls)
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(sdpa_flex_sliding._ChunkedCausalAttention, "apply", chunked_path),
+    ):
+        assert sdpa_flex_sliding.chunk_queries(2, heads, seq) < seq, "premise: more than one block"
+        chunked = errors(
+            sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
+            )[0]
+        )
+    assert calls == [1], "the call must take the chunked path"
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        sdpa = errors(
+            torch.nn.functional.scaled_dot_product_attention(
+                q, k.repeat_interleave(group, 1), v.repeat_interleave(group, 1), is_causal=True, scale=1.0
+            ).transpose(1, 2)
+        )
+    for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), chunked, sdpa, strict=True):
+        assert got <= 1.5 * floor, f"{name}: chunked error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
+
+
 def test_global_matmul_saves_the_budgeted_bytes():
     """``MATMUL_GLOBAL_BUDGET_BYTES`` is spent at ``_SAVED_BYTES_PER_SCORE`` per score: any other score-sized save,
     such as the fp32 logits, would let a layer the budget admits hold more than it."""
@@ -702,6 +752,11 @@ def run(ctx) -> dict:
     record_check(checks, "global_layers_leave_matmul_past_the_budget", test_global_layers_leave_matmul_past_the_budget)
     record_check(checks, "global_logits_stay_fp32_at_gemma4_scale", test_global_logits_stay_fp32_at_gemma4_scale)
     record_check(checks, "global_matmul_saves_the_budgeted_bytes", test_global_matmul_saves_the_budgeted_bytes)
+    record_check(
+        checks,
+        "unmasked_global_layers_past_the_budget_run_chunked",
+        test_unmasked_global_layers_past_the_budget_run_chunked,
+    )
     record_check(
         checks, "global_layers_without_a_mask_attend_as_sdpa", test_global_layers_without_a_mask_attend_as_sdpa
     )

@@ -141,6 +141,11 @@ in fp32 for the loss, 2 MiB a token, 32 GiB at 16,384 tokens. The fused loss run
 (`fused_loss_chunk_rows`, through Liger's `chunk_mem_const`), a 2 GiB transient plane; Liger's own chunking cuts any
 length into 47 to 94 chunks (vocab / hidden is 93; 64 chunks at 16,384 tokens), each a pass over the 1.4 GiB head.
 
+A forward with no labels (DPO, GRPO, eval logits) takes the unfused path and returns the head's logits bit for bit.
+A policy-gradient trainer warns that FLCE is unreachable (`warn_if_flce_unreachable`) only when the run's
+`liger_kernel_config` set `fused_linear_cross_entropy` itself (`fused_loss_requested`, from the flags stamped at load):
+a family's default FLCE, as on Gemma 4's wrapper, leaves nothing the run set unserved.
+
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
 (`text_only_model: true`, as `qwen4_exp` does): `AutoModelForCausalLM` then builds the text tower's `*ForCausalLM`
