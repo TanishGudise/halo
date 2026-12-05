@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 
 from halo.checkpoint.writing import StreamingShardWriter
-from halo.distributed import rank_uniform_env
+from halo.distributed import host_sync, rank_uniform_env
 from halo.distributed.expert_parallel.deepep import settings as settings_mod
 from halo.model_loading.parallel import loader as model_loading
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV
@@ -97,6 +97,15 @@ def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
         monkeypatch.setenv("HALO_WEIGHT_SYNC_PARITY_PROBE", mode)
         per_rank.append(rank_uniform_env.rank_uniform_settings())
     assert divergent_settings(per_rank) == {"HALO_WEIGHT_SYNC_PARITY_PROBE": ["off", "warn"]}
+
+
+def test_ranks_on_different_tail_sync_paths_are_refused(monkeypatch):
+    """One rank agreeing grad presence over the gloo mirror and another over NCCL run different collectives."""
+    per_rank = []
+    for cached in (True, False):
+        monkeypatch.setattr(host_sync, "CACHED_TAIL_SYNC", cached)
+        per_rank.append(rank_uniform_env.rank_uniform_settings())
+    assert divergent_settings(per_rank) == {"HALO_CACHED_TAIL_SYNC": ["False", "True"]}
 
 
 def _count_joins(monkeypatch) -> list:

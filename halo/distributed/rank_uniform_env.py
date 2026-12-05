@@ -9,6 +9,7 @@ from halo.checkpoint.writing import (
     validate_checkpoint_write_threads,
     validate_checkpoint_writers_per_node,
 )
+from halo.distributed import host_sync
 from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
@@ -49,6 +50,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "EP_DISABLE_GIN": os.environ.get("EP_DISABLE_GIN", "").strip() or None,
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
+        # Gloo on one rank and NCCL on its peers: the grad-presence agreement runs on different groups and hangs.
+        "HALO_CACHED_TAIL_SYNC": host_sync.CACHED_TAIL_SYNC,
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
