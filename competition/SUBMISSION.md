@@ -38,7 +38,7 @@ There is no baseline or trained value for the track's eval, because no model was
 python -m pytest -q -p no:cacheprovider tests/cpu/rewards/test_whitecircle.py tests/cpu/bugfix_rl
 ```
 
-CPU only: 414 tests in about 5 minutes on our CPU build of the Halo image (not yet run on the public image). The screens need a GPU and run on Modal:
+CPU only: all 414 tests pass in about 6 minutes in the public Halo image (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`), run on an 8-CPU amd64 container on Modal with no GPU. The screens need a GPU and run on Modal:
 
 - the screen command and every amendment's result are in `bugfix_rl/PREREG.md` (A13 to A17);
 - per-task counts are in `bugfix_rl/eval/results/`;
