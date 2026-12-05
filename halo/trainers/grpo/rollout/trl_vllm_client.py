@@ -2,9 +2,13 @@
 TRL's own client imports vLLM, which the training image does not carry."""
 
 import logging
+import threading
+import time
+from functools import partial
 
 from halo.env import env_positive_float, nccl_timeout, watchdog_bounded_seconds
 from halo.weight_sync.clients.base import POST_TIMEOUT_S
+from halo.weight_sync.clients.server_calls import AsyncCall
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 
 logger = logging.getLogger(__name__)
@@ -57,7 +61,8 @@ class TrlVLLMClient(VLLMWeightSyncClient):
         """Over ``/v1/completions``, with the sampled token's logprob only."""
         if features is not None and any(feature is not None for feature in features):
             raise NotImplementedError(_TEXT_ONLY)
-        if not prompts:
+        prompt_list = list(prompts)
+        if not prompt_list:
             return {"prompt_ids": [], "completion_ids": [], "logprobs": [], "logprob_token_ids": []}
         # Every filter is stated, since the server fills an omitted one from generation_config.json; the route
         # fills token_logprobs only from logprobs 1, where GRPO asks for 0.
@@ -76,25 +81,55 @@ class TrlVLLMClient(VLLMWeightSyncClient):
         if structured_outputs_regex:
             sampling["structured_outputs"] = {"regex": structured_outputs_regex}
 
-        prompt_ids = self._prompt_ids(prompts)
-        # One batched, single-shot request: a session retry would re-queue a full generation server-side.
-        data = self.request(
-            "POST",
-            "/v1/completions",
-            retry=False,
-            timeout=self._generation_timeout,
-            json={"prompt": list(prompts), **sampling},
-        ).json()
-        return {"prompt_ids": prompt_ids, **self._parse_choices(data["choices"])}
+        deadline = time.monotonic() + self._generation_timeout
+        has_text_prompts = any(not isinstance(prompt, (list, tuple)) for prompt in prompt_list)
+        cancel = threading.Event()
+        tokenize_call: AsyncCall | None = (
+            AsyncCall(partial(self._prompt_ids, prompt_list, cancel=cancel), name="vLLM /tokenize")
+            if has_text_prompts
+            else None
+        )
+        waited = False
+        try:
+            # One batched, single-shot request: a session retry would re-queue a full generation server-side.
+            data = self.request(
+                "POST",
+                "/v1/completions",
+                retry=False,
+                timeout=self._generation_timeout,
+                json={"prompt": prompt_list, **sampling},
+            ).json()
+            parsed = self._parse_choices(data["choices"])
+            if tokenize_call is not None:
+                waited = True
+                tokenize_call.wait(max(0.0, deadline - time.monotonic()))
+                prompt_ids = tokenize_call.result
+            else:
+                prompt_ids = [list(prompt) for prompt in prompt_list]
+        finally:
+            cancel.set()
+            if tokenize_call is not None and not waited and tokenize_call.is_alive():
+                tokenize_call.join(min(POST_TIMEOUT_S, max(0.0, deadline - time.monotonic())))
+        return {"prompt_ids": prompt_ids, **parsed}
 
-    def _prompt_ids(self, prompts: list[str] | list[list[int]]) -> list[list[int]]:
-        prompt_ids = []
+    def _prompt_ids(
+        self, prompts: list[str] | list[list[int]], *, cancel: threading.Event | None = None
+    ) -> list[list[int]]:
+        """Tokenize string prompts via ``/tokenize`` in first-appearance order, deduplicating identical strings."""
+        cached: dict[str, list[int]] = {}
+        prompt_ids: list[list[int]] = []
         for prompt in prompts:
             if isinstance(prompt, (list, tuple)):
                 prompt_ids.append(list(prompt))
-            else:
+                continue
+            tokens = cached.get(prompt)
+            if tokens is None:
+                if cancel is not None and cancel.is_set():
+                    return prompt_ids
                 reply = self.request("POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": prompt})
-                prompt_ids.append(reply.json()["tokens"])
+                tokens = reply.json()["tokens"]
+                cached[prompt] = tokens
+            prompt_ids.append(list(tokens))
         return prompt_ids
 
     def _parse_choices(self, choices: list[dict]) -> dict[str, list]:

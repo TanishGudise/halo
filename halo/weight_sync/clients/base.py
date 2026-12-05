@@ -5,6 +5,7 @@ import atexit
 import logging
 import socket
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -27,6 +28,9 @@ from halo.weight_sync.transport.rendezvous import RendezvousListener, open_group
 from halo.weight_sync.update_stream import UpdateStream
 
 logger = logging.getLogger(__name__)
+
+# Reference to unpatched requests.request so tests monkeypatching requests.request still intercept single-shot calls.
+_STOCK_REQUESTS_REQUEST = requests.request
 
 # Per attempt; the calls that block on the engine have their own deadlines.
 POST_TIMEOUT_S = 60
@@ -246,6 +250,11 @@ class WeightSyncClientBase(UpdateStream, ABC):
         adapter = HTTPAdapter(max_retries=retry_policy)
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
+        # Persistent keep-alive pool with retries disabled for single-shot RPCs (avoids 5 TCP handshakes/sync).
+        self._single_shot_session = requests.Session()
+        single_shot_adapter = HTTPAdapter(max_retries=Retry(total=0, read=False))
+        self._single_shot_session.mount("http://", single_shot_adapter)
+        self._single_shot_session.mount("https://", single_shot_adapter)
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -269,6 +278,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         # The engine answered the open.
         self._update_session_confirmed = False
         self._transport: Any = None
+        # Unique token per live communicator formation; cleared on close/abort/unusable.
+        self._sync_session_id: str | None = None
         # The launch this client's group formed with, ``None`` when unread.
         self._group_instance: str | None = None
         # Set by a group that releases the engine's half of its group itself, beside the trainer's.
@@ -383,6 +394,11 @@ class WeightSyncClientBase(UpdateStream, ABC):
         try:
             if retry:
                 resp = self._session.request(method, url, timeout=timeout, **kwargs)
+            elif (
+                requests.request is _STOCK_REQUESTS_REQUEST
+                and (single_shot := getattr(self, "_single_shot_session", None)) is not None
+            ):
+                resp = single_shot.request(method, url, timeout=timeout, **kwargs)
             else:
                 resp = requests.request(method, url, timeout=timeout, **kwargs)
         except requests.exceptions.ConnectionError as e:
@@ -636,6 +652,14 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def adopt_transport(self, formed: AsyncCall) -> None:
         """Take the transport a finished local formation built."""
         self._transport = formed.result
+        self._sync_session_id = uuid.uuid4().hex
+
+    @property
+    def sync_session_id(self) -> str | None:
+        """Unique token for the current live weight-sync transport session, or ``None`` when closed or unusable."""
+        if self._unusable_reason is not None or self._transport is None:
+            return None
+        return getattr(self, "_sync_session_id", None)
 
     def discard_transport(self, formed: AsyncCall | None) -> None:
         """Release what a failed formation left, ``formed`` being its local half if it started. A transport already
@@ -646,6 +670,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             self._transport = formed.result
         self._release_transport(at_exit=False)
         self._transport = None
+        self._sync_session_id = None
         self._group_instance = None
         self._reset_transport_state()
 
@@ -689,6 +714,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         if self._transport is not None:
             self._release_transport(at_exit=at_exit)
             self._transport = None
+        self._sync_session_id = None
         self._reset_buffer_state()
         # Left registered, the hook pins every retired client and its resume POST until interpreter exit.
         atexit.unregister(self.close_communicator)
@@ -701,11 +727,14 @@ class WeightSyncClientBase(UpdateStream, ABC):
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
             self._transport = None
+        self._sync_session_id = None
         self._reset_buffer_state()
         atexit.unregister(self.close_communicator)
 
     def close_http_session(self) -> None:
         self._session.close()
+        if (single_shot := getattr(self, "_single_shot_session", None)) is not None:
+            single_shot.close()
 
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))

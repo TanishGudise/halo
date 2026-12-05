@@ -72,6 +72,9 @@ class UpdateStream(ABC):
 
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow the co-load groups to the members the pushed model's modules declare."""
+        if not self.CO_LOADED_PARAM_GROUPS:
+            self._co_load_groups = ()
+            return
         self._co_load_groups = declared_co_load_groups(self.CO_LOADED_PARAM_GROUPS, module_names)
 
     def buffer_param(self, name: str, snapshot: torch.Tensor) -> None:
@@ -82,6 +85,7 @@ class UpdateStream(ABC):
             # Re-recorded per param on the copy's own stream, so the newest record covers every copy before it.
             if self._snapshot_event is None:
                 self._snapshot_event = torch.cuda.Event()
+            self._snapshot_device = snapshot.device
             self._snapshot_event.record(torch.cuda.current_stream(snapshot.device))
 
     def drain_param_buffer(self) -> list[tuple[str, torch.Tensor]]:
@@ -95,14 +99,22 @@ class UpdateStream(ABC):
         if self._snapshot_event is not None:
             self._snapshot_event.synchronize()
 
+    def _order_snapshots_on_device(self) -> None:
+        """Order subsequent stream work after snapshot copies on the GPU without blocking the host."""
+        if self._snapshot_event is not None:
+            torch.cuda.current_stream(self._snapshot_device).wait_event(self._snapshot_event)
+
     def flush_chunk(self) -> None:
         """Send what is buffered as one chunk into the open update; an incomplete co-load group stays buffered."""
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
             return
-        # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
-        self._open_update()
+        if not self._update_open:
+            # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
+            self.complete_snapshots()
+            self._open_update()
+        else:
+            self._order_snapshots_on_device()
         self._transmit_chunk(chunk)
         # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.
         self._param_buffer = held
@@ -134,6 +146,7 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        self._snapshot_device: torch.device | None = None
 
     def _open_update(self) -> None:
         if self._update_open:
