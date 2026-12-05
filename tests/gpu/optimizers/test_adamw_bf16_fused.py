@@ -17,6 +17,7 @@ from torch.distributed.fsdp import fully_shard
 from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from halo.runtime.dtensor import to_local
 from tests.common.adamw_bf16_reference import PerParameterAdamWBF16, fused_kernel_mismatches
+from tests.common.deferred_divide_reference import divided_launch_mismatches
 from tests.common.device_step_skip import adamw_bf16_builder, device_skip_mismatches
 from tests.common.harness import gpu_test_main, record_check
 
@@ -122,6 +123,39 @@ def test_fused_kernel_matches_per_parameter_kernel():
     mismatches = fused_kernel_mismatches("cuda")
     assert not mismatches, mismatches
     assert fused_kernel_mismatches("cuda", seed_shift=1), "a shifted seed changed no output: the check is blind"
+
+
+def test_a_deferred_divide_through_the_launch_scale_is_exact():
+    """The single-EP-group expert divide the sweep hands the step: a launch at ``scale / d`` over undivided gradients
+    against one at ``scale`` over gradients divided in place, and the optimizer's own routing of divided and undivided
+    parameters into separate launches."""
+    mismatches = divided_launch_mismatches("cuda")
+    assert not mismatches, mismatches
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def build():
+        params = [
+            nn.Parameter(torch.randn(n, device="cuda", generator=generator).bfloat16()) for n in (4099, 1031, 64)
+        ]
+        for p in params:
+            p.grad = (torch.randn(p.shape, device="cuda", generator=generator) * 3).bfloat16()
+        return params
+
+    reference_params = build()
+    generator.manual_seed(0)
+    deferred_params = build()
+    reference = AdamWBF16([(f"p{i}", p) for i, p in enumerate(reference_params)], lr=1e-2)
+    deferred = AdamWBF16([(f"p{i}", p) for i, p in enumerate(deferred_params)], lr=1e-2)
+    for p in reference_params[:2]:
+        p.grad.div_(2)
+    for optimizer in (reference, deferred):
+        optimizer.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+    deferred.defer_grad_divide(deferred_params[:2], 2)
+    reference.step()
+    deferred.step()
+    for p, ref in zip(deferred_params, reference_params, strict=True):
+        assert torch.equal(p, ref)
+        assert torch.equal(deferred.state[p]["exp_avg_sq"], reference.state[ref]["exp_avg_sq"])
 
 
 def test_device_skip_is_exact():
@@ -337,6 +371,7 @@ def run(ctx) -> dict:
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)
     record_check(checks, "device_skip_is_exact", test_device_skip_is_exact)
+    record_check(checks, "deferred_divide_is_exact", test_a_deferred_divide_through_the_launch_scale_is_exact)
     metrics = {
         f"host_ms_per_step_{_TIMING_PARAMS}_params_fused": _host_ms_per_step(AdamWBF16),
         f"host_ms_per_step_{_TIMING_PARAMS}_params_per_parameter": _host_ms_per_step(PerParameterAdamWBF16),

@@ -16,13 +16,19 @@ from halo.distributed.fsdp import (
     reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.host_sync import CACHED_TAIL_SYNC
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import SCALES_DEFERRED_EXPERT_DIVIDE, is_clipping_enabled
+from halo.trainers.parallelism.param_slots import live_named_parameters
 
 logger = logging.getLogger(__name__)
+
+# ``HALO_DEFER_EXPERT_DIVIDE=0`` keeps the single-EP-group expert divide as its own pass over the expert gradients.
+_DEFER_EXPERT_DIVIDE = env_flag("HALO_DEFER_EXPERT_DIVIDE", True)
 
 
 def register_grad_sync_step_hook(
@@ -179,9 +185,12 @@ class GradientSyncMixin:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # grads train with; the deferred divide lands on the same bits.
+            expert_params = [param for param in expert_params if param.grad is not None]
+            if self._defer_expert_divide(expert_params, expert_divisor):
+                return
+            for param in expert_params:
+                param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -209,16 +218,41 @@ class GradientSyncMixin:
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
 
+    def _defer_expert_divide(self, expert_params: list[nn.Parameter], divisor: int) -> bool:
+        """Hand the single-group expert divide to the optimizer step rather than a read-and-write pass over every expert
+        gradient, when each reader of those gradients before the step takes the divide too: the installed clip, which
+        scales their norm bucket (:meth:`_compute_global_grad_norm`), and an optimizer with ``defer_grad_divide``
+        stepping all of them. A power of two only, where the hand-off is bit for bit the in-place divide."""
+        self._deferred_expert_divide = None
+        if not (_DEFER_EXPERT_DIVIDE and expert_params and divisor > 1 and not divisor & (divisor - 1)):
+            return False
+        clip = getattr(getattr(self, "accelerator", None), "clip_grad_norm_", None)
+        if not getattr(clip, SCALES_DEFERRED_EXPERT_DIVIDE, False):
+            return False
+        optimizer = self._grad_divide_deferring_optimizer(expert_params)
+        if optimizer is None:
+            return False
+        optimizer.defer_grad_divide(expert_params, divisor)
+        self._deferred_expert_divide = (self.state, self.state.global_step, divisor)
+        return True
+
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG)."""
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        named = live_named_parameters(self)
+        # The verdict is a function of these: reused while the same parameters train, it skips a ``param.data``
+        # DTensor wrapper per parameter per step.
+        key = (id(ep_cfg), id(expert_ids), id(ep_ids), tuple((id(param), param.requires_grad) for _, param in named))
+        cached = getattr(self, "_classified_deferred_params", None)
+        if CACHED_TAIL_SYNC and cached is not None and cached[0] == key:
+            return tuple(list(params) for params in cached[1])
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in named:
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +269,9 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        # The key holds its parameters' ids, the verdict the parameters, so no id is reused while it is cached.
+        self._classified_deferred_params = (key, (expert_params, world_params, replica_params))
+        return list(expert_params), list(world_params), list(replica_params)
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad
