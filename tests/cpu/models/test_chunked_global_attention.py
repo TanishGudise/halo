@@ -132,7 +132,8 @@ def test_a_forward_without_grad_returns_the_same_output():
 
 
 def test_backward_keeps_no_score_plane():
-    """Forward saves its inputs and one logsumexp per query row: nothing the size of the ``[H, S, S]`` scores."""
+    """Forward saves its inputs, its output and one logsumexp per query row: nothing the size of the ``[H, S, S]``
+    scores."""
     heads, seq, dim = 16, 512, 64
     q, k, v, _ = _inputs(1, heads, 2, seq, dim, dtype=torch.float32)
     saved = {}
@@ -144,7 +145,7 @@ def test_backward_keeps_no_score_plane():
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
         _chunked_global_attention(q, k, v, 1.0, block=128)
     assert max(saved.values()) < heads * seq * seq, max(saved.values())
-    assert sum(saved.values()) <= (q.numel() + 2 * k.numel() + heads * seq) * 4
+    assert sum(saved.values()) <= (2 * q.numel() + 2 * k.numel() + heads * seq) * 4
 
 
 def _tiny_gemma4(attn: str, dtype: torch.dtype) -> Gemma4ForCausalLM:

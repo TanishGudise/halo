@@ -322,7 +322,7 @@ def _causal_block_scores(
 
 class _ChunkedCausalAttention(torch.autograd.Function):
     """Causal attention over ``[B * KV, S * G, D]`` rows in blocks of query positions, each against the keys up to its
-    last position, with the softmax over a block's full key rows in fp32. Forward saves only its inputs and each
+    last position, with the softmax over a block's full key rows in fp32. Forward saves its inputs, its output and each
     row's logsumexp; backward recomputes a block's probabilities from them, so no ``[S, S]`` score plane is kept."""
 
     @staticmethod
@@ -338,18 +338,21 @@ class _ChunkedCausalAttention(torch.autograd.Function):
             probabilities = scores.sub_(logsumexp[:, rows, None]).exp_().to(v_rows.dtype)
             out[:, rows] = torch.bmm(probabilities, v_rows[:, :end])
         if any(ctx.needs_input_grad[:3]):
-            ctx.save_for_backward(q_rows, k_rows, v_rows, logsumexp)
+            ctx.save_for_backward(q_rows, k_rows, v_rows, out, logsumexp)
             ctx.group, ctx.block, ctx.scaling = group, block, scaling
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        q_rows, k_rows, v_rows, logsumexp = ctx.saved_tensors
+        q_rows, k_rows, v_rows, out, logsumexp = ctx.saved_tensors
         group, block, scaling = ctx.group, ctx.block, ctx.scaling
         grad_out = grad_out.to(v_rows.dtype).contiguous()
         seq, wide = k_rows.shape[1], logsumexp.dtype
+        # Softmax's backward subtracts each row's sum(p * dp), which is dO . O: one [rows] vector for every block, as
+        # flash attention's backward takes it, in place of a per-block reduction over the score plane.
+        row_dot = (grad_out.to(wide) * out.to(wide)).sum(dim=-1, keepdim=True)
         grad_q = torch.empty_like(q_rows)
-        # Summed over every query block, so kept wide until the end.
+        # Summed over every query block, so kept wide until the end; each block's GEMM accumulates into its key prefix.
         grad_k = k_rows.new_zeros(k_rows.shape, dtype=wide)
         grad_v = v_rows.new_zeros(v_rows.shape, dtype=wide)
         for start in range(0, seq, block):
@@ -357,18 +360,16 @@ class _ChunkedCausalAttention(torch.autograd.Function):
             rows = slice(start * group, end * group)
             probabilities = _causal_block_scores(q_rows, k_rows, start, end, group, scaling)
             probabilities.sub_(logsumexp[:, rows, None]).exp_()
-            grad_v[:, :end] += bmm_fp32(probabilities.to(v_rows.dtype).transpose(1, 2), grad_out[:, rows])
-            # Softmax's backward over the block's rows: p * (dp - sum(p * dp)), then the logit scale.
+            bmm_fp32(probabilities.to(v_rows.dtype).transpose(1, 2), grad_out[:, rows], out=grad_v[:, :end])
+            # p * (dp - dO . O), then the logit scale.
             grad_scores = bmm_fp32(grad_out[:, rows], v_rows[:, :end].transpose(1, 2))
-            # A batched dot per row, so no third score-sized plane is made for the product.
-            row_dot = torch.matmul(probabilities.unsqueeze(-2), grad_scores.unsqueeze(-1)).squeeze(-1)
-            grad_scores.sub_(row_dot).mul_(probabilities)
+            grad_scores.sub_(row_dot[:, rows]).mul_(probabilities)
             if scaling != 1.0:
                 grad_scores.mul_(scaling)
             del probabilities
             grad_scores = grad_scores.to(q_rows.dtype)
             grad_q[:, rows] = torch.bmm(grad_scores, k_rows[:, :end])
-            grad_k[:, :end] += bmm_fp32(grad_scores.transpose(1, 2), q_rows[:, rows])
+            bmm_fp32(grad_scores.transpose(1, 2), q_rows[:, rows], out=grad_k[:, :end])
         return grad_q, grad_k.to(k_rows.dtype), grad_v.to(v_rows.dtype), None, None, None
 
 
