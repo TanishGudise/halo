@@ -12,6 +12,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.sdpa_flex_sliding import (
     MATMUL_GLOBAL_BUDGET_BYTES,
+    _accumulate_prefix,
     _chunked_global_attention,
     _chunked_serves,
     _matmul_global_attention,
@@ -131,9 +132,34 @@ def test_a_forward_without_grad_returns_the_same_output():
     assert torch.equal(without, with_grad)
 
 
+def test_each_key_prefix_accumulates_into_a_contiguous_target(monkeypatch):
+    """A strided ``[B, :end]`` target makes CUDA's ``baddbmm`` add the product separately (24.5 ms of 63.9 at 16,384
+    tokens on a B300); one batch entry's key prefix is contiguous, so its GEMM accumulates in place."""
+    targets = []
+    real = sdpa_flex_sliding.bmm_fp32
+
+    def recording(a, b, out=None):
+        if out is not None:
+            targets.append(out.is_contiguous())
+        return real(a, b, out=out)
+
+    monkeypatch.setattr(sdpa_flex_sliding, "bmm_fp32", recording)
+    a, b = torch.randn(3, 40, 24, dtype=torch.float64), torch.randn(3, 24, 8, dtype=torch.float64)
+    out = torch.randn(3, 100, 8, dtype=torch.float64)
+    expected = out.clone()
+    expected[:, :40] += a @ b
+    _accumulate_prefix(a, b, out, 40)
+    torch.testing.assert_close(out, expected)
+    assert targets == [True] * 3
+    q, k, v, grad = _inputs(2, 16, 2, 70, 32)
+    targets.clear()
+    _run(lambda *t: _chunked_global_attention(*t, 1.0, block=16), q, k, v, grad)
+    assert targets and all(targets), "every accumulating GEMM in backward must write a contiguous target"
+
+
 def test_backward_keeps_no_score_plane():
-    """Forward saves its inputs, its output and one logsumexp per query row: nothing the size of the ``[H, S, S]``
-    scores."""
+    """Forward saves its inputs, its output at fp32 and one logsumexp per query row: nothing the size of the
+    ``[H, S, S]`` scores."""
     heads, seq, dim = 16, 512, 64
     q, k, v, _ = _inputs(1, heads, 2, seq, dim, dtype=torch.float32)
     saved = {}
