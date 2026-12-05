@@ -296,7 +296,10 @@ Hybrid sync, with one EP group:
   The sweep divides every accumulated expert gradient, so a bank that idles in the sync microbatch
   after accumulating earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the
   optimizer skips it (`EPConfig.runs_post_backward_sweep`, off only without peers or under
-  `fsdp_shard_ep1_experts`).
+  `fsdp_shard_ep1_experts`). Under a single EP group with a power-of-two divisor and AdamWBF16 stepping every
+  expert, the sweep defers the divide instead (`_defer_expert_divide`): the step scales those gradients by
+  `scale / divisor` and the clip's expert norm bucket by `1 / divisor²`, bit for bit the in-place divide, which
+  saves a read and write of every expert gradient per step (`HALO_DEFER_EXPERT_DIVIDE=0` keeps the pass).
 
 More than one EP group registers no hooks at all. The cross-replica `all_reduce(SUM)` those
 topologies need cannot ride a post-accumulate hook: it fires only where a gradient accumulated, so a

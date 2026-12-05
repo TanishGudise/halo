@@ -15,6 +15,9 @@ from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
+# Marks a ``clip_grad_norm_`` whose norm takes a single-group expert divide the sweep deferred to the optimizer.
+SCALES_DEFERRED_EXPERT_DIVIDE = "_halo_scales_deferred_expert_divide"
+
 
 def require_l2(norm_type, path: str) -> None:
     """Every distributed clip sums squared L2 shard norms across ranks, so any other norm would come back silently
@@ -144,6 +147,7 @@ class GradientClippingMixin:
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
+        setattr(clip_grad_norm_, SCALES_DEFERRED_EXPERT_DIVIDE, True)
         return clip_grad_norm_
 
     def _grad_scale_deferring_optimizer(self, params: list):
@@ -157,6 +161,23 @@ class GradientClippingMixin:
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
+
+    def _grad_divide_deferring_optimizer(self, params: list):
+        """An optimizer exposing ``defer_grad_divide`` (AdamWBF16) that steps every one of ``params``, else ``None``:
+        one it does not step would keep its gradient undivided."""
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if optimizer is None or not hasattr(optimizer, "defer_grad_divide"):
+            return None
+        stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+        return optimizer if all(id(p) in stepped for p in params) else None
+
+    def _deferred_expert_divisor(self) -> int | None:
+        """The divide the sweep handed this optimizer step's optimizer, which the expert norm bucket must take too."""
+        marker = getattr(self, "_deferred_expert_divide", None)
+        if marker is None or marker[0] is not self.state or marker[1] != self.state.global_step:
+            return None
+        return marker[2]
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
@@ -191,6 +212,10 @@ class GradientClippingMixin:
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            divisor = self._deferred_expert_divisor()
+            if divisor is not None:
+                # Bit for bit the norm of the divided gradients: each square, sum and root moves by a power of two.
+                expert_norm_sq = expert_norm_sq * (1.0 / divisor**2)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

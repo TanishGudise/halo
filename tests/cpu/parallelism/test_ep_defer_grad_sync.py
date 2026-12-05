@@ -361,6 +361,7 @@ def test_each_run_sweeps_its_own_first_step():
         _top_level_model=lambda: model,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._defer_expert_divide = MethodType(DistributedTrainerMixin._defer_expert_divide, host)
     expert.grad = torch.full((2,), 8.0)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
     with pytest.raises(RuntimeError, match="ran twice"):
