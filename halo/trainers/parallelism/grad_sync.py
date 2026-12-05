@@ -16,12 +16,14 @@ from halo.distributed.fsdp import (
     reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.host_sync import CACHED_TAIL_SYNC
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import SCALES_DEFERRED_EXPERT_DIVIDE, is_clipping_enabled
+from halo.trainers.parallelism.param_slots import live_named_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -240,10 +242,17 @@ class GradientSyncMixin:
         (``is_deferred_dp``: replica-group AVG)."""
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        named = live_named_parameters(self)
+        # The verdict is a function of these: reused while the same parameters train, it skips a ``param.data``
+        # DTensor wrapper per parameter per step.
+        key = (id(ep_cfg), id(expert_ids), id(ep_ids), tuple((id(param), param.requires_grad) for _, param in named))
+        cached = getattr(self, "_classified_deferred_params", None)
+        if CACHED_TAIL_SYNC and cached is not None and cached[0] == key:
+            return tuple(list(params) for params in cached[1])
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in named:
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -260,7 +269,9 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        # The key holds its parameters' ids, the verdict the parameters, so no id is reused while it is cached.
+        self._classified_deferred_params = (key, (expert_params, world_params, replica_params))
+        return list(expert_params), list(world_params), list(replica_params)
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

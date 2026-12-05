@@ -1,0 +1,38 @@
+"""Cross-rank agreement on flags the host already holds, over a gloo group mirroring a device group's ranks, so it waits
+on the peers alone and never on the GPU. A device all-reduce of host flags pays a host-to-device copy and a read back
+that drains the stream: mid-backward, everything queued ahead of it finishes before the host launches anything more."""
+
+from __future__ import annotations
+
+import torch
+import torch.distributed as dist
+
+from halo.env import env_flag
+
+# ``HALO_CACHED_TAIL_SYNC=0`` agrees host flags on the device again and walks the model afresh in the step's tail.
+CACHED_TAIL_SYNC = env_flag("HALO_CACHED_TAIL_SYNC", True)
+
+# Each device group's gloo mirror, made the first time its ranks agree on something.
+_MIRRORS: dict[dist.ProcessGroup, dist.ProcessGroup] = {}
+
+
+def host_group(group: dist.ProcessGroup) -> dist.ProcessGroup:
+    """``group`` itself on gloo, else a gloo group over the same ranks. Made under local synchronization, so only
+    ``group``'s ranks take part: every caller is a collective over ``group``, which its ranks reach in one order."""
+    if dist.get_backend(group) == dist.Backend.GLOO:
+        return group
+    mirror = _MIRRORS.get(group)
+    if mirror is None:
+        ranks = dist.get_process_group_ranks(group)
+        mirror = dist.new_group(ranks=ranks, backend=dist.Backend.GLOO, use_local_synchronization=True)
+        _MIRRORS[group] = mirror
+    return mirror
+
+
+def host_flags_max(flags: list[bool], groups: list[dist.ProcessGroup]) -> list[bool]:
+    """COLLECTIVE over each of ``groups`` in turn: each flag ORed over their ranks, as a uint8 MAX all-reduce on the
+    device would give it."""
+    present = torch.tensor(flags, dtype=torch.uint8)
+    for group in groups:
+        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=host_group(group))
+    return [bool(flag) for flag in present.tolist()]

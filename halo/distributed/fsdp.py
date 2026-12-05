@@ -23,6 +23,7 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
+from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -290,13 +291,21 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
     # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
+    groups = []
     if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+        groups.append(group._reduce_scatter_process_group)
     if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
+        groups.append(group._all_reduce_process_group)
+    if CACHED_TAIL_SYNC:
+        # The flags are the host's: agreed on gloo, the backward queued behind this hook keeps running.
+        anywhere_flags = host_flags_max(local, groups)
+    else:
+        present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+        for process_group in groups:
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=process_group)
+        anywhere_flags = present.tolist()
+    for fsdp_param, here, anywhere in zip(trainable, local, anywhere_flags, strict=True):
         if anywhere and not here:
             fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.

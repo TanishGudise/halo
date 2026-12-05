@@ -14,6 +14,7 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+from halo.trainers.parallelism.param_slots import live_named_parameters
 
 # Marks a ``clip_grad_norm_`` whose norm takes a single-group expert divide the sweep deferred to the optimizer.
 SCALES_DEFERRED_EXPERT_DIVIDE = "_halo_scales_deferred_expert_divide"
@@ -197,11 +198,7 @@ class GradientClippingMixin:
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
             expert_ids = self._get_sharded_expert_param_ids()
             sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
+                (p for _, p in live_named_parameters(self) if id(p) not in expert_ids and isinstance(p, DTensor)),
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
