@@ -33,12 +33,33 @@ def _gather_reduce_kernel(
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
-        valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
-        if HAS_WEIGHT:
-            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += vals
+        # Uniform CTA-wide branch: skips sentinel slots (50% at ep=2, 87.5% at ep=8) with zero divergence.
+        if src_row < n_src:
+            vals = tl.load(
+                src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            if HAS_WEIGHT:
+                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+            acc += vals
     tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_sorted", "tokens_stride"])
+def _gather_permute_kernel(
+    tokens_ptr,
+    token_idx_ptr,
+    out_ptr,
+    n_sorted,
+    hidden,
+    tokens_stride,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    token = tl.load(token_idx_ptr + row).to(tl.int64)
+    vals = tl.load(tokens_ptr + token * tokens_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
+    tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask, eviction_policy="evict_first")
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -63,10 +84,14 @@ def _weighted_unpermute_bwd_kernel(
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         mask = cols < hidden
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
+        grad = tl.load(
+            grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0, eviction_policy="evict_last"
+        ).to(tl.float32)
+        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first")
         if weight_grad:
-            y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             dot += grad * y
     if weight_grad:
         tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
@@ -89,6 +114,13 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
+def _row_tile_for_hidden(hidden: int) -> tuple[int, int]:
+    """Keyed solely on ``hidden`` (never row count) so one compile serves every receive size."""
+    if hidden % 1024 != 0 and hidden % 256 == 0:
+        return 512, 2  # 64 threads x 8 bf16 = LDG.128, 3x less tail waste on widths like 2816
+    return _BLOCK_H, 4
+
+
 def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
@@ -97,7 +129,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    block_h, num_warps = _row_tile_for_hidden(hidden)
+    grid = (n_out, triton.cdiv(hidden, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -107,7 +140,31 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
+    """``tokens[sorted_token_idx]`` with L2 persistence on ``tokens`` and streaming writes on ``out``."""
+    n_sorted, hidden = sorted_token_idx.shape[0], tokens.shape[-1]
+    out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
+    if n_sorted == 0:
+        return out
+    if tokens.stride(-1) != 1:
+        tokens = tokens.contiguous()
+    block_h, num_warps = _row_tile_for_hidden(hidden)
+    grid = (n_sorted, triton.cdiv(hidden, block_h))
+    _gather_permute_kernel[grid](
+        tokens,
+        sorted_token_idx.contiguous(),
+        out,
+        n_sorted,
+        hidden,
+        tokens.stride(0),
+        BLOCK_H=block_h,
+        num_warps=num_warps,
     )
     return out
 
@@ -133,6 +190,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda:
+            return _gather_permute(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -216,7 +275,7 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     n_sorted = sorted_token_idx.numel()
     tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
-    weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
+    weights = torch.zeros((n_sorted,), device=device, dtype=torch.float32, requires_grad=True)
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))

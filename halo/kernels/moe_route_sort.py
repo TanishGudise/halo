@@ -103,12 +103,12 @@ def _place_kernel(
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
+    # The block's slots by expert, in slot order within one: (expert, lane) packed in one int32 and sorted, the
     # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
-    key = tl.where(local, expert, n_local).to(tl.int64)
-    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
-    s_key = packed >> LANE_BITS
-    s_lane = packed - (s_key << LANE_BITS)
+    key = tl.where(local, expert, n_local).to(tl.int32)
+    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int32))
+    s_key = (packed >> LANE_BITS).to(tl.int64)
+    s_lane = (packed & ((1 << LANE_BITS) - 1)).to(tl.int64)
     s_local = s_key < n_local
     shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
     s_dest = tl.where(s_local, shift + lane, n_valid)
