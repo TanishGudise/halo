@@ -25,6 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -46,6 +47,10 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+
+# Explicit forward prefetching overlaps unit i+1's all-gather with unit i's compute even when DeepEP's per-layer
+# host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching from firing.
+_FSDP_FORWARD_PREFETCH_ENABLED = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
 class IdentityParamSet:
@@ -332,6 +337,69 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _install_forward_prefetch(
+    model: nn.Module,
+    embed_backbone: nn.Module,
+    units: list[list[int]],
+    layers: Sequence[nn.Module],
+    splits: list[list[nn.Module]],
+) -> int:
+    """Prefetch the next FSDP2 shard unit on ``all_gather_stream`` right after the current unit unshards.
+
+    DeepEP's per-layer dispatch synchronizes the host CPU, which stalls PyTorch FSDP2's implicit CPU-runahead
+    prefetching and exposes every layer unit's ``all_gather``. Issuing ``_prefetch_unshard`` from a post-unshard
+    pre-forward hook overlaps unit ``i+1``'s ``all_gather`` with unit ``i``'s compute while skipping recompute
+    (``is_bw()``) and already-unsharded units.
+    """
+    if not _FSDP_FORWARD_PREFETCH_ENABLED or not units:
+        return 0
+
+    def _param_group(module: nn.Module) -> FSDPParamGroup | None:
+        return module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
+
+    def _unit_targets(unit: list[int]) -> list[FSDPParamGroup]:
+        targets: list[FSDPParamGroup] = []
+        seen: set[int] = set()
+        for index in unit:
+            for split_mod in splits[index]:
+                group = _param_group(split_mod)
+                if group is not None and id(group) not in seen:
+                    seen.add(id(group))
+                    targets.append(group)
+        group = _param_group(layers[unit[0]])
+        if group is not None and id(group) not in seen:
+            seen.add(id(group))
+            targets.append(group)
+        return targets
+
+    def _attach(source: nn.Module, targets: list[FSDPParamGroup]) -> bool:
+        if not targets:
+            return False
+
+        @disable_if_config_true
+        def _prefetch_next(_module: nn.Module, _args: tuple, _kwargs: dict) -> None:
+            if is_bw():
+                return
+            for target_group in targets:
+                if not target_group.is_unsharded and target_group._all_gather_result is None:
+                    FSDPParamGroup._prefetch_unshard(target_group, "forward")
+
+        source.register_forward_pre_hook(_prefetch_next, prepend=False, with_kwargs=True)
+        return True
+
+    wired = 0
+    if (
+        embed_backbone is not model
+        and isinstance(embed_backbone, FSDPModule)
+        and _attach(embed_backbone, _unit_targets(units[0]))
+    ):
+        wired += 1
+    for i in range(len(units) - 1):
+        if _attach(layers[units[i][0]], _unit_targets(units[i + 1])):
+            wired += 1
+    return wired
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -403,6 +471,9 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        # Only chain linear (non-looped) stacks so every prefetched unit is guaranteed to run next.
+        if dp_mesh.size() > 1 and all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
+            _install_forward_prefetch(model, embed_backbone, units, layers, splits)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "

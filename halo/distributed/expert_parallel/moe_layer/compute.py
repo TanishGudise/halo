@@ -252,7 +252,10 @@ class EPExpertComputeMixin:
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
         )
 
     def _grouped_expert_ffn(
