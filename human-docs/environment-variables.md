@@ -95,6 +95,8 @@ the default.
   - `HALO_GEMMA4_SLIDING_BACKEND=stock` (or `fa2`) on every rank: switches Gemma 4's
     `head_dim=256` sliding-window layers off the default `fa4_fa2` hybrid (FA4 forward
     with FA2 backward) to pure FA2 or stock `sdpa_flex_sliding`.
+  - `HALO_FUSED_GLU_FAST_TANH=1`: opt-in approximate `tanh.approx.f32` in the tanh-GeGLU
+    kernel on SM80+ 16-bit inputs (off by default; default uses exact `libdevice.tanh`).
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

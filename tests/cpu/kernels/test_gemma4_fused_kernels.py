@@ -1058,9 +1058,10 @@ def test_small_batch_token_threshold_and_mlp_overlap_default():
     from transformers import Gemma4TextConfig  # noqa: PLC0415
     from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention, Gemma4TextMLP  # noqa: PLC0415
 
-    from halo.kernels import gemma4_fused_ops, gemma4_norms, gemma4_router  # noqa: PLC0415
+    from halo.kernels import fused_glu, gemma4_fused_ops, gemma4_norms, gemma4_router  # noqa: PLC0415
     from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
 
+    assert fused_glu._FAST_TANH_ENABLED is False
     assert gemma4_family._MLP_OVERLAP_ENABLED is False
     assert gemma4_family._FUSED_PROJ_MIN_TOKENS == 4096
 
