@@ -476,8 +476,8 @@ if triton is not None:
         total_h = H_Q + H_KV if K_EQ_V else H_Q + 2 * H_KV
         src_off = (toks[:, None] * total_h + h_global) * D + cols[None, :]
         x = tl.load(qkv_ptr + src_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        var = tl.sum(x * x, axis=1) * (1.0 / D)
-        rstd = tl.math.rsqrt(var + eps)
+        var = tl.div_rn(tl.sum(x * x, axis=1), D * 1.0)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(var + eps))
         tl.store(rstd_ptr + toks * total_h + h_global, rstd, mask=tok_mask)
 
         normed = x * rstd[:, None]

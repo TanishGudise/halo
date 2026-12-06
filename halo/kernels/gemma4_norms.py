@@ -98,8 +98,8 @@ if triton is not None:
         mask = row_mask[:, None] & col_mask[None, :]
 
         x = tl.load(x_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        var = tl.sum(x * x, axis=1) * (1.0 / D)
-        rstd = tl.math.rsqrt(var + eps)
+        var = tl.div_rn(tl.sum(x * x, axis=1), D * 1.0)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(var + eps))
         tl.store(rstd_ptr + rows, rstd, mask=row_mask)
 
         y = x * rstd[:, None]
@@ -129,8 +129,8 @@ if triton is not None:
         col_mask = cols < D
 
         x = tl.load(x_ptr + row * D + cols, mask=col_mask, other=0.0).to(tl.float32)
-        var = tl.sum(x * x, axis=0) * (1.0 / D)
-        rstd = tl.math.rsqrt(var + eps)
+        var = tl.div_rn(tl.sum(x * x, axis=0), D * 1.0)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(var + eps))
         tl.store(rstd_ptr + row, rstd)
 
         y = x * rstd
@@ -280,7 +280,7 @@ if triton is not None:
         cols = tl.arange(0, BLOCK_D)
         col_mask = cols < D
         off = row * D + cols
-        inv_d = 1.0 / D
+        d_f32 = D * 1.0
 
         attn = tl.load(attn_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
         res = tl.load(res_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -289,7 +289,7 @@ if triton is not None:
         w_rtr = tl.load(w_rtr_scale_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         w_pre2 = tl.load(w_pre2_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-        rstd_a = tl.math.rsqrt(tl.sum(attn * attn, axis=0) * inv_d + eps)
+        rstd_a = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(attn * attn, axis=0), d_f32) + eps))
         tl.store(rstd_a_ptr + row, rstd_a)
 
         # Round post-attn norm to activation dtype before residual add to match eager Gemma 4 order.
@@ -298,7 +298,7 @@ if triton is not None:
         tl.store(res_mid_ptr + off, res_mid_cast, mask=col_mask)
 
         res_mid = res_mid_cast.to(tl.float32)
-        rstd_m = tl.math.rsqrt(tl.sum(res_mid * res_mid, axis=0) * inv_d + eps)
+        rstd_m = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(res_mid * res_mid, axis=0), d_f32) + eps))
         tl.store(rstd_m_ptr + row, rstd_m)
         x_hat_m = res_mid * rstd_m
 
@@ -423,7 +423,7 @@ if triton is not None:
         cols = tl.arange(0, BLOCK_D)
         col_mask = cols < D
         off = row * D + cols
-        inv_d = 1.0 / D
+        d_f32 = D * 1.0
 
         mlp = tl.load(mlp_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
         moe = tl.load(moe_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -432,8 +432,8 @@ if triton is not None:
         w2 = tl.load(w2_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         w_post = tl.load(w_post_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-        rstd1 = tl.math.rsqrt(tl.sum(mlp * mlp, axis=0) * inv_d + eps)
-        rstd2 = tl.math.rsqrt(tl.sum(moe * moe, axis=0) * inv_d + eps)
+        rstd1 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(mlp * mlp, axis=0), d_f32) + eps))
+        rstd2 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(moe * moe, axis=0), d_f32) + eps))
         tl.store(rstd1_ptr + row, rstd1)
         tl.store(rstd2_ptr + row, rstd2)
 
@@ -442,7 +442,7 @@ if triton is not None:
         h_sum_cast = (h1.to(tl.float32) + h2.to(tl.float32)).to(out_ptr.dtype.element_ty)
         h_sum = h_sum_cast.to(tl.float32)
 
-        rstd_post = tl.math.rsqrt(tl.sum(h_sum * h_sum, axis=0) * inv_d + eps)
+        rstd_post = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(h_sum * h_sum, axis=0), d_f32) + eps))
         tl.store(rstd_post_ptr + row, rstd_post)
 
         h_post = (h_sum * rstd_post * w_post).to(out_ptr.dtype.element_ty)
