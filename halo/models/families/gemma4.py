@@ -27,6 +27,8 @@ from halo.kernels.gemma4_fused_ops import (
     gemma4_sliding_attention,
     gemma4_sliding_backend,
     get_mlp_overlap_stream,
+    join_fused_mlp_fwd_from_side,
+    start_fused_mlp_fwd_on_side,
 )
 from halo.kernels.gemma4_norms import (
     fused_post_attn_add_tri_norm,
@@ -50,6 +52,10 @@ _FUSED_QKV_ENABLED = env_flag("HALO_GEMMA4_FUSED_QKV", True)
 # Disabled by default: running MLP backward on a side stream races FSDP2 post-backward on dw_gate/dw_up/dw_down
 # and adds 120 stream wait-events/step. Opt-in via HALO_GEMMA4_MLP_OVERLAP=1 only for non-FSDP A/B profiling.
 _MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
+# Opt-in FSDP2-safe forward-only MLP overlap: runs dense MLP forward on a side stream concurrently with
+# router -> DeepEP dispatch -> experts -> combine, joins onto current stream before post-FFN dual-norm,
+# and executes 100% of MLP backward (and AccumulateGrad / FSDP2 reduce_scatter) on current stream.
+_MLP_OVERLAP_FWD_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP_FWD", False)
 
 # Minimum token count per rank for weight-concatenating QKV / Gate+Up GEMM fusion. Below 4096 tokens, activations
 # fit in B300 L2 cache (~11.5 MB at 2048x1) while torch.cat copies 8.5 GB/step of weights across 30 layers.
@@ -166,6 +172,15 @@ def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
     if gate.weight.shape != up.weight.shape:
         return False
     return _is_gelu_tanh_mlp(mlp)
+
+
+def _can_overlap_mlp_fwd_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
+    """Overlap Gemma 4's parallel dense MLP forward (only) with DeepEP when ``ep_size > 1`` (FSDP2-safe)."""
+    if not (_MLP_OVERLAP_FWD_ENABLED and h_mlp.is_cuda):
+        return False
+    if _num_tokens(h_mlp) < _FUSED_PROJ_MIN_TOKENS:
+        return False
+    return getattr(layer.experts, "ep_size", 1) > 1
 
 
 def _can_overlap_mlp_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
@@ -297,7 +312,18 @@ def _decoder_layer_forward(upstream):
         )
 
         use_fused_mlp = _can_use_fused_mlp(self.mlp, h_mlp)
-        if use_fused_mlp and _can_overlap_mlp_with_ep(self, h_mlp):
+        if use_fused_mlp and _can_overlap_mlp_fwd_with_ep(self, h_mlp):
+            side = get_mlp_overlap_stream(h_mlp.device)
+            mlp_out_side, gate_up_side, act_side = start_fused_mlp_fwd_on_side(self.mlp, h_mlp, side)
+            # Run router + EP all-to-all dispatch/compute/combine concurrently on current stream.
+            expert_scores = router.proj(h_router_flat)
+            top_k_weights, top_k_index = fused_gemma4_router_gate(
+                expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+            )
+            experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+            # Join side onto current stream and attach the current-stream backward node (0% FSDP2 race).
+            mlp_out = join_fused_mlp_fwd_from_side(self.mlp, h_mlp, mlp_out_side, gate_up_side, act_side, side)
+        elif use_fused_mlp and _can_overlap_mlp_with_ep(self, h_mlp):
             side = get_mlp_overlap_stream(h_mlp.device)
             h_mlp_side = enter_mlp_overlap_stream(h_mlp, side)
             with torch.cuda.stream(side):

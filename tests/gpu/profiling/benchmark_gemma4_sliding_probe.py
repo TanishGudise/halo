@@ -11,6 +11,10 @@ native ``[B, S, H, D]`` layout cost) plus FP32-reference parity across:
   - ``fa2``             : Precompiled FlashAttention-2 directly on ``[B, S, H, D]``
   - ``fa4_fwd_only``    : Probe whether FA4 CuTe SM100 forward accepts ``D=256, W=1024``
   - ``fa4_fwd_fa2_bwd`` : Hybrid FA4 CuTe forward + FA2 backward on ``[B, S, H, D]``
+  - ``fa4_full``        : Direct FA4 CuTe forward + backward (``window_size=(W-1, 0)``)
+  - ``fa4_two_tri``     : FA4 CuTe sliding fwd + exact two-triangle pure-causal FA4 SM100 bwd
+  - ``flex_flash``      : PyTorch 2.11 FlexAttention ``BACKEND="FLASH"`` (``BLOCK_SIZE=128``)
+  - ``flex_flash_b256`` : PyTorch 2.11 FlexAttention ``BACKEND="FLASH"`` (``BLOCK_SIZE=(256, 128)``)
 
 Each candidate runs in an isolated subprocess when ``--mode all`` (default) is
 used so a kernel rejecting a shape cannot poison another candidate's CUDA context.
@@ -23,6 +27,7 @@ import inspect
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -40,6 +45,10 @@ ALL_MODES = (
     "fa2",
     "fa4_fwd_only",
     "fa4_fwd_fa2_bwd",
+    "fa4_full",
+    "fa4_two_tri",
+    "flex_flash",
+    "flex_flash_b256",
 )
 
 
@@ -81,11 +90,44 @@ def _diff_stats(actual: torch.Tensor, ref: torch.Tensor) -> dict[str, float]:
     return {"max": round(float(diff.max().item()), 6), "mean": round(float(diff.mean().item()), 6)}
 
 
-def _make_pure_causal_block_mask(seq: int, window: int, device: torch.device):
-    def mask_mod(_b, _h, q_idx, kv_idx):
-        return (q_idx >= kv_idx) & ((q_idx - kv_idx) < window)
+def _make_pure_causal_block_mask(
+    seq: int,
+    window: int,
+    device: torch.device,
+    *,
+    block_size: int | tuple[int, int] = 128,
+):
+    w = int(window)
 
-    return create_block_mask(mask_mod, B=None, H=None, Q_LEN=seq, KV_LEN=seq, device=device)
+    def mask_mod(_b, _h, q_idx, kv_idx):
+        return (q_idx >= kv_idx) & ((q_idx - kv_idx) < w)
+
+    return create_block_mask(mask_mod, B=None, H=None, Q_LEN=seq, KV_LEN=seq, device=device, BLOCK_SIZE=block_size)
+
+
+def _align_lse_bhs(lse: torch.Tensor, batch: int, seq: int, heads: int) -> torch.Tensor:
+    """Ensure ``softmax_lse`` is contiguous fp32 ``[B, H, S]``."""
+    lse_f = lse.float()
+    if lse_f.ndim == 3 and lse_f.shape == (batch, seq, heads) and seq != heads:
+        lse_f = lse_f.transpose(1, 2)
+    return lse_f.contiguous()
+
+
+def _probe_fa4_api_info() -> dict[str, Any]:
+    """Capture installed FA4 CuTeDSL version and ``_flash_attn_bwd`` signature for diagnostics."""
+    info: dict[str, Any] = {}
+    try:
+        from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
+
+        bwd_fn = getattr(cute_iface, "_flash_attn_bwd", None)
+        fwd_fn = getattr(cute_iface, "_flash_attn_fwd", None)
+        if fwd_fn is not None:
+            info["fwd_params"] = list(inspect.signature(fwd_fn).parameters)
+        if bwd_fn is not None:
+            info["bwd_params"] = list(inspect.signature(bwd_fn).parameters)
+    except Exception as exc:
+        info["import_error"] = f"{type(exc).__name__}: {exc}"
+    return info
 
 
 def _fa4_call_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, window: int, scale: float):
@@ -195,6 +237,177 @@ class _FA4FwdFA2Bwd(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         q, k, v, out, lse = ctx.saved_tensors
         dq, dk, dv = _fa2_call_bwd(grad_out, q, k, v, out, lse, window=ctx.window, scale=ctx.scale)
+        return dq, dk, dv, None, None
+
+
+def _fa4_call_causal_bwd(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Call FA4 CuTe pure-causal SM100 backward (``window_size=(-1, -1)``) on ``[B, S, H, D]``."""
+    from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
+
+    bwd_fn = cute_iface._flash_attn_bwd
+    sig = inspect.signature(bwd_fn)
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    dout_c = dout.contiguous()
+    lse_c = _align_lse_bhs(lse_bhs, q.shape[0], q.shape[1], q.shape[2])
+
+    kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
+    if "dq" in sig.parameters:
+        kwargs["dq"] = dq
+    if "dk" in sig.parameters:
+        kwargs["dk"] = dk
+    if "dv" in sig.parameters:
+        kwargs["dv"] = dv
+    if "deterministic" in sig.parameters:
+        kwargs["deterministic"] = False
+
+    res = bwd_fn(q, k, v, out, dout_c, lse_c, **kwargs)
+    if isinstance(res, tuple) and len(res) >= 3 and all(isinstance(t, torch.Tensor) for t in res[:3]):
+        return res[0], res[1], res[2]
+    return dq, dk, dv
+
+
+def _two_tri_sliding_bwd_with_fn(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    window: int,
+    scale: float,
+    causal_bwd_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact sliding-window backward via ONE batched pure-causal backward call (zero ``window_size``).
+
+    Every query in block ``b`` (length ``W``) attends to two disjoint triangles:
+      1. Same block ``b``: ``kv_local <= q_local`` (standard causal).
+      2. Previous block ``b-1`` (``b >= 1``): ``kv_local >= q_local + 1`` (flipped causal on ``[:-1]`` vs ``[1:]``).
+
+    Both triangles share the exact combined ``(out, lse)`` from forward so ``D_i = <dO_i, O_i>`` and
+    ``P_{ij} = exp(S_{ij} - L_i)`` are identical to native sliding-window backward. Packing all
+    ``B*N`` same-block and ``B*(N-1)`` flipped cross-block triangles (1-row padded with ``L=64.0``,
+    ``Q=K=V=O=dO=0`` so dummy queries contribute exact 0) runs in one pure-causal kernel launch.
+    """
+    batch, seq, h_q, head_dim = q.shape
+    h_kv = k.shape[2]
+    w = int(window)
+    lse_bhs = _align_lse_bhs(lse, batch, seq, h_q)
+
+    if seq <= w:
+        return causal_bwd_fn(
+            dout.contiguous(), q.contiguous(), k.contiguous(), v.contiguous(), out.contiguous(), lse_bhs, scale=scale
+        )
+
+    pad = (-seq) % w
+    seq_pad = seq + pad
+    n_blk = seq_pad // w
+
+    def _pad_seq(t: torch.Tensor) -> torch.Tensor:
+        if pad == 0:
+            return t.contiguous()
+        zeros = torch.zeros((batch, pad, t.shape[2], t.shape[3]), device=t.device, dtype=t.dtype)
+        return torch.cat((t, zeros), dim=1)
+
+    qp = _pad_seq(q).view(batch, n_blk, w, h_q, head_dim)
+    kp = _pad_seq(k).view(batch, n_blk, w, h_kv, head_dim)
+    vp = _pad_seq(v).view(batch, n_blk, w, h_kv, head_dim)
+    op = _pad_seq(out).view(batch, n_blk, w, h_q, head_dim)
+    dop = _pad_seq(dout).view(batch, n_blk, w, h_q, head_dim)
+    if pad:
+        lse_p = torch.cat(
+            (lse_bhs, torch.full((batch, h_q, pad), 64.0, device=lse_bhs.device, dtype=torch.float32)), dim=2
+        )
+    else:
+        lse_p = lse_bhs
+    lp = lse_p.view(batch, h_q, n_blk, w).transpose(1, 2).contiguous()
+
+    def _flip_pad_q(t: torch.Tensor) -> torch.Tensor:
+        z = torch.zeros((batch, n_blk - 1, 1, t.shape[3], t.shape[4]), device=t.device, dtype=t.dtype)
+        return torch.cat((t[:, 1:, :-1].flip(2), z), dim=2)
+
+    def _flip_pad_kv(t: torch.Tensor) -> torch.Tensor:
+        z = torch.zeros((batch, n_blk - 1, 1, t.shape[3], t.shape[4]), device=t.device, dtype=t.dtype)
+        return torch.cat((t[:, :-1, 1:].flip(2), z), dim=2)
+
+    l_cross = torch.cat(
+        (
+            lp[:, 1:, :, :-1].flip(3),
+            torch.full((batch, n_blk - 1, h_q, 1), 64.0, device=lp.device, dtype=torch.float32),
+        ),
+        dim=3,
+    )
+
+    n_same = batch * n_blk
+    n_cross = batch * (n_blk - 1)
+    q_all = torch.cat(
+        (qp.reshape(n_same, w, h_q, head_dim), _flip_pad_q(qp).reshape(n_cross, w, h_q, head_dim)), dim=0
+    )
+    k_all = torch.cat(
+        (kp.reshape(n_same, w, h_kv, head_dim), _flip_pad_kv(kp).reshape(n_cross, w, h_kv, head_dim)), dim=0
+    )
+    v_all = torch.cat(
+        (vp.reshape(n_same, w, h_kv, head_dim), _flip_pad_kv(vp).reshape(n_cross, w, h_kv, head_dim)), dim=0
+    )
+    o_all = torch.cat(
+        (op.reshape(n_same, w, h_q, head_dim), _flip_pad_q(op).reshape(n_cross, w, h_q, head_dim)), dim=0
+    )
+    do_all = torch.cat(
+        (dop.reshape(n_same, w, h_q, head_dim), _flip_pad_q(dop).reshape(n_cross, w, h_q, head_dim)), dim=0
+    )
+    l_all = torch.cat((lp.reshape(n_same, h_q, w), l_cross.reshape(n_cross, h_q, w)), dim=0)
+
+    dq_all, dk_all, dv_all = causal_bwd_fn(do_all, q_all, k_all, v_all, o_all, l_all, scale=scale)
+
+    dq_same = dq_all[:n_same].reshape(batch, n_blk, w, h_q, head_dim).clone()
+    dk_same = dk_all[:n_same].reshape(batch, n_blk, w, h_kv, head_dim).clone()
+    dv_same = dv_all[:n_same].reshape(batch, n_blk, w, h_kv, head_dim).clone()
+
+    dq_same[:, 1:, :-1] += dq_all[n_same:].reshape(batch, n_blk - 1, w, h_q, head_dim)[:, :, :-1].flip(2)
+    dk_same[:, :-1, 1:] += dk_all[n_same:].reshape(batch, n_blk - 1, w, h_kv, head_dim)[:, :, :-1].flip(2)
+    dv_same[:, :-1, 1:] += dv_all[n_same:].reshape(batch, n_blk - 1, w, h_kv, head_dim)[:, :, :-1].flip(2)
+
+    return (
+        dq_same.reshape(batch, seq_pad, h_q, head_dim)[:, :seq].contiguous(),
+        dk_same.reshape(batch, seq_pad, h_kv, head_dim)[:, :seq].contiguous(),
+        dv_same.reshape(batch, seq_pad, h_kv, head_dim)[:, :seq].contiguous(),
+    )
+
+
+class _FA4SlidingTwoTri(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: int, scale: float):
+        out, lse = _fa4_call_fwd(q, k, v, window=window, scale=scale)
+        ctx.save_for_backward(q, k, v, out, lse)
+        ctx.window = window
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, out, lse = ctx.saved_tensors
+        dq, dk, dv = _two_tri_sliding_bwd_with_fn(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            window=ctx.window,
+            scale=ctx.scale,
+            causal_bwd_fn=_fa4_call_causal_bwd,
+        )
         return dq, dk, dv, None, None
 
 
@@ -308,6 +521,46 @@ def _build_runner(
 
         def run_fwd(q, k, v):
             return _FA4FwdFA2Bwd.apply(q, k, v, window, scale)
+
+        return run_fwd, True
+
+    if mode == "fa4_full":
+        from flash_attn.cute import flash_attn_func  # noqa: PLC0415
+
+        def run_fwd(q, k, v):
+            out = flash_attn_func(q, k, v, causal=True, window_size=(window - 1, 0), softmax_scale=scale)
+            return out[0] if isinstance(out, tuple) else out
+
+        return run_fwd, True
+
+    if mode == "fa4_two_tri":
+
+        def run_fwd(q, k, v):
+            return _FA4SlidingTwoTri.apply(q, k, v, window, scale)
+
+        return run_fwd, True
+
+    if mode in ("flex_flash", "flex_flash_b256"):
+        block_size: int | tuple[int, int] = (256, 128) if mode == "flex_flash_b256" else 128
+        block_mask = _make_pure_causal_block_mask(seq, window, device, block_size=block_size)
+        # dynamic=False specializes the captured window int so Inductor FLASH's CuteDSL template
+        # never rejects it via _has_unsupported_captured_scalars.
+        compiled_flex = torch.compile(flex_attention, dynamic=False)
+
+        def run_fwd(q, k, v):
+            # Pass zero-copy [B, H, S, D] views of [B, S, H, D]; Inductor's flash_attention CuteDSL
+            # template transposes back to contiguous [B, S, H, D] and preserves input strides on out.
+            out = compiled_flex(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                block_mask=block_mask,
+                scale=scale,
+                enable_gqa=(heads != kv_heads),
+                kernel_options={"BACKEND": "FLASH"},
+            )
+            out_bshd = out.transpose(1, 2)
+            return out_bshd if out_bshd.is_contiguous() else out_bshd.contiguous()
 
         return run_fwd, True
 
@@ -438,7 +691,9 @@ def _run_single_mode(args: argparse.Namespace) -> dict[str, Any]:
             record["bwd_x25_ms"] = round(bwd_ms * args.layers, 2)
             record["total_x25_ms"] = round(total_ms * args.layers, 2)
     except Exception as exc:
-        record["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        record["error"] = f"{type(exc).__name__}: {str(exc)[:600]}"
+        if args.mode.startswith(("fa4_", "flex_flash")):
+            record["fa4_api"] = _probe_fa4_api_info()
 
     return record
 

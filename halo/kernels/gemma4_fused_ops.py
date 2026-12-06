@@ -42,6 +42,7 @@ _GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
 _fa2_available: bool | None = None
 _fa4_available: bool | None = None
 _fa4_fallback_warned = False
+_sliding_active_logged = False
 
 _QKV_PERSISTENT_CTAS = 512
 _QKV_BWD_MIN_ROWS_PER_CTA = 64
@@ -202,11 +203,160 @@ def _packed_gelu_tanh(gate_up: torch.Tensor) -> torch.Tensor:
     return F.gelu(gate, approximate="tanh") * up
 
 
+def _packed_gelu_tanh_bwd(gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+    if gate_up.is_cuda and triton is not None:
+        from halo.kernels.fused_glu import GluCombine, _as_rows, _glu_backward, fused_glu_enabled  # noqa: PLC0415
+
+        if fused_glu_enabled():
+            rows2d = _as_rows(gate_up)
+            width = rows2d.shape[-1] // 2
+            grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+            _glu_backward(
+                rows2d[:, :width],
+                rows2d[:, width:],
+                grad_out,
+                grad[:, :width],
+                grad[:, width:],
+                GluCombine.gelu_tanh(),
+            )
+            return grad.view(gate_up.shape)
+    with torch.enable_grad():
+        gu = gate_up.detach().requires_grad_(True)
+        gate, up = gu.chunk(2, dim=-1)
+        act = F.gelu(gate, approximate="tanh") * up
+        (d_gu,) = torch.autograd.grad(act, gu, grad_out)
+    return d_gu
+
+
 def fused_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` via one fused gate+up GEMM, packed tanh-GeGLU, and ``down_proj``."""
     gate_up = fused_gate_up_linear(x, mlp.gate_proj.weight, mlp.up_proj.weight)
     activated = _packed_gelu_tanh(gate_up)
     return F.linear(activated, mlp.down_proj.weight)
+
+
+class _FusedGemma4MLPFwdJoin(torch.autograd.Function):
+    """Join a side-stream forward-only dense MLP back onto ``current`` stream; backward runs 100% on ``current``.
+
+    Because ``apply`` executes on ``current`` stream after ``self.experts(...)``, PyTorch autograd schedules
+    ``backward`` (and every ``AccumulateGrad`` / FSDP2 post-backward hook) exclusively on ``current`` stream,
+    eliminating any side-stream ``dw_*`` race with FSDP2 ``reduce_scatter`` even under ``grad_accum > 1``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+        mlp_out: torch.Tensor,
+        gate_up: torch.Tensor,
+        activated: torch.Tensor,
+        side: torch.cuda.Stream | None,
+    ) -> torch.Tensor:
+        if x.is_cuda and side is not None:
+            current = torch.cuda.current_stream(x.device)
+            current.wait_stream(side)
+            mlp_out.record_stream(current)
+            gate_up.record_stream(current)
+            activated.record_stream(current)
+        ctx.save_for_backward(x, w_gate, w_up, w_down, gate_up, activated)
+        return mlp_out.view_as(mlp_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, w_gate, w_up, w_down, gate_up, activated = ctx.saved_tensors
+        needs_x, needs_gate, needs_up, needs_down = ctx.needs_input_grad[:4]
+        m = w_gate.shape[0]
+
+        dw_down = None
+        if needs_down:
+            grad_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            act_2d = activated.reshape(-1, activated.shape[-1])
+            dw_down = torch.matmul(grad_2d.t(), act_2d)
+
+        dx = dw_gate = dw_up = None
+        if needs_x or needs_gate or needs_up:
+            grad_act = torch.matmul(grad_out, w_down)
+            grad_gate_up = _packed_gelu_tanh_bwd(gate_up, grad_act)
+            if needs_gate or needs_up:
+                gu_2d = grad_gate_up.reshape(-1, grad_gate_up.shape[-1])
+                x_2d = x.reshape(-1, x.shape[-1])
+                if needs_gate and needs_up:
+                    dw_cat = torch.matmul(gu_2d.t(), x_2d)
+                    dw_gate = dw_cat[:m]
+                    dw_up = dw_cat[m:]
+                elif needs_gate:
+                    dw_gate = torch.matmul(gu_2d[:, :m].t(), x_2d)
+                else:
+                    dw_up = torch.matmul(gu_2d[:, m:].t(), x_2d)
+            if needs_x:
+                w_cat = torch.cat((w_gate, w_up), dim=0)
+                dx = torch.matmul(grad_gate_up, w_cat)
+
+        return dx, dw_gate, dw_up, dw_down, None, None, None, None
+
+
+def start_fused_mlp_fwd_on_side(
+    mlp: nn.Module,
+    x: torch.Tensor,
+    side: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Launch Gemma 4's dense MLP forward on ``side`` stream inside ``torch.no_grad()``.
+
+    No autograd nodes are recorded on ``side``. Pair with :func:`join_fused_mlp_fwd_from_side` on
+    ``current`` stream so forward overlaps ``router -> DeepEP -> experts`` while backward executes
+    100% synchronously on ``current`` stream (zero FSDP2 ``reduce_scatter`` race).
+    """
+    w_gate = mlp.gate_proj.weight
+    w_up = mlp.up_proj.weight
+    w_down = mlp.down_proj.weight
+    need_save = torch.is_grad_enabled() and any(t.requires_grad for t in (x, w_gate, w_up, w_down))
+
+    if x.is_cuda and side is not None:
+        current = torch.cuda.current_stream(x.device)
+        side.wait_stream(current)
+        x.record_stream(side)
+        w_gate.record_stream(side)
+        w_up.record_stream(side)
+        w_down.record_stream(side)
+        with torch.cuda.stream(side), torch.no_grad():
+            w_cat = torch.cat((w_gate, w_up), dim=0)
+            gate_up = F.linear(x, w_cat)
+            activated = _packed_gelu_tanh(gate_up)
+            mlp_out = F.linear(activated, w_down)
+    else:
+        with torch.no_grad():
+            w_cat = torch.cat((w_gate, w_up), dim=0)
+            gate_up = F.linear(x, w_cat)
+            activated = _packed_gelu_tanh(gate_up)
+            mlp_out = F.linear(activated, w_down)
+
+    if need_save:
+        return mlp_out, gate_up, activated
+    return mlp_out, None, None
+
+
+def join_fused_mlp_fwd_from_side(
+    mlp: nn.Module,
+    x: torch.Tensor,
+    mlp_out: torch.Tensor,
+    gate_up: torch.Tensor | None,
+    activated: torch.Tensor | None,
+    side: torch.cuda.Stream | None,
+) -> torch.Tensor:
+    """Join ``side`` onto ``current`` stream and attach the ``current``-stream backward node."""
+    w_gate = mlp.gate_proj.weight
+    w_up = mlp.up_proj.weight
+    w_down = mlp.down_proj.weight
+    if gate_up is None or activated is None or not torch.is_grad_enabled():
+        if x.is_cuda and side is not None:
+            current = torch.cuda.current_stream(x.device)
+            current.wait_stream(side)
+            mlp_out.record_stream(current)
+        return mlp_out
+    return _FusedGemma4MLPFwdJoin.apply(x, w_gate, w_up, w_down, mlp_out, gate_up, activated, side)
 
 
 # ---------------------------------------------------------------------------
@@ -787,6 +937,17 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
         return dq, dk, dv, None, None, None
 
 
+def _log_sliding_active_once(backend: str, q: torch.Tensor, k: torch.Tensor, window: int) -> None:
+    """Emit a single per-rank INFO line the first time the Gemma 4 sliding fast path executes."""
+    global _sliding_active_logged
+    if not _sliding_active_logged:
+        _sliding_active_logged = True
+        logger.info(
+            f"[gemma4] sliding fast path active: backend={backend} "
+            f"q={tuple(q.shape)} kv={tuple(k.shape)} window={int(window)} dtype={q.dtype}"
+        )
+
+
 def gemma4_sliding_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -806,6 +967,7 @@ def gemma4_sliding_attention(
         return None
     if backend == "fa4_fa2":
         if _has_fa4() and _has_fa2():
+            _log_sliding_active_once("fa4_fa2", q, k, window)
             return _FA4FwdFA2BwdSliding.apply(q, k, v, int(window), float(scale), bool(deterministic))
         if not _fa4_fallback_warned:
             _fa4_fallback_warned = True
@@ -817,6 +979,7 @@ def gemma4_sliding_attention(
     if backend == "fa2" and _has_fa2():
         from flash_attn import flash_attn_func  # noqa: PLC0415
 
+        _log_sliding_active_once("fa2", q, k, window)
         return flash_attn_func(
             q.contiguous(),
             k.contiguous(),

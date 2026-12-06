@@ -53,6 +53,13 @@ def _num_warps_for_block(block_d: int) -> int:
     return 2
 
 
+def _num_warps_for_fused_chain_bwd(block_d: int) -> int:
+    """Use 16 warps (512 threads) at ``BLOCK_D >= 4096`` to halve per-thread registers and avoid local-memory spills."""
+    if block_d >= 4096:
+        return 16
+    return _num_warps_for_block(block_d)
+
+
 def _small_d_rows(block_d: int) -> int:
     return 8 if block_d <= 256 else 4
 
@@ -825,7 +832,7 @@ class _FusedPostAttnAddTriNorm(torch.autograd.Function):
             NEED_W_RTR=need_w_rtr,
             NEED_W_PRE2=need_w_pre2,
             BLOCK_D=block_d,
-            num_warps=_num_warps_for_block(block_d),
+            num_warps=_num_warps_for_fused_chain_bwd(block_d),
         )
 
         if any_w_grad:
@@ -994,7 +1001,7 @@ class _FusedPostFFNDualNormResidual(torch.autograd.Function):
             NEED_W2=need_w2,
             NEED_W_POST=need_w_post,
             BLOCK_D=block_d,
-            num_warps=_num_warps_for_block(block_d),
+            num_warps=_num_warps_for_fused_chain_bwd(block_d),
         )
 
         if any_w_grad:
