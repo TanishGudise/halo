@@ -118,6 +118,9 @@ def sweep_ep_grads(model: torch.nn.Module) -> None:
         _top_level_model=lambda: model,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    # The single-group sweep offers its expert divide to the step first; with no clip installed here it keeps the
+    # in-place divide.
+    host._defer_expert_divide = MethodType(DistributedTrainerMixin._defer_expert_divide, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
 
 
