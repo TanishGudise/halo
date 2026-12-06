@@ -480,7 +480,7 @@ def apply_fsdp2_per_layer(
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         # Only chain linear (non-looped) stacks so every prefetched unit is guaranteed to run next.
-        if dp_mesh.size() > 1 and all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
+        if dp_mesh is not None and dp_mesh.size() > 1 and all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
             _install_forward_prefetch(model, embed_backbone, units, layers, splits)
         if split_off and is_global_main_process():
             logger.info(

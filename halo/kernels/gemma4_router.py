@@ -99,7 +99,6 @@ if triton is not None:
         e = tl.arange(0, E_PAD)
         e_mask = e < E
 
-        scale_vec = tl.load(scale_ptr + e, mask=e_mask, other=0.0).to(tl.float32)
         d_scale_acc = tl.zeros((E_PAD,), dtype=tl.float32)
 
         for row in range(pid, n_rows, num_ctas):
@@ -123,7 +122,7 @@ if triton is not None:
                 w_renorm = p_k * inv_sum
                 if NEED_SCALE_GRAD:
                     d_scale_acc += tl.where(e == idx, g_k * w_renorm, 0.0)
-                s_k = tl.sum(tl.where(e == idx, scale_vec, 0.0), axis=0)
+                s_k = tl.load(scale_ptr + idx).to(tl.float32)
                 dot_renorm += (g_k * s_k) * w_renorm
 
             # Pass 2: scatter g_p_k = (g_k * s_k - dot_renorm) * inv_sum into sparse d_p[e], then softmax bwd.
@@ -133,7 +132,7 @@ if triton is not None:
                 idx = tl.load(indices_ptr + base_k + k)
                 p_k = tl.load(topk_probs_ptr + base_k + k).to(tl.float32)
                 g_k = tl.load(d_weights_ptr + base_k + k).to(tl.float32)
-                s_k = tl.sum(tl.where(e == idx, scale_vec, 0.0), axis=0)
+                s_k = tl.load(scale_ptr + idx).to(tl.float32)
                 g_p_k = (g_k * s_k - dot_renorm) * inv_sum
                 d_p += tl.where(e == idx, g_p_k, 0.0)
                 dot_sm += p_k * g_p_k

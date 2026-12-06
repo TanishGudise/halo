@@ -121,6 +121,13 @@ def _row_tile_for_hidden(hidden: int) -> tuple[int, int]:
     return _BLOCK_H, 4
 
 
+def _unpermute_bwd_tile_for_hidden(hidden: int) -> tuple[int, int]:
+    """Exact-divisor tile for ``_weighted_unpermute_bwd_kernel`` (e.g. ``2816 = 11 * 256`` -> 0% tail waste, 4x lower regs)."""
+    if hidden % 1024 != 0 and hidden % 256 == 0:
+        return 256, 2
+    return _BLOCK_H, 4
+
+
 def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
@@ -232,6 +239,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
+            block_h, num_warps = _unpermute_bwd_tile_for_hidden(hidden)
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -243,7 +251,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=block_h,
+                num_warps=num_warps,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

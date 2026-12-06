@@ -1104,5 +1104,163 @@ def test_small_batch_token_threshold_and_mlp_overlap_default():
     assert gemma4_fused_ops._qkv_persistent_ctas(16384 * 32) == 512
 
 
+@pytest.mark.parametrize(
+    "requires_flags", [(True, True, True, True), (False, True, False, True), (True, False, True, False)]
+)
+def test_mlp_overlap_fwd_only_exact_fwd_and_bwd_parity(requires_flags):
+    """Forward-only side-stream MLP overlap (``start_fused_mlp_fwd_on_side`` + ``join_fused_mlp_fwd_from_side``)
+    matches eager ``Gemma4TextMLP`` in forward and backward and releases saved intermediates under ``no_grad``."""
+    from transformers import Gemma4TextConfig  # noqa: PLC0415
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextMLP  # noqa: PLC0415
+
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        join_fused_mlp_fwd_from_side,
+        start_fused_mlp_fwd_on_side,
+    )
+
+    torch.manual_seed(77)
+    cfg = Gemma4TextConfig(hidden_size=48, intermediate_size=96, hidden_activation="gelu_pytorch_tanh")
+    mlp_ref = Gemma4TextMLP(cfg, layer_idx=0)
+    mlp_got = copy.deepcopy(mlp_ref)
+
+    req_x, req_g, req_u, req_d = requires_flags
+    mlp_ref.gate_proj.weight.requires_grad_(req_g)
+    mlp_ref.up_proj.weight.requires_grad_(req_u)
+    mlp_ref.down_proj.weight.requires_grad_(req_d)
+    mlp_got.gate_proj.weight.requires_grad_(req_g)
+    mlp_got.up_proj.weight.requires_grad_(req_u)
+    mlp_got.down_proj.weight.requires_grad_(req_d)
+
+    x_base = torch.randn(2, 16, 48)
+    grad_out = torch.randn_like(x_base)
+    x_ref = x_base.clone().requires_grad_(req_x)
+    x_got = x_base.clone().requires_grad_(req_x)
+
+    out_ref = mlp_ref(x_ref)
+    out_ref.backward(grad_out)
+
+    mlp_out_side, gate_up_side, act_side = start_fused_mlp_fwd_on_side(mlp_got, x_got, None)
+    assert gate_up_side is not None and act_side is not None
+    out_got = join_fused_mlp_fwd_from_side(mlp_got, x_got, mlp_out_side, gate_up_side, act_side, None)
+    out_got.backward(grad_out)
+
+    torch.testing.assert_close(out_got, out_ref, rtol=1e-5, atol=1e-5)
+    if req_x:
+        torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert x_got.grad is None
+    for attr, req in (("gate_proj", req_g), ("up_proj", req_u), ("down_proj", req_d)):
+        g_got = getattr(mlp_got, attr).weight.grad
+        g_ref = getattr(mlp_ref, attr).weight.grad
+        if req:
+            torch.testing.assert_close(g_got, g_ref, rtol=1e-5, atol=1e-5)
+        else:
+            assert g_got is None
+
+    # Under no_grad (e.g., checkpointing forward pass / eval), intermediates are not retained.
+    with torch.no_grad():
+        no_grad_out, gu_ng, act_ng = start_fused_mlp_fwd_on_side(mlp_got, x_base, None)
+        assert gu_ng is None and act_ng is None
+        joined_ng = join_fused_mlp_fwd_from_side(mlp_got, x_base, no_grad_out, gu_ng, act_ng, None)
+        torch.testing.assert_close(joined_ng, out_ref.detach(), rtol=1e-5, atol=1e-5)
+
+
+def test_sliding_fast_path_logs_once_per_rank(monkeypatch, caplog):
+    """``gemma4_sliding_attention`` logs ``[gemma4] sliding fast path active`` exactly once per rank."""
+    import logging  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    monkeypatch.setattr(gemma4_fused_ops, "_sliding_active_logged", False)
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa4", lambda: True)
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa2", lambda: True)
+    monkeypatch.setenv(gemma4_fused_ops.GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
+    monkeypatch.setattr(
+        gemma4_fused_ops._FA4FwdFA2BwdSliding, "apply", staticmethod(lambda q, *a: torch.zeros_like(q))
+    )
+
+    q = torch.zeros(1, 16, 4, 256, dtype=torch.bfloat16)
+    k = torch.zeros(1, 16, 2, 256, dtype=torch.bfloat16)
+    v = torch.zeros(1, 16, 2, 256, dtype=torch.bfloat16)
+
+    with caplog.at_level(logging.INFO, logger=gemma4_fused_ops.__name__):
+        gemma4_fused_ops.gemma4_sliding_attention(q, k, v, window=1024, scale=1.0)
+        gemma4_fused_ops.gemma4_sliding_attention(q, k, v, window=1024, scale=1.0)
+
+    active_lines = [r.message for r in caplog.records if "[gemma4] sliding fast path active:" in r.message]
+    assert len(active_lines) == 1
+    assert "backend=fa4_fa2" in active_lines[0]
+    assert "window=1024" in active_lines[0]
+
+
+@pytest.mark.parametrize("shape", [(1, 16, 16), (2, 12, 16), (1, 48, 16), (2, 37, 16), (5, 32, 16)])
+def test_probe_two_triangle_pure_causal_sliding_bwd_exact(shape):
+    """Exact two-triangle pure-causal sliding backward matches FP32 sliding reference on every sequence shape."""
+    from tests.gpu.profiling import benchmark_gemma4_sliding_probe as probe  # noqa: PLC0415
+
+    assert {"fa4_full", "fa4_two_tri", "flex_flash", "flex_flash_b256"} <= set(probe.ALL_MODES)
+
+    batch, seq, window = shape
+    h_q, h_kv, head_dim, scale = 4, 2, 8, 0.5
+    torch.manual_seed(17 + seq)
+    q = torch.randn(batch, seq, h_q, head_dim)
+    k = torch.randn(batch, seq, h_kv, head_dim)
+    v = torch.randn(batch, seq, h_kv, head_dim)
+    dout = torch.randn(batch, seq, h_q, head_dim)
+
+    ref_out, ref_dq, ref_dk, ref_dv = probe._fp32_sliding_reference(q, k, v, dout, window=window, scale=scale)
+
+    # Exact forward LSE for the sliding mask (mirrors _fa4_call_fwd's output).
+    rep = h_q // h_kv
+    pos = torch.arange(seq)
+    allowed = (pos[None, :] <= pos[:, None]) & ((pos[:, None] - pos[None, :]) < window)
+    scores = torch.matmul(q.transpose(1, 2), k.transpose(1, 2).repeat_interleave(rep, dim=1).transpose(-1, -2)) * scale
+    lse = torch.logsumexp(scores.masked_fill(~allowed, float("-inf")), dim=-1)
+
+    def _causal_bwd_ref(d_o, q_i, k_i, v_i, o_i, lse_i, *, scale):
+        b_i, s_i, hq_i, d_i = q_i.shape
+        hkv_i = k_i.shape[2]
+        r_i = hq_i // hkv_i
+        qt = q_i.transpose(1, 2)
+        kt = k_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
+        vt = v_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
+        ot = o_i.transpose(1, 2)
+        dot = d_o.transpose(1, 2)
+        p_idx = torch.arange(s_i)
+        causal = p_idx[None, :] <= p_idx[:, None]
+        sc = (torch.matmul(qt, kt.transpose(-1, -2)) * scale).masked_fill(~causal, float("-inf"))
+        probs = torch.exp(sc - lse_i.unsqueeze(-1))
+        d_vec = (dot * ot).sum(dim=-1, keepdim=True)
+        dv_rep = torch.matmul(probs.transpose(-1, -2), dot)
+        ds = probs * (torch.matmul(dot, vt.transpose(-1, -2)) - d_vec) * scale
+        dq = torch.matmul(ds, kt).transpose(1, 2).contiguous()
+        dk = (
+            torch.matmul(ds.transpose(-1, -2), qt)
+            .view(b_i, hkv_i, r_i, s_i, d_i)
+            .sum(dim=2)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        dv = dv_rep.view(b_i, hkv_i, r_i, s_i, d_i).sum(dim=2).transpose(1, 2).contiguous()
+        return dq, dk, dv
+
+    got_dq, got_dk, got_dv = probe._two_tri_sliding_bwd_with_fn(
+        dout, q, k, v, ref_out, lse, window=window, scale=scale, causal_bwd_fn=_causal_bwd_ref
+    )
+    torch.testing.assert_close(got_dq, ref_dq, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(got_dk, ref_dk, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(got_dv, ref_dv, rtol=1e-5, atol=1e-5)
+
+
+def test_non_gemm_tiling_and_warp_heuristics():
+    """Verify exact-divisor unpermute-bwd tiling for H=2816 and 16-warp register-spill guard at BLOCK_D=4096."""
+    from halo.kernels import gemma4_norms, moe_permute  # noqa: PLC0415
+
+    assert moe_permute._unpermute_bwd_tile_for_hidden(2816) == (256, 2)
+    assert moe_permute._unpermute_bwd_tile_for_hidden(2048) == (1024, 4)
+    assert gemma4_norms._num_warps_for_fused_chain_bwd(4096) == 16
+    assert gemma4_norms._num_warps_for_fused_chain_bwd(1024) == 4
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
