@@ -92,6 +92,9 @@ the default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
+  - `HALO_GEMMA4_SLIDING_BACKEND=stock` (or `fa2`) on every rank: switches Gemma 4's
+    `head_dim=256` sliding-window layers off the default `fa4_fa2` hybrid (FA4 forward
+    with FA2 backward) to pure FA2 or stock `sdpa_flex_sliding`.
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

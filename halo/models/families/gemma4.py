@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 
 import torch
 import torch.nn as nn
@@ -23,6 +24,8 @@ from halo.kernels.gemma4_fused_ops import (
     fused_gemma4_mlp,
     fused_qkv_linear,
     fused_qkv_rms_norm,
+    gemma4_sliding_attention,
+    gemma4_sliding_backend,
     get_mlp_overlap_stream,
 )
 from halo.kernels.gemma4_norms import (
@@ -31,6 +34,7 @@ from halo.kernels.gemma4_norms import (
     gemma4_rms_norm_forward,
 )
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -48,6 +52,13 @@ _MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", True)
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_DECODER_LAYER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
+UPSTREAM_CREATE_CAUSAL_MASK = gemma4_modeling.create_causal_mask
+UPSTREAM_CREATE_SLIDING_MASK = gemma4_modeling.create_sliding_window_causal_mask
+
+# Stamped on a sliding mask built by ``Gemma4TextModel.forward`` when ``create_causal_mask`` returned None
+# (unpacked, unpadded, cache-free single-document sequence), proving pure causal sliding-window semantics.
+_PURE_CAUSAL_SLIDING_ATTR = "_halo_pure_causal_sliding"
+_mask_tag_state = threading.local()
 
 _EXPECTED_DECODER_PARAMS = (
     "self",
@@ -317,8 +328,62 @@ def _decoder_layer_forward(upstream):
     return forward
 
 
+def _is_pure_causal_sliding_mask(attention_mask: torch.Tensor | None) -> bool:
+    """True when ``attention_mask`` is None or the pure causal sliding mask tagged by ``Gemma4TextModel``."""
+    return attention_mask is None or bool(getattr(attention_mask, _PURE_CAUSAL_SLIDING_ATTR, False))
+
+
+def _can_use_fast_sliding_attn(
+    attn: nn.Module,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache,
+    kwargs: dict,
+) -> bool:
+    """Whether ``attn`` is a Gemma 4 ``D=256`` causal sliding layer eligible for the ``fa4_fa2``/``fa2`` fast path."""
+    if gemma4_sliding_backend() == "stock":
+        return False
+    if not (hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float16)):
+        return False
+    if not (getattr(attn, "is_sliding", False) and getattr(attn, "is_causal", False)):
+        return False
+    window = getattr(attn, "sliding_window", None)
+    if window is None or window <= 0 or getattr(attn, "head_dim", 0) != 256:
+        return False
+    if cache is not None or not _is_pure_causal_sliding_mask(attention_mask):
+        return False
+    if attn.training and getattr(attn, "attention_dropout", 0.0) > 0.0:
+        return False
+    if kwargs.get("output_attentions", False) or kwargs.get("s_aux") is not None:
+        return False
+    return getattr(getattr(attn, "config", None), "attn_logit_softcapping", None) is None
+
+
+def _wrapped_create_causal_mask(upstream):
+    @functools.wraps(upstream)
+    def create_causal_mask(*args, **kwargs):
+        mask = upstream(*args, **kwargs)
+        _mask_tag_state.full_is_none = mask is None and kwargs.get("cache") is None
+        return mask
+
+    return create_causal_mask
+
+
+def _wrapped_create_sliding_mask(upstream):
+    @functools.wraps(upstream)
+    def create_sliding_window_causal_mask(*args, **kwargs):
+        full_is_none = getattr(_mask_tag_state, "full_is_none", False)
+        _mask_tag_state.full_is_none = False
+        mask = upstream(*args, **kwargs)
+        if full_is_none and kwargs.get("cache") is None and isinstance(mask, torch.Tensor):
+            setattr(mask, _PURE_CAUSAL_SLIDING_ATTR, True)
+        return mask
+
+    return create_sliding_window_causal_mask
+
+
 def _attention_forward(upstream):
-    """Fuses Q/K/V projection + strided Q/K/V RMSNorm while keeping RoPE and attention dispatch dynamic."""
+    """Fuses Q/K/V projection + strided Q/K/V RMSNorm and dispatches pure-causal D=256 sliding layers to FA4/FA2."""
 
     @functools.wraps(upstream)
     @takes_legacy_cache_names
@@ -331,7 +396,9 @@ def _attention_forward(upstream):
         cache=None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not _can_use_fused_qkv(self, hidden_states):
+        use_fused_qkv = _can_use_fused_qkv(self, hidden_states)
+        use_fast_sliding = _can_use_fast_sliding_attn(self, hidden_states, attention_mask, cache, kwargs)
+        if not (use_fused_qkv or use_fast_sliding):
             return upstream(
                 self,
                 hidden_states,
@@ -343,35 +410,72 @@ def _attention_forward(upstream):
             )
 
         input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings
-        head_dim = self.head_dim
-        h_q = self.q_proj.weight.shape[0] // head_dim
-        h_kv = self.k_proj.weight.shape[0] // head_dim
-        k_eq_v = self.v_proj is None
 
-        qkv = fused_qkv_linear(
-            hidden_states,
-            self.q_proj.weight,
-            self.k_proj.weight,
-            None if k_eq_v else self.v_proj.weight,
-        )
-        query_states, key_states, value_states = fused_qkv_rms_norm(
-            qkv,
-            self.q_norm.weight,
-            self.k_norm.weight,
-            h_q,
-            h_kv,
-            head_dim,
-            float(self.q_norm.eps),
-            k_eq_v=k_eq_v,
-        )
+        if use_fused_qkv:
+            head_dim = self.head_dim
+            h_q = self.q_proj.weight.shape[0] // head_dim
+            h_kv = self.k_proj.weight.shape[0] // head_dim
+            k_eq_v = self.v_proj is None
+            qkv = fused_qkv_linear(
+                hidden_states,
+                self.q_proj.weight,
+                self.k_proj.weight,
+                None if k_eq_v else self.v_proj.weight,
+            )
+            query_states, key_states, value_states = fused_qkv_rms_norm(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                h_q,
+                h_kv,
+                head_dim,
+                float(self.q_norm.eps),
+                k_eq_v=k_eq_v,
+            )
+            # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
+            query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
+            key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
+        else:
+            query_states = self.q_proj(hidden_states).view(hidden_shape)
+            query_states = self.q_norm(query_states)
+            query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
+            if self.is_kv_shared_layer:
+                key_bhs, value_bhs = shared_kv_states[self.layer_type]
+                key_states = key_bhs.transpose(1, 2)
+                value_states = value_bhs.transpose(1, 2)
+            else:
+                key_states = self.k_proj(hidden_states).view(hidden_shape)
+                value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+                key_states = self.k_norm(key_states)
+                key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
+                value_states = self.v_norm(value_states)
 
-        # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
-        query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
-        key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+        if use_fast_sliding and query_states.shape[1] == key_states.shape[1]:
+            attn_output = gemma4_sliding_attention(
+                query_states,
+                key_states,
+                value_states,
+                window=self.sliding_window,
+                scale=self.scaling,
+                deterministic=flash_attention_deterministic(),
+            )
+            if attn_output is not None:
+                if self.store_full_length_kv:
+                    shared_kv_states[self.layer_type] = key_states.transpose(1, 2), value_states.transpose(1, 2)
+                attn_output = attn_output.reshape(*input_shape, -1)
+                if not attn_output.is_contiguous():
+                    attn_output = attn_output.contiguous()
+                attn_output = self.o_proj(attn_output)
+                return attn_output, None
+
+        # Fallback / global D=512 path: [B, H, S, D] layout into ALL_ATTENTION_FUNCTIONS (sdpa_flex_sliding / sdpa).
+        query_states = query_states.transpose(1, 2)
+        key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
-        if cache is not None:
+        if cache is not None and not self.is_kv_shared_layer:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
         if self.store_full_length_kv:
             shared_kv_states[self.layer_type] = key_states, value_states
@@ -399,7 +503,7 @@ def _attention_forward(upstream):
 
 
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4's fused decoder-layer and attention forwards. Idempotent."""
+    """Install Gemma 4's fused decoder-layer, attention, and pure-causal sliding-mask patches. Idempotent."""
     global _patched
     if _patched:
         return
@@ -415,9 +519,14 @@ def apply_gemma4_patches() -> None:
     )
     patch_layer_forward(gemma4_modeling.Gemma4TextDecoderLayer, _decoder_layer_forward(UPSTREAM_DECODER_LAYER_FORWARD))
     patch_layer_forward(gemma4_modeling.Gemma4TextAttention, _attention_forward(UPSTREAM_ATTENTION_FORWARD))
+    gemma4_modeling.create_causal_mask = _wrapped_create_causal_mask(UPSTREAM_CREATE_CAUSAL_MASK)
+    gemma4_modeling.create_sliding_window_causal_mask = _wrapped_create_sliding_mask(UPSTREAM_CREATE_SLIDING_MASK)
     _patched = True
     if is_global_main_process():
-        logger.info("Gemma 4: installed fused decoder-layer (norm-chain/router/MLP) and attention (QKV+norm) forwards")
+        logger.info(
+            "Gemma 4: installed fused decoder-layer (norm-chain/router/MLP) and attention "
+            f"(QKV+norm, sliding_backend={gemma4_sliding_backend()}) forwards"
+        )
 
 
 def apply_gemma4_model_policies(model: nn.Module, model_config) -> int:

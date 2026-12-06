@@ -17,6 +17,11 @@ Designed for zero conflict with ``halo/model_loading/liger/*``, ``sdpa_flex_slid
 
 from __future__ import annotations
 
+import inspect
+import logging
+import os
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -27,6 +32,16 @@ try:
 except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     triton = None
     tl = None
+
+logger = logging.getLogger(__name__)
+
+GEMMA4_SLIDING_BACKEND_ENV = "HALO_GEMMA4_SLIDING_BACKEND"
+GEMMA4_SLIDING_BACKENDS = ("fa4_fa2", "fa2", "stock")
+_GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
+
+_fa2_available: bool | None = None
+_fa4_available: bool | None = None
+_fa4_fallback_warned = False
 
 _QKV_PERSISTENT_CTAS = 1024
 _QKV_FWD_ROWS = 4
@@ -583,6 +598,219 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
             )
 
         return dqkv, dqw, dkw, None, None, None, None, None
+
+
+def gemma4_sliding_backend() -> str:
+    """Resolved ``HALO_GEMMA4_SLIDING_BACKEND`` (``fa4_fa2``, ``fa2``, or ``stock``); default ``fa4_fa2``."""
+    raw = os.environ.get(GEMMA4_SLIDING_BACKEND_ENV, "").strip().lower()
+    if not raw:
+        return _GEMMA4_SLIDING_DEFAULT
+    if raw not in GEMMA4_SLIDING_BACKENDS:
+        raise ValueError(f"{GEMMA4_SLIDING_BACKEND_ENV}={raw!r} is not one of {GEMMA4_SLIDING_BACKENDS}")
+    return raw
+
+
+def _has_fa2() -> bool:
+    global _fa2_available
+    if _fa2_available is None:
+        try:
+            import flash_attn  # noqa: F401, PLC0415
+            import flash_attn.flash_attn_interface  # noqa: F401, PLC0415
+
+            _fa2_available = True
+        except Exception:
+            _fa2_available = False
+    return _fa2_available
+
+
+def _has_fa4() -> bool:
+    global _fa4_available
+    if _fa4_available is None:
+        try:
+            import flash_attn.cute.interface  # noqa: F401, PLC0415
+
+            _fa4_available = True
+        except Exception:
+            _fa4_available = False
+    return _fa4_available
+
+
+def _align_lse_for_fa2(lse: torch.Tensor, batch: int, seq: int, heads: int) -> torch.Tensor:
+    """Ensure ``softmax_lse`` is contiguous fp32 ``[B, H, S]`` as required by ``flash_attn::_flash_attn_backward``."""
+    lse_f = lse.float()
+    if lse_f.ndim == 3 and lse_f.shape == (batch, seq, heads) and seq != heads:
+        lse_f = lse_f.transpose(1, 2)
+    return lse_f.contiguous()
+
+
+def _fa4_sliding_fwd(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, window: int, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run FA4 CuTe SM100 forward on ``[B, S, H, D]`` and return ``(out, lse_bhs)``."""
+    from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
+
+    fn = getattr(cute_iface, "_flash_attn_fwd", None) or cute_iface.flash_attn_func
+    sig = inspect.signature(fn)
+    kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True, "window_size": (window - 1, 0)}
+    if "return_lse" in sig.parameters:
+        kwargs["return_lse"] = True
+    elif "return_softmax_lse" in sig.parameters:
+        kwargs["return_softmax_lse"] = True
+    if "window_size" not in sig.parameters and "window_size_left" in sig.parameters:
+        kwargs.pop("window_size")
+        kwargs["window_size_left"] = window - 1
+        kwargs["window_size_right"] = 0
+    res = fn(q, k, v, **kwargs)
+    if not isinstance(res, tuple) or len(res) < 2:
+        raise RuntimeError("FA4 forward did not return (out, softmax_lse)")
+    out, lse = res[0], res[1]
+    return out, _align_lse_for_fa2(lse, q.shape[0], q.shape[1], q.shape[2])
+
+
+def _fa2_sliding_bwd(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    window: int,
+    scale: float,
+    deterministic: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run ``flash_attn::_flash_attn_backward`` with separate ``window_size_left`` / ``window_size_right`` args."""
+    from flash_attn import flash_attn_interface as fa2_iface  # noqa: PLC0415
+
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    dout_c = dout.contiguous()
+    lse_c = _align_lse_for_fa2(lse_bhs, q.shape[0], q.shape[1], q.shape[2])
+    bwd_fn = fa2_iface._flash_attn_backward
+    try:
+        # Matches flash-attn 2.7.4+ torch.ops.flash_attn._flash_attn_backward with separate
+        # window_size_left / window_size_right integer arguments.
+        bwd_fn(
+            dout_c,
+            q,
+            k,
+            v,
+            out,
+            lse_c,
+            dq,
+            dk,
+            dv,
+            0.0,
+            float(scale),
+            True,
+            window - 1,
+            0,
+            0.0,
+            None,
+            deterministic,
+            None,
+        )
+    except TypeError:
+        bwd_fn(
+            dout_c,
+            q,
+            k,
+            v,
+            out,
+            lse_c,
+            dq,
+            dk,
+            dv,
+            0.0,
+            float(scale),
+            True,
+            (window - 1, 0),
+            0.0,
+            None,
+            deterministic,
+            None,
+        )
+    return dq, dk, dv
+
+
+class _FA4FwdFA2BwdSliding(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        window: int,
+        scale: float,
+        deterministic: bool,
+    ) -> torch.Tensor:
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        out, lse_bhs = _fa4_sliding_fwd(qc, kc, vc, window=window, scale=scale)
+        ctx.save_for_backward(qc, kc, vc, out, lse_bhs)
+        ctx.window = window
+        ctx.scale = scale
+        ctx.deterministic = deterministic
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        qc, kc, vc, out, lse_bhs = ctx.saved_tensors
+        dq, dk, dv = _fa2_sliding_bwd(
+            grad_out,
+            qc,
+            kc,
+            vc,
+            out,
+            lse_bhs,
+            window=ctx.window,
+            scale=ctx.scale,
+            deterministic=ctx.deterministic,
+        )
+        return dq, dk, dv, None, None, None
+
+
+def gemma4_sliding_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    window: int,
+    scale: float,
+    deterministic: bool = False,
+) -> torch.Tensor | None:
+    """Causal sliding-window attention on native ``[B, S, H, D]`` tensors via ``fa4_fa2`` or ``fa2``.
+
+    Returns ``None`` when ``HALO_GEMMA4_SLIDING_BACKEND=stock`` or when FlashAttention is unavailable.
+    """
+    global _fa4_fallback_warned
+    backend = gemma4_sliding_backend()
+    if backend == "stock":
+        return None
+    if backend == "fa4_fa2":
+        if _has_fa4() and _has_fa2():
+            return _FA4FwdFA2BwdSliding.apply(q, k, v, int(window), float(scale), bool(deterministic))
+        if not _fa4_fallback_warned:
+            _fa4_fallback_warned = True
+            logger.warning(
+                "HALO_GEMMA4_SLIDING_BACKEND=fa4_fa2 requested but flash_attn.cute/flash_attn unavailable; "
+                "falling back to 'fa2'."
+            )
+        backend = "fa2"
+    if backend == "fa2" and _has_fa2():
+        from flash_attn import flash_attn_func  # noqa: PLC0415
+
+        return flash_attn_func(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            dropout_p=0.0,
+            softmax_scale=float(scale),
+            causal=True,
+            window_size=(int(window) - 1, 0),
+            deterministic=bool(deterministic),
+        )
+    return None
 
 
 def fused_qkv_rms_norm(

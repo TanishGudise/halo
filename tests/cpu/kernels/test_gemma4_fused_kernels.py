@@ -757,5 +757,232 @@ def test_apply_gemma4_patches_matches_upstream_5_24_signatures(monkeypatch):
     gemma4_family.apply_gemma4_patches()
 
 
+def test_gemma4_sliding_backend_env_and_rank_uniform(monkeypatch):
+    """``HALO_GEMMA4_SLIDING_BACKEND`` resolves cleanly, rejects typos, and is registered in rank-uniform settings."""
+    from halo.distributed import rank_uniform_env  # noqa: PLC0415
+    from halo.kernels.gemma4_fused_ops import GEMMA4_SLIDING_BACKEND_ENV, gemma4_sliding_backend  # noqa: PLC0415
+
+    monkeypatch.delenv(GEMMA4_SLIDING_BACKEND_ENV, raising=False)
+    assert gemma4_sliding_backend() == "fa4_fa2"
+    assert rank_uniform_env.rank_uniform_settings()[GEMMA4_SLIDING_BACKEND_ENV] == "fa4_fa2"
+
+    for val in ("fa4_fa2", "fa2", "stock"):
+        monkeypatch.setenv(GEMMA4_SLIDING_BACKEND_ENV, val)
+        assert gemma4_sliding_backend() == val
+        assert rank_uniform_env.rank_uniform_settings()[GEMMA4_SLIDING_BACKEND_ENV] == val
+
+    monkeypatch.setenv(GEMMA4_SLIDING_BACKEND_ENV, "bogus")
+    with pytest.raises(ValueError, match=GEMMA4_SLIDING_BACKEND_ENV):
+        gemma4_sliding_backend()
+
+
+def test_gemma4_sliding_dispatch_gates_global_mask_and_stock_fallback(monkeypatch):
+    """Global D=512 always hits ALL_ATTENTION_FUNCTIONS; D=256 sliding uses fast path only on pure causal + non-stock."""
+    import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling  # noqa: PLC0415
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig  # noqa: PLC0415
+
+    from halo.kernels.gemma4_fused_ops import GEMMA4_SLIDING_BACKEND_ENV  # noqa: PLC0415
+
+    cfg = Gemma4TextConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_global_key_value_heads=1,
+        head_dim=256,
+        global_head_dim=512,
+        attention_k_eq_v=True,
+        sliding_window=1024,
+        layer_types=["sliding_attention", "full_attention"],
+        num_kv_shared_layers=0,
+        _attn_implementation="eager",
+    )
+    sliding_attn = gemma4_modeling.Gemma4TextAttention(cfg, layer_idx=0).to(torch.bfloat16)
+    global_attn = gemma4_modeling.Gemma4TextAttention(cfg, layer_idx=1).to(torch.bfloat16)
+    patched_attn = gemma4_family._attention_forward(gemma4_family.UPSTREAM_ATTENTION_FORWARD)
+
+    b, s = 1, 8
+    x = torch.randn(b, s, 64, dtype=torch.bfloat16)
+    pos_slide = (torch.randn(b, s, 256, dtype=torch.bfloat16), torch.randn(b, s, 256, dtype=torch.bfloat16))
+    pos_global = (torch.randn(b, s, 512, dtype=torch.bfloat16), torch.randn(b, s, 512, dtype=torch.bfloat16))
+
+    fast_calls: list[tuple[tuple[int, ...], int, float]] = []
+    stock_calls: list[int] = []
+
+    def _fake_fast(q, k, v, *, window, scale, deterministic=False):
+        del k, v, deterministic
+        fast_calls.append((tuple(q.shape), window, scale))
+        return torch.zeros_like(q)
+
+    def _fake_stock(module, q, k, v, attention_mask, **kwargs):
+        del k, v, attention_mask, kwargs
+        stock_calls.append(module.head_dim)
+        return torch.zeros(q.shape[0], q.shape[2], q.shape[1], q.shape[3], dtype=q.dtype), None
+
+    monkeypatch.setenv(GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
+    monkeypatch.setattr(gemma4_family, "gemma4_sliding_attention", _fake_fast)
+    monkeypatch.setattr(gemma4_modeling.ALL_ATTENTION_FUNCTIONS, "get_interface", lambda *a, **k: _fake_stock)
+
+    # Simulate CUDA gate on CPU tensors while exercising every non-device eligibility check verbatim.
+    real_can_fast = gemma4_family._can_use_fast_sliding_attn
+
+    def _cpu_can_fast(attn, hidden_states, attention_mask, cache, kwargs):
+        fake_cuda = type("_T", (), {"is_cuda": True, "dtype": hidden_states.dtype})()
+        return real_can_fast(attn, fake_cuda, attention_mask, cache, kwargs)
+
+    monkeypatch.setattr(gemma4_family, "_can_use_fast_sliding_attn", _cpu_can_fast)
+
+    # 1. Global D=512 layer ALWAYS dispatches to ALL_ATTENTION_FUNCTIONS (never fast sliding).
+    patched_attn(global_attn, x, position_embeddings=pos_global, attention_mask=None, shared_kv_states={})
+    assert fast_calls == [] and stock_calls == [512]
+
+    # 2. Sliding D=256 with attention_mask=None hits fast sliding in native [B, S, H, D] layout.
+    stock_calls.clear()
+    patched_attn(sliding_attn, x, position_embeddings=pos_slide, attention_mask=None, shared_kv_states={})
+    assert fast_calls == [((b, s, 2, 256), 1024, 1.0)] and stock_calls == []
+
+    # 3. Sliding D=256 with a tagged pure-causal mask hits fast sliding too.
+    fast_calls.clear()
+    tagged_mask = torch.ones(1, 1, s, s, dtype=torch.bool)
+    setattr(tagged_mask, gemma4_family._PURE_CAUSAL_SLIDING_ATTR, True)
+    patched_attn(sliding_attn, x, position_embeddings=pos_slide, attention_mask=tagged_mask, shared_kv_states={})
+    assert fast_calls == [((b, s, 2, 256), 1024, 1.0)] and stock_calls == []
+
+    # 4. Sliding D=256 with an untagged non-None attention_mask (packed/padded/custom) falls back to stock.
+    fast_calls.clear()
+    custom_mask = torch.ones(1, 1, s, s, dtype=torch.bool)
+    patched_attn(sliding_attn, x, position_embeddings=pos_slide, attention_mask=custom_mask, shared_kv_states={})
+    assert fast_calls == [] and stock_calls == [256]
+
+    # 5. HALO_GEMMA4_SLIDING_BACKEND=stock forces stock fallback even when attention_mask is None.
+    stock_calls.clear()
+    monkeypatch.setenv(GEMMA4_SLIDING_BACKEND_ENV, "stock")
+    patched_attn(sliding_attn, x, position_embeddings=pos_slide, attention_mask=None, shared_kv_states={})
+    assert fast_calls == [] and stock_calls == [256]
+
+
+def test_gemma4_pure_causal_sliding_mask_tagging():
+    """Wrapped mask builders tag unpacked/all-ones SFT sliding masks and leave padded/packed masks untagged."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig  # noqa: PLC0415
+
+    from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention  # noqa: PLC0415
+
+    register_flex_sliding_attention()
+    cfg = Gemma4TextConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=8,
+        _attn_implementation="sdpa_flex_sliding",
+    )
+    wrapped_full = gemma4_family._wrapped_create_causal_mask(gemma4_family.UPSTREAM_CREATE_CAUSAL_MASK)
+    wrapped_slide = gemma4_family._wrapped_create_sliding_mask(gemma4_family.UPSTREAM_CREATE_SLIDING_MASK)
+
+    x = torch.randn(1, 16, 64)
+    pos = torch.arange(16).unsqueeze(0)
+    packed_pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]])
+    ones_mask = torch.ones(1, 16, dtype=torch.long)
+    pad_mask = torch.tensor([[1] * 12 + [0] * 4], dtype=torch.long)
+
+    for am, pids, expect_pure in (
+        (None, pos, True),
+        (ones_mask, pos, True),
+        (pad_mask, pos, False),
+        (None, packed_pos, False),
+    ):
+        wrapped_full(config=cfg, inputs_embeds=x, attention_mask=am, cache=None, position_ids=pids)
+        sm = wrapped_slide(config=cfg, inputs_embeds=x, attention_mask=am, cache=None, position_ids=pids)
+        assert gemma4_family._is_pure_causal_sliding_mask(sm) is expect_pure
+
+
+def test_fa4_fwd_fa2_bwd_sliding_lse_alignment_and_window_args(monkeypatch):
+    """Verify LSE [B,S,H]->[B,H,S] alignment and separate window_size_left/window_size_right in FA2 backward."""
+    import sys  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    b, s, h_q, h_kv, d, window = 1, 12, 4, 2, 16, 8
+    q = torch.randn(b, s, h_q, d, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(b, s, h_kv, d, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(b, s, h_kv, d, dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn_like(q)
+
+    # Return [B, S, H] LSE to prove _align_lse_for_fa2 transposes to contiguous fp32 [B, H, S].
+    def _fake_fa4_fwd(qf, kf, vf, *, softmax_scale, causal, window_size, return_lse=True):
+        del kf, vf
+        assert softmax_scale == 1.0 and causal is True and window_size == (window - 1, 0) and return_lse is True
+        return qf.clone(), torch.zeros(b, s, h_q, dtype=torch.bfloat16)
+
+    seen_bwd: dict[str, object] = {}
+
+    def _fake_fa2_bwd(
+        dout,
+        qb,
+        kb,
+        vb,
+        out,
+        lse,
+        dq,
+        dk,
+        dv,
+        dropout_p,
+        softmax_scale,
+        causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        alibi_slopes,
+        deterministic,
+        rng_state,
+    ):
+        del qb, kb, vb, out, dropout_p, softcap, alibi_slopes, rng_state
+        seen_bwd["lse_shape"] = tuple(lse.shape)
+        seen_bwd["lse_dtype"] = lse.dtype
+        seen_bwd["lse_contig"] = lse.is_contiguous()
+        seen_bwd["window_left"] = window_size_left
+        seen_bwd["window_right"] = window_size_right
+        seen_bwd["scale"] = softmax_scale
+        seen_bwd["causal"] = causal
+        seen_bwd["deterministic"] = deterministic
+        dq.copy_(dout)
+        dk.fill_(1.0)
+        dv.fill_(2.0)
+
+    fa_pkg = types.ModuleType("flash_attn")
+    fa_iface = types.ModuleType("flash_attn.flash_attn_interface")
+    fa_iface._flash_attn_backward = _fake_fa2_bwd
+    cute_pkg = types.ModuleType("flash_attn.cute")
+    cute_iface = types.ModuleType("flash_attn.cute.interface")
+    cute_iface._flash_attn_fwd = _fake_fa4_fwd
+    monkeypatch.setitem(sys.modules, "flash_attn", fa_pkg)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", fa_iface)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", cute_pkg)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", cute_iface)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa2_available", True)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa4_available", True)
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_BACKEND", "fa4_fa2")
+
+    out = gemma4_fused_ops.gemma4_sliding_attention(q, k, v, window=window, scale=1.0, deterministic=True)
+    assert out is not None and out.shape == q.shape
+    out.backward(grad)
+
+    assert seen_bwd == {
+        "lse_shape": (b, h_q, s),
+        "lse_dtype": torch.float32,
+        "lse_contig": True,
+        "window_left": window - 1,
+        "window_right": 0,
+        "scale": 1.0,
+        "causal": True,
+        "deterministic": True,
+    }
+    torch.testing.assert_close(q.grad, grad)
+    assert torch.all(k.grad == 1.0) and torch.all(v.grad == 2.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
