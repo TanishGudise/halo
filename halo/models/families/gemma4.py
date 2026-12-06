@@ -484,6 +484,8 @@ def _can_use_fused_gemma4_head(
     """Whether ``Gemma4ForConditionalGeneration.forward`` can run fused LM-head + softcap + CE without logits."""
     if not (_FUSED_HEAD_ENABLED and skip_logits is True and _has_liger_flce()):
         return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
     if labels is None and shift_labels is None:
         return False
     if not isinstance(logits_to_keep, int) or logits_to_keep != 0:

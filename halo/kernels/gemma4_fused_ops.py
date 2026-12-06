@@ -58,6 +58,8 @@ _GLOBAL_BWD_BLOCK_K = 512
 _fa2_available: bool | None = None
 _fa4_available: bool | None = None
 _fa4_bwd_available: bool | None = None
+_fa4_fwd_params: frozenset[str] | None = None
+_fa4_bwd_params: frozenset[str] | None = None
 _fa4_fallback_warned = False
 _sliding_active_logged = False
 _global_active_logged = False
@@ -978,21 +980,25 @@ def _fa4_sliding_fwd(
     When ``S <= window``, the sliding window is mathematically identical to pure causal attention, so
     ``window_size`` is omitted to take FA4's pure-causal SM100 2-CTA kernel.
     """
+    global _fa4_fwd_params
     from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
 
     fn = getattr(cute_iface, "_flash_attn_fwd", None) or cute_iface.flash_attn_func
-    sig = inspect.signature(fn)
+    params = _fa4_fwd_params
+    if params is None:
+        params = frozenset(inspect.signature(fn).parameters)
+        _fa4_fwd_params = params
     pure_causal = q.shape[1] <= window
     kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
     if not pure_causal:
-        if "window_size" in sig.parameters:
+        if "window_size" in params:
             kwargs["window_size"] = (window - 1, 0)
-        elif "window_size_left" in sig.parameters:
+        elif "window_size_left" in params:
             kwargs["window_size_left"] = window - 1
             kwargs["window_size_right"] = 0
-    if "return_lse" in sig.parameters:
+    if "return_lse" in params:
         kwargs["return_lse"] = True
-    elif "return_softmax_lse" in sig.parameters:
+    elif "return_softmax_lse" in params:
         kwargs["return_softmax_lse"] = True
     res = fn(q, k, v, **kwargs)
     if not isinstance(res, tuple) or len(res) < 2:
@@ -1013,10 +1019,14 @@ def _fa4_causal_bwd(
     deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run FA4 CuTe native SM100 2-CTA pure-causal backward (valid whenever ``S <= window``)."""
+    global _fa4_bwd_params
     from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
 
     bwd_fn = cute_iface._flash_attn_bwd
-    sig = inspect.signature(bwd_fn)
+    params = _fa4_bwd_params
+    if params is None:
+        params = frozenset(inspect.signature(bwd_fn).parameters)
+        _fa4_bwd_params = params
     dq = torch.empty_like(q)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
@@ -1024,13 +1034,13 @@ def _fa4_causal_bwd(
     lse_c = _align_lse_for_fa2(lse_bhs, q.shape[0], q.shape[1], q.shape[2])
 
     kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
-    if "dq" in sig.parameters:
+    if "dq" in params:
         kwargs["dq"] = dq
-    if "dk" in sig.parameters:
+    if "dk" in params:
         kwargs["dk"] = dk
-    if "dv" in sig.parameters:
+    if "dv" in params:
         kwargs["dv"] = dv
-    if "deterministic" in sig.parameters:
+    if "deterministic" in params:
         kwargs["deterministic"] = bool(deterministic)
 
     res = bwd_fn(q, k, v, out, dout_c, lse_c, **kwargs)
@@ -1128,9 +1138,9 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         qc, kc, vc, out, lse_bhs = ctx.saved_tensors
-        # When S <= window, causal sliding attention is mathematically identical to pure causal attention,
-        # so FA4's native SM100 2-CTA backward runs directly (zero local-window assert, zero FA2 fallback).
-        if qc.shape[1] <= ctx.window and _has_fa4_bwd():
+        # When S <= window and deterministic is off, causal sliding attention is mathematically identical to pure
+        # causal attention, so FA4's native SM100 2-CTA backward runs directly (zero local-window assert, zero FA2).
+        if qc.shape[1] <= ctx.window and _has_fa4_bwd() and not ctx.deterministic:
             dq, dk, dv = _fa4_causal_bwd(
                 grad_out,
                 qc,
@@ -1188,7 +1198,7 @@ def gemma4_sliding_attention(
     if backend == "stock":
         return None
     if backend == "fa4_fa2":
-        pure_causal_bwd = q.shape[1] <= int(window) and _has_fa4_bwd()
+        pure_causal_bwd = q.shape[1] <= int(window) and _has_fa4_bwd() and not deterministic
         if _has_fa4() and (pure_causal_bwd or _has_fa2()):
             _log_sliding_active_once(
                 "fa4_fa2", q, k, window, bwd_mode="fa4_causal" if pure_causal_bwd else "fa2_sliding"

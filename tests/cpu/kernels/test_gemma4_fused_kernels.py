@@ -1625,6 +1625,8 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
     monkeypatch.setattr(gemma4_fused_ops, "_fa2_available", True)
     monkeypatch.setattr(gemma4_fused_ops, "_fa4_available", True)
     monkeypatch.setattr(gemma4_fused_ops, "_fa4_bwd_available", True)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa4_fwd_params", None)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa4_bwd_params", None)
     monkeypatch.setattr(gemma4_fused_ops, "_sliding_active_logged", True)
     monkeypatch.setenv(gemma4_fused_ops.GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
 
@@ -1637,6 +1639,15 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
     assert calls == [
         ("fa4_fwd", {"causal": True, "window_size": None, "return_lse": True}),
         ("fa4_bwd", {"causal": True, "deterministic": False}),
+    ]
+
+    # Case 1b: S <= window with deterministic=True -> routes backward to validated FA2 deterministic kernel.
+    calls.clear()
+    out1d = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0, deterministic=True)
+    out1d.sum().backward()
+    assert calls == [
+        ("fa4_fwd", {"causal": True, "window_size": None, "return_lse": True}),
+        ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
     ]
 
     # Case 2: S > window (48 > 32, mirrors 2048x8 / 16384x1 with W=1024) -> windowed FA4 fwd + FA2 sliding bwd.
@@ -1810,6 +1821,12 @@ def test_fused_gemma4_lm_head_ce_compaction_and_chunk_mem_const(monkeypatch):
     )
     assert not gemma4_family._can_use_fused_gemma4_head(
         dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=1, kwargs={}
+    )
+    # Defensive CUDA graph capture guard: refuse fused head (which uses nonzero compaction) if stream is capturing.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert not gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
     )
 
 
