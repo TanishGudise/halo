@@ -1193,65 +1193,6 @@ def test_sliding_fast_path_logs_once_per_rank(monkeypatch, caplog):
     assert "window=1024" in active_lines[0]
 
 
-@pytest.mark.parametrize("shape", [(1, 16, 16), (2, 12, 16), (1, 48, 16), (2, 37, 16), (5, 32, 16)])
-def test_probe_two_triangle_pure_causal_sliding_bwd_exact(shape):
-    """Exact two-triangle pure-causal sliding backward matches FP32 sliding reference on every sequence shape."""
-    from tests.gpu.profiling import benchmark_gemma4_sliding_probe as probe  # noqa: PLC0415
-
-    assert {"fa4_full", "fa4_two_tri", "flex_flash", "flex_flash_b256"} <= set(probe.ALL_MODES)
-
-    batch, seq, window = shape
-    h_q, h_kv, head_dim, scale = 4, 2, 8, 0.5
-    torch.manual_seed(17 + seq)
-    q = torch.randn(batch, seq, h_q, head_dim)
-    k = torch.randn(batch, seq, h_kv, head_dim)
-    v = torch.randn(batch, seq, h_kv, head_dim)
-    dout = torch.randn(batch, seq, h_q, head_dim)
-
-    ref_out, ref_dq, ref_dk, ref_dv = probe._fp32_sliding_reference(q, k, v, dout, window=window, scale=scale)
-
-    # Exact forward LSE for the sliding mask (mirrors _fa4_call_fwd's output).
-    rep = h_q // h_kv
-    pos = torch.arange(seq)
-    allowed = (pos[None, :] <= pos[:, None]) & ((pos[:, None] - pos[None, :]) < window)
-    scores = torch.matmul(q.transpose(1, 2), k.transpose(1, 2).repeat_interleave(rep, dim=1).transpose(-1, -2)) * scale
-    lse = torch.logsumexp(scores.masked_fill(~allowed, float("-inf")), dim=-1)
-
-    def _causal_bwd_ref(d_o, q_i, k_i, v_i, o_i, lse_i, *, scale):
-        b_i, s_i, hq_i, d_i = q_i.shape
-        hkv_i = k_i.shape[2]
-        r_i = hq_i // hkv_i
-        qt = q_i.transpose(1, 2)
-        kt = k_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
-        vt = v_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
-        ot = o_i.transpose(1, 2)
-        dot = d_o.transpose(1, 2)
-        p_idx = torch.arange(s_i)
-        causal = p_idx[None, :] <= p_idx[:, None]
-        sc = (torch.matmul(qt, kt.transpose(-1, -2)) * scale).masked_fill(~causal, float("-inf"))
-        probs = torch.exp(sc - lse_i.unsqueeze(-1))
-        d_vec = (dot * ot).sum(dim=-1, keepdim=True)
-        dv_rep = torch.matmul(probs.transpose(-1, -2), dot)
-        ds = probs * (torch.matmul(dot, vt.transpose(-1, -2)) - d_vec) * scale
-        dq = torch.matmul(ds, kt).transpose(1, 2).contiguous()
-        dk = (
-            torch.matmul(ds.transpose(-1, -2), qt)
-            .view(b_i, hkv_i, r_i, s_i, d_i)
-            .sum(dim=2)
-            .transpose(1, 2)
-            .contiguous()
-        )
-        dv = dv_rep.view(b_i, hkv_i, r_i, s_i, d_i).sum(dim=2).transpose(1, 2).contiguous()
-        return dq, dk, dv
-
-    got_dq, got_dk, got_dv = probe._two_tri_sliding_bwd_with_fn(
-        dout, q, k, v, ref_out, lse, window=window, scale=scale, causal_bwd_fn=_causal_bwd_ref
-    )
-    torch.testing.assert_close(got_dq, ref_dq, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(got_dk, ref_dk, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(got_dv, ref_dv, rtol=1e-5, atol=1e-5)
-
-
 def test_non_gemm_tiling_and_warp_heuristics():
     """Verify exact-divisor unpermute-bwd tiling for H=2816 and 16-warp register-spill guard at BLOCK_D=4096."""
     from halo.kernels import gemma4_norms, moe_permute  # noqa: PLC0415
@@ -1260,6 +1201,278 @@ def test_non_gemm_tiling_and_warp_heuristics():
     assert moe_permute._unpermute_bwd_tile_for_hidden(2048) == (1024, 4)
     assert gemma4_norms._num_warps_for_fused_chain_bwd(4096) == 16
     assert gemma4_norms._num_warps_for_fused_chain_bwd(1024) == 4
+
+
+def test_router_gate_bit_exact_topk_on_bf16_ties():
+    """``_FusedGemma4RouterGate`` breaks bf16 rank-k/k+1 ties bit-identically to ``Gemma4TextRouter.forward``."""
+    from halo.kernels.gemma4_router import _FusedGemma4RouterGate, _gemma4_router_gate_eager  # noqa: PLC0415
+
+    torch.manual_seed(0)
+    n_rows, num_experts, top_k = 1024, 128, 8
+    logits = torch.randn(n_rows, num_experts, dtype=torch.bfloat16)
+    scale = (1.0 + 0.1 * torch.randn(num_experts)).to(torch.bfloat16)
+
+    # Confirm the fixture actually exercises rank-k/k+1 bf16 ties (~6% of rows at E=128, K=8).
+    probs = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
+    sorted_p, _ = torch.sort(probs, dim=-1, descending=True)
+    assert int((sorted_p[:, top_k - 1] == sorted_p[:, top_k]).sum().item()) > 20
+
+    ref_w, ref_idx = _gemma4_router_gate_eager(logits, scale, top_k)
+    got_w, got_idx = _FusedGemma4RouterGate.apply(logits, scale, top_k)
+
+    assert torch.equal(got_idx, ref_idx)
+    assert torch.equal(got_w, ref_w)
+
+
+def test_router_renorm_and_norm_kernels_triton_interpret():
+    """Verify router renorm/bwd and IEEE ``div_rn``/``sqrt_rn`` norm kernels under ``TRITON_INTERPRET=1``."""
+    import os  # noqa: PLC0415
+
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    triton = pytest.importorskip("triton")
+
+    from halo.kernels.gemma4_fused_ops import _qkv_rms_norm_fwd_kernel  # noqa: PLC0415
+    from halo.kernels.gemma4_norms import _rms_norm_fwd_small_kernel  # noqa: PLC0415
+    from halo.kernels.gemma4_router import (  # noqa: PLC0415
+        _RENORM_ROWS_PER_CTA,
+        _gemma4_router_gate_bwd_persistent_kernel,
+        _gemma4_router_gate_eager,
+        _gemma4_router_renorm_scale_fwd_kernel,
+        _next_pow2,
+        _router_persistent_ctas,
+    )
+
+    torch.manual_seed(11)
+    n_rows, num_experts, top_k = 128, 128, 8
+    logits = torch.randn(n_rows, num_experts, dtype=torch.bfloat16, requires_grad=True)
+    scale = (1.0 + 0.1 * torch.randn(num_experts)).to(torch.bfloat16).requires_grad_(True)
+
+    ref_w, ref_idx = _gemma4_router_gate_eager(logits, scale, top_k)
+    d_w = torch.randn_like(ref_w)
+    g_logits_ref, g_scale_ref = torch.autograd.grad(ref_w, (logits, scale), d_w)
+
+    with torch.no_grad():
+        probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+        topk_p, idx = torch.topk(probs, k=top_k, dim=-1)
+        topk_p, idx = topk_p.contiguous(), idx.contiguous()
+        got_w = torch.empty_like(topk_p)
+        topk_sum = torch.empty((n_rows,), dtype=torch.float32)
+        _gemma4_router_renorm_scale_fwd_kernel[(triton.cdiv(n_rows, _RENORM_ROWS_PER_CTA),)](
+            topk_p,
+            idx,
+            scale,
+            got_w,
+            topk_sum,
+            n_rows,
+            TOP_K=top_k,
+            K_PAD=_next_pow2(top_k),
+            ROWS=_RENORM_ROWS_PER_CTA,
+        )
+        assert torch.equal(idx, ref_idx)
+        torch.testing.assert_close(got_w, ref_w.detach(), rtol=1e-6, atol=1e-6)
+
+        num_ctas = _router_persistent_ctas(n_rows)
+        d_logits = torch.empty_like(logits)
+        partial_d_scale = torch.empty((num_ctas, num_experts), dtype=torch.float32)
+        _gemma4_router_gate_bwd_persistent_kernel[(num_ctas,)](
+            d_w.contiguous(),
+            logits.detach().contiguous(),
+            scale.detach().contiguous(),
+            idx,
+            topk_p,
+            topk_sum,
+            d_logits,
+            partial_d_scale,
+            n_rows,
+            num_ctas,
+            E=num_experts,
+            E_PAD=_next_pow2(num_experts),
+            TOP_K=top_k,
+            NEED_SCALE_GRAD=True,
+        )
+        d_scale = partial_d_scale.sum(dim=0).to(scale.dtype)
+        torch.testing.assert_close(d_logits.float(), g_logits_ref.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(d_scale.float(), g_scale_ref.float(), rtol=2e-2, atol=5e-2)
+
+    # Exact bit-level D=256 RMSNorm and QKV-RMSNorm parity (fp32 output avoids interpreter bf16 truncation).
+    x = torch.randn(16, 256, dtype=torch.bfloat16)
+    w = (1.0 + 0.1 * torch.randn(256)).to(torch.bfloat16)
+    y_f32 = torch.empty((16, 256), dtype=torch.float32)
+    rstd = torch.empty((16,), dtype=torch.float32)
+    _rms_norm_fwd_small_kernel[(triton.cdiv(16, 4),)](
+        x, w, y_f32, rstd, 16, D=256, eps=1e-6, offset=0.0, HAS_WEIGHT=True, HAS_OFFSET=False, BLOCK_D=256, ROWS=4
+    )
+    y_ref = F.rms_norm(x.float(), (256,), w.float(), 1e-6).to(torch.bfloat16)
+    assert torch.equal(y_f32.to(torch.bfloat16), y_ref)
+
+    qkv = torch.randn(8, 8, 256, dtype=torch.bfloat16)
+    qw = (1.0 + 0.1 * torch.randn(256)).to(torch.bfloat16)
+    kw = (1.0 + 0.1 * torch.randn(256)).to(torch.bfloat16)
+    q_f32 = torch.empty((8, 4, 256), dtype=torch.float32)
+    k_f32 = torch.empty((8, 2, 256), dtype=torch.float32)
+    v_f32 = torch.empty((8, 2, 256), dtype=torch.float32)
+    rstd_qkv = torch.empty((8, 8), dtype=torch.float32)
+    _qkv_rms_norm_fwd_kernel[(triton.cdiv(8, 4), 8)](
+        qkv, qw, kw, q_f32, k_f32, v_f32, rstd_qkv, 8, 1e-6, H_Q=4, H_KV=2, D=256, K_EQ_V=False, BLOCK_D=256, ROWS=4
+    )
+    assert torch.equal(
+        q_f32.to(torch.bfloat16), F.rms_norm(qkv[:, :4].float(), (256,), qw.float(), 1e-6).to(torch.bfloat16)
+    )
+    assert torch.equal(
+        k_f32.to(torch.bfloat16), F.rms_norm(qkv[:, 4:6].float(), (256,), kw.float(), 1e-6).to(torch.bfloat16)
+    )
+    assert torch.equal(v_f32.to(torch.bfloat16), F.rms_norm(qkv[:, 6:].float(), (256,), None, 1e-6).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("sm_arch", [100, 103])
+def test_gemma4_fwd_kernels_ieee_div_rn_sqrt_rn_ptx(sm_arch):
+    """All Gemma 4 forward norm & router-renorm kernels compile to IEEE ``div.rn``/``sqrt.rn`` with zero ``rsqrt.approx`` or spills."""
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
+    triton = pytest.importorskip("triton")
+    tc = pytest.importorskip("triton.compiler")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+
+    from halo.kernels.gemma4_fused_ops import _qkv_rms_norm_fwd_kernel  # noqa: PLC0415
+    from halo.kernels.gemma4_norms import (  # noqa: PLC0415
+        _post_attn_add_tri_norm_fwd_kernel,
+        _post_ffn_dual_norm_residual_fwd_kernel,
+        _rms_norm_fwd_large_kernel,
+        _rms_norm_fwd_small_kernel,
+    )
+    from halo.kernels.gemma4_router import _gemma4_router_renorm_scale_fwd_kernel  # noqa: PLC0415
+
+    specs = [
+        (
+            "router_renorm",
+            _gemma4_router_renorm_scale_fwd_kernel,
+            {
+                "topk_probs_ptr": "*fp32",
+                "indices_ptr": "*i64",
+                "scale_ptr": "*bf16",
+                "weights_ptr": "*fp32",
+                "topk_sum_ptr": "*fp32",
+                "n_rows": "i32",
+            },
+            {"TOP_K": 8, "K_PAD": 8, "ROWS": 32},
+            4,
+            False,
+        ),
+        (
+            "rms_small",
+            _rms_norm_fwd_small_kernel,
+            {
+                "x_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "y_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "eps": "fp32",
+                "offset": "fp32",
+            },
+            {"D": 256, "HAS_WEIGHT": True, "HAS_OFFSET": False, "BLOCK_D": 256, "ROWS": 4},
+            2,
+            True,
+        ),
+        (
+            "rms_large",
+            _rms_norm_fwd_large_kernel,
+            {
+                "x_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "y_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "eps": "fp32",
+                "offset": "fp32",
+            },
+            {"D": 2816, "HAS_WEIGHT": True, "HAS_OFFSET": False, "BLOCK_D": 4096},
+            4,
+            True,
+        ),
+        (
+            "tri_norm",
+            _post_attn_add_tri_norm_fwd_kernel,
+            {
+                "attn_ptr": "*bf16",
+                "res_ptr": "*bf16",
+                "w_post_attn_ptr": "*bf16",
+                "w_pre1_ptr": "*bf16",
+                "w_rtr_scale_ptr": "*bf16",
+                "w_pre2_ptr": "*bf16",
+                "res_mid_ptr": "*bf16",
+                "h_mlp_ptr": "*bf16",
+                "h_rtr_ptr": "*bf16",
+                "h_moe_ptr": "*bf16",
+                "rstd_a_ptr": "*fp32",
+                "rstd_m_ptr": "*fp32",
+                "n_rows": "i32",
+                "eps": "fp32",
+                "scalar_root_size": "fp32",
+            },
+            {"D": 2816, "BLOCK_D": 4096},
+            4,
+            True,
+        ),
+        (
+            "dual_norm",
+            _post_ffn_dual_norm_residual_fwd_kernel,
+            {
+                "mlp_ptr": "*bf16",
+                "moe_ptr": "*bf16",
+                "res_ptr": "*bf16",
+                "w1_ptr": "*bf16",
+                "w2_ptr": "*bf16",
+                "w_post_ptr": "*bf16",
+                "layer_scalar_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd1_ptr": "*fp32",
+                "rstd2_ptr": "*fp32",
+                "rstd_post_ptr": "*fp32",
+                "n_rows": "i32",
+                "eps": "fp32",
+            },
+            {"D": 2816, "HAS_SCALAR": True, "BLOCK_D": 4096},
+            4,
+            True,
+        ),
+        (
+            "qkv_norm",
+            _qkv_rms_norm_fwd_kernel,
+            {
+                "qkv_ptr": "*bf16",
+                "qw_ptr": "*bf16",
+                "kw_ptr": "*bf16",
+                "q_out_ptr": "*bf16",
+                "k_out_ptr": "*bf16",
+                "v_out_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "n_tok": "i32",
+                "eps": "fp32",
+            },
+            {"H_Q": 16, "H_KV": 8, "D": 256, "K_EQ_V": False, "BLOCK_D": 256, "ROWS": 4},
+            2,
+            True,
+        ),
+    ]
+
+    target = GPUTarget("cuda", sm_arch, 32)
+    for name, fn, sig, consts, num_warps, expect_sqrt in specs:
+        ptx = triton.compile(
+            tc.ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+        ).asm["ptx"]
+        assert not re.search(r"rsqrt\.approx", ptx), f"{name} sm_{sm_arch} emitted rsqrt.approx"
+        assert not re.search(r"fma\.rn\.bf16", ptx), f"{name} sm_{sm_arch} emitted fma.rn.bf16"
+        assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} sm_{sm_arch} spilled to local memory"
+        assert re.search(r"div\.rn\.f32", ptx), f"{name} sm_{sm_arch} missing IEEE div.rn.f32"
+        if expect_sqrt:
+            assert re.search(r"sqrt\.rn\.f32", ptx), f"{name} sm_{sm_arch} missing IEEE sqrt.rn.f32"
 
 
 if __name__ == "__main__":

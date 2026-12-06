@@ -1,8 +1,10 @@
-"""Fused Triton Gemma-4 MoE router gate (softmax + top-k + renorm + per-expert scale).
+"""Fused Triton Gemma-4 MoE router gate (bit-exact softmax/top-k + fused renorm/scale + atomic-free backward).
 
-Eliminates six eager forward kernels and the severely contended bf16 atomic ``index_add_`` backward on
-``per_expert_scale[top_k_index]`` (where 131,072 token-expert slots collide on 128 elements per layer), replacing
-both directions with two single-pass Triton kernels that accumulate ``d_per_expert_scale`` atomic-free in registers.
+Preserves stock ``Gemma4TextRouter.forward``'s exact ``F.softmax`` + ``torch.topk`` selection (0% flipped
+experts on exact bf16 rank-k/k+1 ties), fuses the post-topk renorm and ``per_expert_scale`` gather into one
+Triton launch, and replaces the severely contended bf16 atomic ``index_add_`` backward on
+``per_expert_scale[top_k_index]`` (where 131,072 token-expert slots collide on 128 elements per layer) with a
+single-pass persistent Triton kernel that accumulates ``d_per_expert_scale`` atomic-free in registers.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 _MAX_PERSISTENT_CTAS = 160
 _MIN_ROWS_PER_PERSISTENT_CTA = 32
 _MAX_FUSED_EXPERTS = 1024
+_RENORM_ROWS_PER_CTA = 32
 
 
 def _router_persistent_ctas(n_rows: int) -> int:
@@ -35,48 +38,32 @@ def _next_pow2(n: int) -> int:
 if triton is not None:
 
     @triton.jit(do_not_specialize=["n_rows"])
-    def _gemma4_router_gate_fwd_kernel(
-        logits_ptr,
+    def _gemma4_router_renorm_scale_fwd_kernel(
+        topk_probs_ptr,
+        indices_ptr,
         scale_ptr,
         weights_ptr,
-        indices_ptr,
-        topk_probs_ptr,
         topk_sum_ptr,
         n_rows,
-        E: tl.constexpr,
-        E_PAD: tl.constexpr,
         TOP_K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        ROWS: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
-        e = tl.arange(0, E_PAD)
-        e_mask = e < E
+        """Fused post-topk renorm and ``per_expert_scale`` multiply using IEEE ``div_rn`` (bit-exact with PyTorch)."""
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        ks = tl.arange(0, K_PAD)
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] & (ks[None, :] < TOP_K)
+        offs = rows[:, None] * TOP_K + ks[None, :]
 
-        x = tl.load(logits_ptr + row * E + e, mask=e_mask, other=-float("inf")).to(tl.float32)
-        x_max = tl.max(x, axis=0)
-        ex = tl.exp(x - x_max)
-        ex = tl.where(e_mask, ex, 0.0)
-        probs = ex / tl.sum(ex, axis=0)
+        p = tl.load(topk_probs_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        idx = tl.load(indices_ptr + offs, mask=mask, other=0)
+        topk_sum = tl.sum(p, axis=1)
+        tl.store(topk_sum_ptr + rows, topk_sum, mask=row_mask)
 
-        # Iterative argmax over E_PAD (128 floats for Gemma 4 26B) matches torch.topk tie-break-left order.
-        cur = tl.where(e_mask, probs, -1.0)
-        topk_sum = tl.zeros((), dtype=tl.float32)
-        base_k = row * TOP_K
-
-        for k in tl.static_range(TOP_K):
-            val = tl.max(cur, axis=0)
-            idx = tl.argmax(cur, axis=0, tie_break_left=True)
-            cur = tl.where(e == idx, -1.0, cur)
-            topk_sum += val
-            tl.store(indices_ptr + base_k + k, idx.to(tl.int64))
-            tl.store(topk_probs_ptr + base_k + k, val)
-
-        tl.store(topk_sum_ptr + row, topk_sum)
-        inv_sum = 1.0 / topk_sum
-        for k in tl.static_range(TOP_K):
-            idx = tl.load(indices_ptr + base_k + k)
-            val = tl.load(topk_probs_ptr + base_k + k)
-            scale = tl.load(scale_ptr + idx).to(tl.float32)
-            tl.store(weights_ptr + base_k + k, (val * inv_sum) * scale)
+        s = tl.load(scale_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        w = tl.div_rn(p, topk_sum[:, None]) * s
+        tl.store(weights_ptr + offs, w, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "num_ctas"])
     def _gemma4_router_gate_bwd_persistent_kernel(
@@ -165,27 +152,39 @@ class _FusedGemma4RouterGate(torch.autograd.Function):
         logits2d = logits.contiguous()
         scale = per_expert_scale.contiguous()
         n_rows, num_experts = logits2d.shape
-        e_pad = _next_pow2(num_experts)
 
-        weights = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
-        indices = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.long)
-        topk_probs = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
-        topk_sum = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-
-        if n_rows > 0:
-            _gemma4_router_gate_fwd_kernel[(n_rows,)](
-                logits2d,
-                scale,
-                weights,
-                indices,
-                topk_probs,
-                topk_sum,
-                n_rows,
-                E=num_experts,
-                E_PAD=e_pad,
-                TOP_K=top_k,
-                num_warps=4 if e_pad >= 256 else 2,
-            )
+        if n_rows == 0:
+            weights = torch.empty((0, top_k), device=logits.device, dtype=torch.float32)
+            indices = torch.empty((0, top_k), device=logits.device, dtype=torch.long)
+            topk_probs = torch.empty((0, top_k), device=logits.device, dtype=torch.float32)
+            topk_sum = torch.empty((0,), device=logits.device, dtype=torch.float32)
+        else:
+            # Run PyTorch's exact F.softmax + torch.topk so bf16 rank-k/k+1 ties break bit-identically
+            # to stock Gemma4TextRouter.forward, then fuse renorm + per_expert_scale into one Triton launch.
+            with torch.no_grad():
+                router_probs = F.softmax(logits2d, dim=-1, dtype=torch.float32)
+                topk_probs, indices = torch.topk(router_probs, k=top_k, dim=-1)
+                topk_probs = topk_probs.contiguous()
+                indices = indices.contiguous()
+                if logits2d.is_cuda and triton is not None:
+                    weights = torch.empty_like(topk_probs)
+                    topk_sum = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
+                    k_pad = _next_pow2(top_k)
+                    _gemma4_router_renorm_scale_fwd_kernel[(triton.cdiv(n_rows, _RENORM_ROWS_PER_CTA),)](
+                        topk_probs,
+                        indices,
+                        scale,
+                        weights,
+                        topk_sum,
+                        n_rows,
+                        TOP_K=top_k,
+                        K_PAD=k_pad,
+                        ROWS=_RENORM_ROWS_PER_CTA,
+                        num_warps=4,
+                    )
+                else:
+                    topk_sum = topk_probs.sum(dim=-1)
+                    weights = (topk_probs / topk_sum.unsqueeze(-1)) * scale[indices].float()
 
         ctx.save_for_backward(logits2d, scale, indices, topk_probs, topk_sum)
         ctx.top_k = top_k
