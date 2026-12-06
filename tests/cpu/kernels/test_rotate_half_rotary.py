@@ -139,8 +139,10 @@ def test_family_patches_install_it_for_gemma4_only(monkeypatch):
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
 @pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
 @pytest.mark.parametrize(("heads", "dim"), [(16, 256), (8, 256), (16, 512), (2, 512)])
-@pytest.mark.parametrize("dtype", ["bf16", "fp32"])
-def test_the_kernel_compiles_for_every_target(target, backward, heads, dim, dtype):
+@pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp32"])
+def test_the_kernel_compiles_for_every_target_without_contracting_a_product(target, backward, heads, dim, dtype):
+    """The interpreter runs each op as written, so it cannot see a fused multiply-add; the PTX can. With fusion on, a
+    bf16 build carries ``fma.rn.bf16`` and moved 11-23% of the elements off eager on B300."""
     half = dim // 2
     block_d = triton.next_power_of_2(half)
     block_h = max(1, min(triton.next_power_of_2(heads), rotary._TILE_ELEMENTS // block_d))
@@ -150,8 +152,22 @@ def test_the_kernel_compiles_for_every_target(target, backward, heads, dim, dtyp
         name: "constexpr" if name in constexprs else (f"*{dtype}" if name.endswith("_ptr") else "i32")
         for name in kernel.arg_names
     }
-    asm = triton.compile(ASTSource(fn=kernel, signature=signature, constexprs=constexprs), target=target).asm
+    source = ASTSource(fn=kernel, signature=signature, constexprs=constexprs)
+    asm = triton.compile(source, target=target, options=rotary.COMPILE_OPTIONS).asm
     assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"]
+    assert "fma." not in asm["ptx"]
+
+
+def test_the_ptx_check_sees_the_contraction_the_options_remove():
+    kernel = rotary._rotate_half_kernel
+    constexprs = {"BACKWARD": False, "BLOCK_H": 16, "BLOCK_D": 128}
+    signature = {
+        name: "constexpr" if name in constexprs else ("*bf16" if name.endswith("_ptr") else "i32")
+        for name in kernel.arg_names
+    }
+    source = ASTSource(fn=kernel, signature=signature, constexprs=constexprs)
+    fused = triton.compile(source, target=_TARGETS[1], options={**rotary.COMPILE_OPTIONS, "enable_fp_fusion": True})
+    assert "fma.rn.bf16" in fused.asm["ptx"]
 
 
 if __name__ == "__main__":
