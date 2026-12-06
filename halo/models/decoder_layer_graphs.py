@@ -1,20 +1,7 @@
-"""CUDA graphs over whole decoder layers on small static batches (``HALO_LAYER_GRAPHS``, on by default), for the dense
-families in :data:`GRAPHED_LAYERS` (Qwen3).
-
-A small batch on one GPU can be host-bound: at a thousand tokens a step, Qwen3-4B's layers can run on the GPU faster
-than Python and autograd launch their kernels, and the step then costs what its launches cost. Each decoder layer here is
-captured once per input geometry with ``torch.cuda.make_graphed_callables`` after a few eager calls, then replayed
-forward and backward: one graph launch per layer and direction instead of a few dozen kernels. A replay launches the
-kernels the eager call launched, with the arguments it launched them with, so it computes the eager call's bits. The
-embedding, the rotary tables, the final norm and the loss stay eager around the layers.
-
-A graph bakes its tensors' addresses, so the layers graph on one process only: FSDP2 reshards and re-gathers a
-layer's parameters between its forward and its backward, and a layer whose parameters move anyway drops to eager for
-the rest of the run. A call runs eager when the layer needs Python inside it or computes something a replay would not
-repeat: a cache, gradient checkpointing, a hook on a module inside the layer or a global one, dropout, positional
-arguments or a keyword argument that is neither a tensor nor a plain scalar, more than :data:`MAX_TOKENS` tokens, no
-CUDA, evaluation, or ``torch.compile`` tracing. Tensor keyword arguments (the rotary ``position_embeddings``, the
-varlen ``cu_seq_lens``) are graph inputs; scalar ones (``max_length_q``) key the graph with the shapes."""
+"""CUDA graphs over whole decoder layers on small one-GPU batches (``HALO_LAYER_GRAPHS``, on by default) for the dense
+families in :data:`GRAPHED_LAYERS`: each layer captured once per input geometry with
+``torch.cuda.make_graphed_callables`` after a few eager calls, then replayed forward and backward, bit for bit the
+eager call. Why, and when a call stays eager: agent-docs/optimization/layer-graphs.md."""
 
 from __future__ import annotations
 
@@ -24,11 +11,10 @@ import types
 from collections.abc import Callable, Sequence
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
 
 from halo.env import env_flag
+from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +138,11 @@ def _cuda_training_call(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
 
 
 def _one_process(layer: nn.Module) -> bool:
-    if isinstance(layer, FSDPModule):
+    """FSDP2 re-gathers a wrapped layer's parameters between its forward and its backward, at other addresses; an
+    ``FSDPModule`` is told by its ``unshard``/``reshard`` pair, as this layer imports nothing distributed."""
+    if callable(getattr(layer, "unshard", None)) and callable(getattr(layer, "reshard", None)):
         return False
-    return not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1)
+    return get_global_world_size() == 1
 
 
 def call_refusal(layer: nn.Module, hidden_states, args: tuple, kwargs: dict) -> str | None:

@@ -222,6 +222,17 @@ def test_a_cache_runs_eager_and_says_so(fake_capture, caplog):
     assert graphs.call_refusals(model) == []
 
 
+def test_an_fsdp2_wrapped_layer_or_more_than_one_process_runs_eager(monkeypatch, fake_capture):
+    """FSDP2 re-gathers a layer's parameters between its forward and backward; an FSDPModule has unshard/reshard."""
+    model = _model()
+    layer = model.model.layers[0]
+    layer.unshard = lambda *args: None
+    layer.reshard = lambda *args: None
+    assert _captures_after_warmup(model, fake_capture) == _LAYERS - 1
+    monkeypatch.setattr(graphs, "get_global_world_size", lambda: 2)
+    assert graphs.call_refusal(model.model.layers[1], torch.randn(1, 4, 32), (), {}) == "more than one process"
+
+
 def test_more_than_the_token_cap_runs_eager(monkeypatch, fake_capture):
     monkeypatch.setattr(graphs, "MAX_TOKENS", _SEQ - 1)
     assert _captures_after_warmup(_model(), fake_capture) == 0
