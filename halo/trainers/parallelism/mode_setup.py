@@ -102,8 +102,9 @@ def reject_unsynced_trainable_params(
 
 class ModeSetupMixin:
     def _wrap_for_parallel_mode(self) -> None:
-        """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
-        which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
+        """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, plain DP, or one process, which keeps the model
+        unwrapped and takes the single-process clip. TP and CP precede the EP branch, which ``needs_ep_layers`` (on by
+        default) would otherwise take for a dense TP-only model."""
         config = self.parallelism_config
         mode = None
         if config.is_pp_mode:
@@ -146,6 +147,8 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        else:
+            self._install_single_process_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

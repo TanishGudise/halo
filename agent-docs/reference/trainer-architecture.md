@@ -21,7 +21,7 @@ its concern:
 | `parallelism/mode_setup.py` | `ModeSetupMixin`: the mode ladder (`_wrap_for_parallel_mode`), every per-mode FSDP2 wrap and the QLoRA sync install, `_fsdp_excluded_params`, the CP wrapper adoption, `reject_unsynced_trainable_params` (COLLECTIVE) |
 | `parallelism/ep_layers.py` | `EPLayersMixin`: the model's EP layers (`_ep_layers()`), their parameter-id sets (one `_param_id_caches` store, cleared after the wrap), EP-safe gradient checkpointing; `resolve_use_reentrant`, and `apply_checkpointing_args`, which writes the checkpoint kwargs under both `gradient_checkpointing*` and `activation_checkpointing*` |
 | `parallelism/grad_sync.py` | `GradientSyncMixin`: the grad-accum window, the QLoRA / deferred-EP / TP-replicated grad sweeps and their step-pre-hooks |
-| `parallelism/grad_clipping.py` | `GradientClippingMixin`: the EP / TP / QLoRA `clip_grad_norm_` replacements and the EP/DTensor-aware global norm they reduce; `pp_clip_grad_norm` and the clip primitives |
+| `parallelism/grad_clipping.py` | `GradientClippingMixin`: the EP / TP / QLoRA / single-process `clip_grad_norm_` replacements and the EP/DTensor-aware global norm they reduce; `pp_clip_grad_norm` and the clip primitives |
 | `parallelism/pipeline_trainer.py` | `PipelineTrainerMixin`: the PP split, setup, schedule-driven step and eval, inert unless `pp_size > 1` |
 | `parallelism/tp_leader.py` | `TPLeaderBroadcastMixin`: object and tensor broadcasts from the TP/ETP-group leader (the GRPO generation paths) |
 | `loop/step_guard.py` | `NonFiniteStepGuardMixin`: the optimizer step a non-finite global gradient norm would take, skipped or raised on ([Non-finite steps](#non-finite-steps)) |
@@ -280,7 +280,8 @@ is_cp_mode                 -> adopt the CP wrapper, CP FSDP2
 is_tp_mode                 -> _apply_tp_fsdp2() + TP clip     # FSDP2 on the DP axis (TP applied at load)
 has_ep_group, or EP layers -> EP clip, EP FSDP2               # EP, pure ETP, EP+ETP, grouped-GEMM ep1
 accelerate-managed         -> accelerate FSDP / DDP           # refuses EP layers
-else                       -> plain DP FSDP2 (QLoRA: the DP sweep)
+stage_world_size > 1       -> plain DP FSDP2 (QLoRA: the DP sweep)
+else (one process)         -> single-process clip             # no wrap; HALO_SINGLE_PROCESS_CLIP
 ```
 
 TP and CP precede the EP branch because `use_grouped_gemm` defaults to True even for dense models;
@@ -362,6 +363,8 @@ The TP clip, and the EP clip under any other optimizer, scale every local gradie
 in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly the clipped parameters
 that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
 which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
+
+One process with no wrap would otherwise keep accelerate's clip, torch's `clip_grad_norm_`: a `_foreach_norm` launch per chunk of gradients, each norm rounded to the gradients' bf16, then a `_foreach_mul_` pass over all of them. `_install_single_process_clip` puts the same global-norm clip there with nothing to sync, so the norm is the fused fp32 one (`halo/kernels/grad_norm.py`) and AdamWBF16 takes the coefficient as under EP; the norm moves by up to bf16 rounding against torch's, and the step equals clip-then-step at that coefficient bit for bit. `HALO_SINGLE_PROCESS_CLIP=0` keeps accelerate's clip.
 
 ## Optimizer construction
 

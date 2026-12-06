@@ -12,9 +12,16 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.kernels.grad_norm import fused_grad_norm_enabled, sum_of_squares
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+SINGLE_PROCESS_CLIP_ENV = "HALO_SINGLE_PROCESS_CLIP"
+
+
+def single_process_clip_enabled() -> bool:
+    return env_flag(SINGLE_PROCESS_CLIP_ENV, True)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -116,6 +123,17 @@ class GradientClippingMixin:
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
             "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
         )
+
+    def _install_single_process_clip(self) -> None:
+        """One process and no wrap leaves accelerate's clip, which is torch's ``clip_grad_norm_``: a ``_foreach_norm``
+        launch per chunk of gradients with every norm rounded to their bf16, then a ``_foreach_mul_`` pass over all of
+        them. This clip takes the fused fp32 norm instead and hands the coefficient to AdamWBF16's step, which rounds
+        each scaled gradient as ``grad.mul_`` would; any other optimizer gets the in-place pass. Nothing needs syncing
+        on one process. ``HALO_SINGLE_PROCESS_CLIP=0`` keeps accelerate's."""
+        if single_process_clip_enabled():
+            self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                "Single-process", lambda params: None, defer_to_optimizer=True
+            )
 
     def _install_qlora_clip(self) -> None:
         """Run the QLoRA DP average, a post-backward sweep, ahead of the norm, so every rank clips by the
