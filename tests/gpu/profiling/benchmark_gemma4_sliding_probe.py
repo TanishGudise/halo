@@ -127,48 +127,57 @@ def _fa2_call_bwd(
     dq = torch.empty_like(q)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
+    dout_c = dout.contiguous()
+
+    # FA2 expects lse shape [B, H, S] in contiguous fp32 (natural log).
+    lse_fa2 = lse.float()
+    if lse_fa2.ndim == 3 and lse_fa2.shape == (q.shape[0], q.shape[1], q.shape[2]) and q.shape[1] != q.shape[2]:
+        lse_fa2 = lse_fa2.transpose(1, 2)
+    lse_fa2 = lse_fa2.contiguous()
+
     bwd_fn = fa2_iface._flash_attn_backward
-    sig = inspect.signature(bwd_fn)
-    params = list(sig.parameters)
-
-    # FA2 expects lse shape [B, H, S] in fp32 (natural log).
-    lse_fa2 = lse.float().contiguous()
-    if lse_fa2.ndim == 3 and lse_fa2.shape[1] == q.shape[1] and lse_fa2.shape[2] == q.shape[2]:
-        lse_fa2 = lse_fa2.transpose(1, 2).contiguous()
-
-    kwargs: dict[str, Any] = {}
-    if "window_size" in sig.parameters:
-        kwargs["window_size"] = (window - 1, 0)
-    elif "window_size_left" in sig.parameters:
-        kwargs["window_size_left"] = window - 1
-        kwargs["window_size_right"] = 0
-    if "softcap" in sig.parameters:
-        kwargs["softcap"] = 0.0
-    if "alibi_slopes" in sig.parameters:
-        kwargs["alibi_slopes"] = None
-    if "deterministic" in sig.parameters:
-        kwargs["deterministic"] = False
-    if "rng_state" in sig.parameters:
-        kwargs["rng_state"] = None
-
-    # FlashAttention 2.x takes the first 12 core backward arguments positionally.
-    if len(params) >= 12 and params[9] == "dropout_p":
-        bwd_fn(dout.contiguous(), q, k, v, out, lse_fa2, dq, dk, dv, 0.0, scale, True, **kwargs)
-    else:
+    try:
+        # Matches flash-attn 2.7.4+ torch.ops.flash_attn._flash_attn_backward with separate
+        # window_size_left / window_size_right integer arguments.
         bwd_fn(
-            dout=dout.contiguous(),
-            q=q,
-            k=k,
-            v=v,
-            out=out,
-            softmax_lse=lse_fa2,
-            dq=dq,
-            dk=dk,
-            dv=dv,
-            dropout_p=0.0,
-            softmax_scale=scale,
-            causal=True,
-            **kwargs,
+            dout_c,
+            q,
+            k,
+            v,
+            out,
+            lse_fa2,
+            dq,
+            dk,
+            dv,
+            0.0,
+            float(scale),
+            True,
+            window - 1,
+            0,
+            0.0,
+            None,
+            False,
+            None,
+        )
+    except TypeError:
+        bwd_fn(
+            dout_c,
+            q,
+            k,
+            v,
+            out,
+            lse_fa2,
+            dq,
+            dk,
+            dv,
+            0.0,
+            float(scale),
+            True,
+            (window - 1, 0),
+            0.0,
+            None,
+            False,
+            None,
         )
     return dq, dk, dv
 
