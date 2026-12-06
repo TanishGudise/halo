@@ -108,6 +108,15 @@ def test_ranks_on_different_tail_sync_paths_are_refused(monkeypatch):
     assert divergent_settings(per_rank) == {"HALO_CACHED_TAIL_SYNC": ["False", "True"]}
 
 
+def test_ranks_grouping_layers_differently_are_refused(monkeypatch):
+    """Units of two on one rank and ten on another all-gather and reduce-scatter different groups."""
+    per_rank = []
+    for unit in ("2", "10"):
+        monkeypatch.setenv("HALO_FSDP_LAYERS_PER_UNIT", unit)
+        per_rank.append(rank_uniform_env.rank_uniform_settings())
+    assert divergent_settings(per_rank) == {"HALO_FSDP_LAYERS_PER_UNIT": ["10", "2"]}
+
+
 def _count_joins(monkeypatch) -> list:
     calls: list = []
     monkeypatch.setattr(rank_uniform_env, "_env_uniformity_verified", False)

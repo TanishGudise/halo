@@ -82,7 +82,8 @@ Under ZeRO-2 (the default) each shard group is one unit of two consecutive decod
 `halo/distributed/fsdp.py`), beside one group for the module that embeds the input ids and one for the root. A
 unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues half the
 collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
-host-bound step.
+host-bound step. `HALO_FSDP_LAYERS_PER_UNIT` sets another size for ZeRO-2 ([Configuration
+Reference](../reference/configuration-reference.md)).
 
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
 trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so

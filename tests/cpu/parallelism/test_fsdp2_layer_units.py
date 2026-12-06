@@ -608,6 +608,18 @@ def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh
     assert units == expected and groups == len(expected) + 2, (units, groups)
 
 
+@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1, 2, 3]]), (True, [[0], [1], [2], [3]])])
+def test_the_layers_per_unit_override_widens_zero2_units_only(single_rank_mesh, monkeypatch, raf, expected):
+    """``HALO_FSDP_LAYERS_PER_UNIT`` sets ZeRO-2's unit size; the units above train bit for bit at any size."""
+    monkeypatch.setenv(fsdp.LAYERS_PER_UNIT_ENV, "4")
+    model, _ = _build(Case(gc="off"), None)
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+    groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    states = [layer._get_fsdp_state() for layer in model.model.layers]
+    units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
+    assert units == expected and groups == len(expected) + 2, (units, groups)
+
+
 def test_the_unit_hooks_internals_exist(single_rank_mesh):
     """The FSDP2 members the unit hooks drive, on the installed torch."""
     layers = nn.ModuleList(nn.Linear(4, 4) for _ in range(2))
