@@ -37,6 +37,7 @@ from halo.kernels.gemma4_norms import (
 )
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
 from halo.models.attention.selection import flash_attention_deterministic
+from halo.models.families.gemma4_dense_graphs import layer_refusal, run_segment
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -257,6 +258,71 @@ def _can_use_fused_qkv(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
     return not (v_proj is not None and v_proj.weight.shape[0] != k_proj.weight.shape[0])
 
 
+def _segment_a(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    shared_kv_states,
+    cache,
+    kwargs: dict,
+):
+    """The dense half of a decoder layer up to the MoE, as the fused forward runs it without the MLP-overlap streams:
+    attention, the post-attention norm chain, the dense MLP and the router. Returns what the MoE and segment ``b``
+    read: ``(residual, mlp_out, h_moe_flat, top_k_weights, top_k_index)``."""
+    residual = hidden_states
+    hidden_states = layer.input_layernorm(hidden_states)
+    hidden_states, _ = layer.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    router = layer.router
+    residual, h_mlp, h_router_flat, h_moe_flat = fused_post_attn_add_tri_norm(
+        hidden_states,
+        residual,
+        layer.post_attention_layernorm.weight,
+        layer.pre_feedforward_layernorm.weight,
+        router.scale,
+        layer.pre_feedforward_layernorm_2.weight,
+        float(router.scalar_root_size),
+        float(layer.post_attention_layernorm.eps),
+    )
+    mlp_out = fused_gemma4_mlp(layer.mlp, h_mlp) if _can_use_fused_mlp(layer.mlp, h_mlp) else layer.mlp(h_mlp)
+    # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
+    expert_scores = router.proj(h_router_flat)
+    top_k_weights, top_k_index = fused_gemma4_router_gate(
+        expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+    )
+    return residual, mlp_out, h_moe_flat, top_k_weights, top_k_index
+
+
+def _graphed_segment_a(layer, hidden_states, cos, sin, attention_mask, position_ids):
+    """Segment ``a`` over tensors only, as a graph captures it: ``layer_refusal`` admitted no cache, KV sharing or
+    attention keyword argument, so none is passed."""
+    return _segment_a(layer, hidden_states, (cos, sin), attention_mask, position_ids, {}, None, {})
+
+
+def _segment_b(layer: nn.Module, mlp_out: torch.Tensor, experts_out: torch.Tensor, residual: torch.Tensor):
+    """The post-FFN norm chain and residual (with ``layer_scalar`` unless per-layer inputs follow)."""
+    has_ple = bool(layer.hidden_size_per_layer_input)
+    return fused_post_ffn_dual_norm_residual(
+        mlp_out,
+        experts_out,
+        residual,
+        layer.post_feedforward_layernorm_1.weight,
+        layer.post_feedforward_layernorm_2.weight,
+        layer.post_feedforward_layernorm.weight,
+        None if has_ple else layer.layer_scalar,
+        float(layer.post_attention_layernorm.eps),
+    )
+
+
 def _decoder_layer_forward(upstream):
     """Fuses Gemma 4's post-attention residual + tri-norm, dense MLP gate+up, router gate, and post-FFN dual-norm."""
 
@@ -286,76 +352,103 @@ def _decoder_layer_forward(upstream):
                 **kwargs,
             )
 
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            shared_kv_states=shared_kv_states,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
-
-        eps = float(self.post_attention_layernorm.eps)
-        router = self.router
-        residual, h_mlp, h_router_flat, h_moe_flat = fused_post_attn_add_tri_norm(
-            hidden_states,
-            residual,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
-            router.scale,
-            self.pre_feedforward_layernorm_2.weight,
-            float(router.scalar_root_size),
-            eps,
-        )
-
-        use_fused_mlp = _can_use_fused_mlp(self.mlp, h_mlp)
-        if use_fused_mlp and _can_overlap_mlp_fwd_with_ep(self, h_mlp):
-            side = get_mlp_overlap_stream(h_mlp.device)
-            mlp_out_side, gate_up_side, act_side = start_fused_mlp_fwd_on_side(self.mlp, h_mlp, side)
-            # Run router + EP all-to-all dispatch/compute/combine concurrently on current stream.
-            expert_scores = router.proj(h_router_flat)
-            top_k_weights, top_k_index = fused_gemma4_router_gate(
-                expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
-            )
+        if not (_MLP_OVERLAP_ENABLED or _MLP_OVERLAP_FWD_ENABLED):
+            graphable = layer_refusal(self, hidden_states, cache, kwargs) is None
+            if graphable:
+                cos, sin = position_embeddings
+                residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = run_segment(
+                    self,
+                    "a",
+                    _graphed_segment_a,
+                    (hidden_states, cos, sin, attention_mask, position_ids),
+                    graphable=True,
+                )
+            else:
+                residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _segment_a(
+                    self,
+                    hidden_states,
+                    position_embeddings,
+                    attention_mask,
+                    position_ids,
+                    shared_kv_states,
+                    cache,
+                    kwargs,
+                )
             experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
-            # Join side onto current stream and attach the current-stream backward node (0% FSDP2 race).
-            mlp_out = join_fused_mlp_fwd_from_side(self.mlp, h_mlp, mlp_out_side, gate_up_side, act_side, side)
-        elif use_fused_mlp and _can_overlap_mlp_with_ep(self, h_mlp):
-            side = get_mlp_overlap_stream(h_mlp.device)
-            h_mlp_side = enter_mlp_overlap_stream(h_mlp, side)
-            with torch.cuda.stream(side):
-                mlp_out_side = fused_gemma4_mlp(self.mlp, h_mlp_side)
-            # Run router + EP all-to-all dispatch/compute/combine concurrently on current stream.
-            expert_scores = router.proj(h_router_flat)
-            top_k_weights, top_k_index = fused_gemma4_router_gate(
-                expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+            has_ple = bool(self.hidden_size_per_layer_input)
+            hidden_states = run_segment(
+                self, "b", _segment_b, (mlp_out, experts_out, residual), graphable=graphable and not has_ple
             )
-            experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
-            mlp_out = exit_mlp_overlap_stream(mlp_out_side, side)
         else:
-            mlp_out = fused_gemma4_mlp(self.mlp, h_mlp) if use_fused_mlp else self.mlp(h_mlp)
-            # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
-            expert_scores = router.proj(h_router_flat)
-            top_k_weights, top_k_index = fused_gemma4_router_gate(
-                expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                shared_kv_states=shared_kv_states,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
             )
-            experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
 
-        has_ple = bool(self.hidden_size_per_layer_input)
-        hidden_states = fused_post_ffn_dual_norm_residual(
-            mlp_out,
-            experts_out,
-            residual,
-            self.post_feedforward_layernorm_1.weight,
-            self.post_feedforward_layernorm_2.weight,
-            self.post_feedforward_layernorm.weight,
-            None if has_ple else self.layer_scalar,
-            eps,
-        )
+            eps = float(self.post_attention_layernorm.eps)
+            router = self.router
+            residual, h_mlp, h_router_flat, h_moe_flat = fused_post_attn_add_tri_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                router.scale,
+                self.pre_feedforward_layernorm_2.weight,
+                float(router.scalar_root_size),
+                eps,
+            )
 
+            use_fused_mlp = _can_use_fused_mlp(self.mlp, h_mlp)
+            if use_fused_mlp and _can_overlap_mlp_fwd_with_ep(self, h_mlp):
+                side = get_mlp_overlap_stream(h_mlp.device)
+                mlp_out_side, gate_up_side, act_side = start_fused_mlp_fwd_on_side(self.mlp, h_mlp, side)
+                # Run router + EP all-to-all dispatch/compute/combine concurrently on current stream.
+                expert_scores = router.proj(h_router_flat)
+                top_k_weights, top_k_index = fused_gemma4_router_gate(
+                    expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                )
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+                # Join side onto current stream and attach the current-stream backward node (0% FSDP2 race).
+                mlp_out = join_fused_mlp_fwd_from_side(self.mlp, h_mlp, mlp_out_side, gate_up_side, act_side, side)
+            elif use_fused_mlp and _can_overlap_mlp_with_ep(self, h_mlp):
+                side = get_mlp_overlap_stream(h_mlp.device)
+                h_mlp_side = enter_mlp_overlap_stream(h_mlp, side)
+                with torch.cuda.stream(side):
+                    mlp_out_side = fused_gemma4_mlp(self.mlp, h_mlp_side)
+                # Run router + EP all-to-all dispatch/compute/combine concurrently on current stream.
+                expert_scores = router.proj(h_router_flat)
+                top_k_weights, top_k_index = fused_gemma4_router_gate(
+                    expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                )
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+                mlp_out = exit_mlp_overlap_stream(mlp_out_side, side)
+            else:
+                mlp_out = fused_gemma4_mlp(self.mlp, h_mlp) if use_fused_mlp else self.mlp(h_mlp)
+                # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
+                expert_scores = router.proj(h_router_flat)
+                top_k_weights, top_k_index = fused_gemma4_router_gate(
+                    expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                )
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+
+            has_ple = bool(self.hidden_size_per_layer_input)
+            hidden_states = fused_post_ffn_dual_norm_residual(
+                mlp_out,
+                experts_out,
+                residual,
+                self.post_feedforward_layernorm_1.weight,
+                self.post_feedforward_layernorm_2.weight,
+                self.post_feedforward_layernorm.weight,
+                None if has_ple else self.layer_scalar,
+                eps,
+            )
         if has_ple:
             residual = hidden_states
             hidden_states = self.per_layer_input_gate(hidden_states)

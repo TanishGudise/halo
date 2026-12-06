@@ -1,0 +1,258 @@
+#!/usr/bin/env python
+"""Gemma 4's dense decoder segments and their CUDA graphs (``halo/models/families/gemma4_dense_graphs.py``) on CPU:
+the segmented forward is bit for bit the forward it replaced; the manager warms up, captures once per geometry,
+replays, and falls back to eager on every refusal; FSDP2's decoder groups keep their unsharded parameters at one
+address across steps (``keep_unsharded_storage``) and train bit for bit as without. The capture itself runs on CUDA
+(``tests/gpu/models/test_gemma4_dense_graphs.py``)."""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp._fully_shard import _fsdp_param
+from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding
+
+from halo.distributed import fsdp
+from halo.models.families import gemma4 as gemma4_family
+from halo.models.families import gemma4_dense_graphs as graphs
+from tests.common.gloo import run_gloo_ranks
+
+
+def _layer(seed: int = 11) -> tuple[Gemma4TextDecoderLayer, Gemma4TextConfig]:
+    torch.manual_seed(seed)
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=16,
+        enable_moe_block=True,
+        num_experts=8,
+        top_k_experts=2,
+        hidden_size_per_layer_input=0,
+        rms_norm_eps=1e-6,
+        _attn_implementation="eager",
+    )
+    layer = Gemma4TextDecoderLayer(cfg, layer_idx=0).float()
+    with torch.no_grad():
+        for name, param in layer.named_parameters():
+            param.normal_(1.0, 0.1) if "norm" in name or "scale" in name else param.normal_(0.0, 0.02)
+    return layer, cfg
+
+
+def _run(layer, cfg, *, overlap_branch: bool):
+    """The patched forward through the segments, or through the branch it kept for the MLP-overlap flags (taking its
+    plain arm, as with no CUDA stream to overlap on)."""
+    torch.manual_seed(3)
+    x = torch.randn(2, 6, 64, requires_grad=True)
+    pos_emb = Gemma4TextRotaryEmbedding(cfg)(x, torch.arange(6).unsqueeze(0).expand(2, -1), "sliding_attention")
+    forward = gemma4_family._decoder_layer_forward(gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
+    with (
+        patch.object(gemma4_family, "_can_use_fused_moe_chain", return_value=True),
+        patch.object(gemma4_family, "_MLP_OVERLAP_ENABLED", overlap_branch),
+    ):
+        out = forward(layer, x, shared_kv_states={}, position_embeddings=pos_emb)
+    out.backward(torch.ones_like(out))
+    return out.detach(), x.grad, {name: p.grad.clone() for name, p in layer.named_parameters() if p.grad is not None}
+
+
+def test_the_segmented_forward_is_bit_for_bit_the_branch_it_replaced():
+    layer, cfg = _layer()
+    out, dx, grads = _run(layer, cfg, overlap_branch=False)
+    layer.zero_grad(set_to_none=True)
+    ref_out, ref_dx, ref_grads = _run(layer, cfg, overlap_branch=True)
+    assert torch.equal(out, ref_out) and torch.equal(dx, ref_dx)
+    assert grads.keys() == ref_grads.keys()
+    assert all(torch.equal(grads[name], ref_grads[name]) for name in grads)
+
+
+class _Toy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+        self.experts = nn.Linear(4, 4)
+
+
+def _toy_segment(layer, x, mask):
+    out = layer.lin(x)
+    return (out, out.sum(-1)) if mask is None else (out * mask, out.sum(-1))
+
+
+class _FakeCapture:
+    """``make_graphed_callables`` that records its call and returns the module, which then runs the segment."""
+
+    def __init__(self, fail: bool = False):
+        self.calls = []
+        self.fail = fail
+
+    def __call__(self, module, samples, **kwargs):
+        self.calls.append((module, samples, kwargs))
+        if self.fail:
+            raise RuntimeError("operation not permitted when stream is capturing")
+        return module
+
+
+@pytest.fixture
+def fake_capture(monkeypatch):
+    capture = _FakeCapture()
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    return capture
+
+
+def test_a_geometry_warms_up_eagerly_then_captures_once_and_replays(fake_capture):
+    layer = _Toy()
+    x = torch.randn(3, 4, requires_grad=True)
+    mask = torch.ones(3, 4)
+    mask._halo_pure_causal_sliding = True
+    expected = _toy_segment(layer, x, mask)
+    for call in range(1, 6):
+        out = graphs.run_segment(layer, "a", _toy_segment, (x, mask), graphable=True)
+        assert all(torch.equal(a, b) for a, b in zip(out, expected, strict=True))
+        assert len(fake_capture.calls) == (0 if call <= graphs.WARMUP_CALLS else 1), call
+    module, samples, kwargs = fake_capture.calls[0]
+    # Only the expert-free parameters are the graph's, and the samples carry the inputs' grad state and tags.
+    assert list(module.parameters()) == [layer.lin.weight, layer.lin.bias]
+    assert [s.requires_grad for s in samples] == [True, False] and samples[1]._halo_pure_causal_sliding is True
+    assert kwargs["allow_unused_input"] is True
+    # Another geometry warms up and captures on its own.
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(layer, "a", _toy_segment, (torch.randn(5, 4), None), graphable=True)
+    assert len(fake_capture.calls) == 2 and graphs.captured_segments(layer) == 2
+
+
+def test_a_parameter_that_moved_drops_the_layer_to_eager(fake_capture):
+    layer = _Toy()
+    x = torch.randn(3, 4)
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(layer, "a", _toy_segment, (x, None), graphable=True)
+    layer.lin.weight = nn.Parameter(layer.lin.weight.detach().clone())
+    out = graphs.run_segment(layer, "a", _toy_segment, (x, None), graphable=True)
+    assert torch.equal(out[0], layer.lin(x))
+    assert graphs.captured_segments(layer) == 0 and "moved" in layer._halo_dense_graphs.refused
+
+
+def test_a_failed_capture_keeps_the_layer_eager(monkeypatch):
+    capture = _FakeCapture(fail=True)
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    layer = _Toy()
+    x = torch.randn(3, 4)
+    for _ in range(graphs.WARMUP_CALLS + 3):
+        out = graphs.run_segment(layer, "a", _toy_segment, (x, None), graphable=True)
+        assert torch.equal(out[0], layer.lin(x))
+    assert len(capture.calls) == 1 and layer._halo_dense_graphs.refused.startswith("capture failed")
+
+
+def test_an_ungraphable_call_or_a_non_tensor_input_runs_eager(fake_capture):
+    layer = _Toy()
+    x = torch.randn(3, 4)
+    for _ in range(graphs.WARMUP_CALLS + 2):
+        graphs.run_segment(layer, "a", _toy_segment, (x, None), graphable=False)
+        graphs.run_segment(
+            layer, "a", lambda layer, x, mask: _toy_segment(layer, x, None), (x, object()), graphable=True
+        )
+    assert fake_capture.calls == []
+
+
+class _ReportsCuda(torch.Tensor):
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+def _cuda_like(*shape) -> torch.Tensor:
+    return torch.zeros(*shape).as_subclass(_ReportsCuda)
+
+
+def test_the_refusals(monkeypatch):
+    layer, _ = _layer()
+    hidden = _cuda_like(1, 6, 64)
+    assert graphs.layer_refusal(layer, hidden, None, {}) == "disabled"
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    assert graphs.layer_refusal(layer, hidden, None, {}) is None
+    assert graphs.layer_refusal(layer, torch.zeros(1, 6, 64), None, {}) == "not a CUDA training call"
+    assert "tokens" in graphs.layer_refusal(layer, _cuda_like(1, graphs.MAX_TOKENS + 1, 64), None, {})
+    assert graphs.layer_refusal(layer, hidden, object(), {}) == "a cache"
+    assert "keyword" in graphs.layer_refusal(layer, hidden, None, {"cu_seq_lens_q": torch.zeros(2)})
+    assert graphs.layer_refusal(layer, hidden, None, {"output_attentions": False}) is None
+    hooked, _ = _layer()
+    hooked.mlp.register_forward_hook(lambda *args: None)
+    assert graphs.layer_refusal(hooked, hidden, None, {}) == "a hook on mlp"
+    reusing, _ = _layer()
+    reusing.self_attn.is_kv_shared_layer = True
+    assert graphs.layer_refusal(reusing, hidden, None, {}) == "KV sharing"
+    # Storing for no reader (26B-A4B's last two layers) graphs; storing for a reusing layer does not.
+    storing, _ = _layer()
+    storing.self_attn.store_full_length_kv = True
+    assert graphs.layer_refusal(storing, hidden, None, {}) is None
+    storing_for_a_reader, _ = _layer()
+    storing_for_a_reader.self_attn.store_full_length_kv = True
+    storing_for_a_reader.config.num_kv_shared_layers = 1
+    assert graphs.layer_refusal(storing_for_a_reader, hidden, None, {}) == "KV sharing"
+    # A hook on the experts (the eager MoE) does not refuse.
+    experts_hooked, _ = _layer()
+    experts_hooked.experts.register_forward_hook(lambda *args: None)
+    assert graphs.layer_refusal(experts_hooked, hidden, None, {}) is None
+
+
+def _storage_worker(rank: int, out_dir: str, keep: bool) -> None:
+    torch.manual_seed(0)
+    model = nn.Sequential(*[nn.Linear(8, 8) for _ in range(3)])
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),))
+    for layer in model:
+        fully_shard(layer, mesh=mesh, reshard_after_forward=False)
+    fully_shard(model, mesh=mesh, reshard_after_forward=False)
+    kept = sum(fsdp.keep_unsharded_storage(layer) for layer in model) if keep else 0
+    ptrs = []
+    model[1].register_forward_hook(lambda module, args, out: ptrs.append(module.weight.data_ptr()))
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    losses, freed = [], []
+    for step in range(3):
+        x = torch.randn(4, 8, generator=torch.Generator().manual_seed(10 * step + rank))
+        loss = model(x).pow(2).mean()
+        loss.backward()
+        group = model[1]._get_fsdp_state()._fsdp_param_group
+        freed.append(all(t.untyped_storage().size() == 0 for p in group.fsdp_params for t in p.all_gather_outputs))
+        optimizer.step()
+        optimizer.zero_grad()
+        losses.append(loss.item().hex())
+    weights = [p.to_local().detach().flatten().tolist() for p in model.parameters()]
+    Path(out_dir, f"{keep}-{rank}.json").write_text(
+        json.dumps({"kept": kept, "ptrs": ptrs, "freed": freed, "losses": losses, "weights": weights})
+    )
+
+
+def test_kept_storage_holds_one_address_and_trains_bit_for_bit(tmp_path):
+    for keep in (False, True):
+        run_gloo_ranks(_storage_worker, 2, str(tmp_path), keep)
+    for rank in range(2):
+        plain = json.loads(Path(tmp_path, f"False-{rank}.json").read_text())
+        kept = json.loads(Path(tmp_path, f"True-{rank}.json").read_text())
+        assert all(plain["freed"]), "a reshard frees the all-gather output when storage is not kept"
+        assert kept["kept"] == 6 and not any(kept["freed"]) and len(set(kept["ptrs"])) == 1
+        assert kept["losses"] == plain["losses"] and kept["weights"] == plain["weights"]
+
+
+def test_the_fsdp2_members_storage_keeping_drives_exist():
+    assert callable(_fsdp_param.FSDPParam.free_unsharded_param)
+    assert callable(_fsdp_param.FSDPParam.alloc_all_gather_outputs)
+    assert callable(_fsdp_param.FSDPParam.init_all_gather_outputs)
+    tensor = torch.empty(16)
+    ptr = tensor.data_ptr()
+    _fsdp_param.alloc_storage(tensor)  # an allocated output keeps its memory
+    assert tensor.data_ptr() == ptr
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -15,6 +15,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
     FSDPMeshInfo,
     TrainingState,
     _cast_fp_tensor,
+    compiled_autograd_enabled,
     is_bw,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
@@ -26,6 +27,7 @@ from transformers.modeling_utils import PreTrainedModel
 from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
+from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -234,6 +236,31 @@ def zero2_layers_per_unit() -> int:
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
     return 1 if reshard_after_forward else zero2_layers_per_unit()
+
+
+def keep_unsharded_storage(module: nn.Module) -> int:
+    """Keep ``module``'s FSDP2 group's unsharded parameters at one address across steps: a reshard leaves each
+    all-gather output allocated instead of resizing its storage to zero, so the next all-gather copies the same values
+    into the same memory. Under ZeRO-2 every decoder layer stays gathered from its forward to its backward anyway, so
+    the backward's peak is unchanged; the gathered weights stay resident through the optimizer step. A CUDA graph over
+    a layer's dense segments (``HALO_GEMMA4_DENSE_GRAPHS``) bakes these addresses. Returns the parameters kept."""
+    state = module._get_fsdp_state() if isinstance(module, FSDPModule) else None
+    group = None if state is None else state._fsdp_param_group
+    if group is None:
+        return 0
+    for fsdp_param in group.fsdp_params:
+        if getattr(fsdp_param, "_halo_keeps_storage", False):
+            continue
+        free = fsdp_param.free_unsharded_param
+
+        def free_unsharded_param(free=free) -> None:
+            # Torch's compiled path rebuilds its outputs per all-gather and must free them.
+            if compiled_autograd_enabled():
+                free()
+
+        fsdp_param.free_unsharded_param = free_unsharded_param
+        fsdp_param._halo_keeps_storage = True
+    return len(group.fsdp_params)
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -473,6 +500,8 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
+            if not reshard_after_forward and dense_graphs_enabled():
+                keep_unsharded_storage(unit_layers[0])
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
