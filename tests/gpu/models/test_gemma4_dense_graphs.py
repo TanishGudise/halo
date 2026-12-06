@@ -60,7 +60,8 @@ def _train(graphed: bool) -> tuple[list[float], list[torch.Tensor], list[float],
         ids = torch.randint(0, cfg.vocab_size, (1, _SEQ), generator=torch.Generator().manual_seed(step)).cuda()
         torch.cuda.synchronize()
         start = time.perf_counter()
-        loss = model(input_ids=ids, labels=ids).loss
+        # As the trainer runs it: TRL passes use_cache=False, else Gemma 4 builds a DynamicCache every layer refuses.
+        loss = model(input_ids=ids, labels=ids, use_cache=False).loss
         loss.backward()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
