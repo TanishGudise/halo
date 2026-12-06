@@ -415,13 +415,15 @@ def test_gemma4_decoder_layer_fused_forward_matches_upstream_end_to_end():
     grad = torch.randn_like(x)
 
     x_ref = x.clone().requires_grad_(True)
-    out_ref = gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD(layer_ref, x_ref, position_embeddings=pos_emb)
+    out_ref = gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD(
+        layer_ref, x_ref, shared_kv_states={}, position_embeddings=pos_emb
+    )
     out_ref.backward(grad)
 
     patched_fwd = gemma4_family._decoder_layer_forward(gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
     x_got = x.clone().requires_grad_(True)
     with patch.object(gemma4_family, "_can_use_fused_moe_chain", return_value=True):
-        out_got = patched_fwd(layer_got, x_got, position_embeddings=pos_emb)
+        out_got = patched_fwd(layer_got, x_got, shared_kv_states={}, position_embeddings=pos_emb)
     out_got.backward(grad)
 
     torch.testing.assert_close(out_got, out_ref, rtol=1e-5, atol=1e-5)
@@ -734,6 +736,25 @@ def test_fused_glu_launch_exact_divisor_tiling():
     text = src.read_text()
     assert "width % 128 == 0" in text and "width % 64 == 0" in text
     assert "tanh.approx.f32" in text and 'eviction_policy="evict_first"' in text
+
+
+def test_apply_gemma4_patches_matches_upstream_5_24_signatures(monkeypatch):
+    """``apply_gemma4_patches()`` passes ``verify_upstream_parameters`` on transformers 5.24.1 ``cache``."""
+    import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling  # noqa: PLC0415
+
+    # Reset patched flag and restore original forwards after test.
+    monkeypatch.setattr(gemma4_family, "_patched", False)
+    monkeypatch.setattr(
+        gemma4_modeling.Gemma4TextDecoderLayer, "forward", gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD
+    )
+    monkeypatch.setattr(gemma4_modeling.Gemma4TextAttention, "forward", gemma4_family.UPSTREAM_ATTENTION_FORWARD)
+
+    gemma4_family.apply_gemma4_patches()
+    assert gemma4_family._patched is True
+    assert gemma4_modeling.Gemma4TextDecoderLayer.forward is not gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD
+    assert gemma4_modeling.Gemma4TextAttention.forward is not gemma4_family.UPSTREAM_ATTENTION_FORWARD
+    # Idempotent second call succeeds without raising on the already-patched wrapper.
+    gemma4_family.apply_gemma4_patches()
 
 
 if __name__ == "__main__":

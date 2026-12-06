@@ -33,7 +33,7 @@ from halo.kernels.gemma4_norms import (
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,8 @@ _EXPECTED_DECODER_PARAMS = (
     "position_embeddings",
     "attention_mask",
     "position_ids",
-    "past_key_values",
+    "cache",
+    "kwargs",
 )
 _EXPECTED_ATTENTION_PARAMS = (
     "self",
@@ -65,7 +66,8 @@ _EXPECTED_ATTENTION_PARAMS = (
     "position_embeddings",
     "attention_mask",
     "shared_kv_states",
-    "past_key_values",
+    "cache",
+    "kwargs",
 )
 
 _GELU_PROBE = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
@@ -216,6 +218,7 @@ def _decoder_layer_forward(upstream):
     """Fuses Gemma 4's post-attention residual + tri-norm, dense MLP gate+up, router gate, and post-FFN dual-norm."""
 
     @functools.wraps(upstream)
+    @takes_legacy_cache_names
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -224,7 +227,7 @@ def _decoder_layer_forward(upstream):
         position_embeddings: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values=None,
+        cache=None,
         **kwargs,
     ) -> torch.Tensor:
         if not _can_use_fused_moe_chain(self, hidden_states):
@@ -236,7 +239,7 @@ def _decoder_layer_forward(upstream):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
 
@@ -248,7 +251,7 @@ def _decoder_layer_forward(upstream):
             attention_mask=attention_mask,
             shared_kv_states=shared_kv_states,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             **kwargs,
         )
 
@@ -318,13 +321,14 @@ def _attention_forward(upstream):
     """Fuses Q/K/V projection + strided Q/K/V RMSNorm while keeping RoPE and attention dispatch dynamic."""
 
     @functools.wraps(upstream)
+    @takes_legacy_cache_names
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: torch.Tensor,
         attention_mask: torch.Tensor | None,
         shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]],
-        past_key_values=None,
+        cache=None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not _can_use_fused_qkv(self, hidden_states):
@@ -334,7 +338,7 @@ def _attention_forward(upstream):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 shared_kv_states=shared_kv_states,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
 
@@ -367,8 +371,8 @@ def _attention_forward(upstream):
         key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
         if self.store_full_length_kv:
             shared_kv_states[self.layer_type] = key_states, value_states
 
