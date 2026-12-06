@@ -1630,10 +1630,20 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
     monkeypatch.setattr(gemma4_fused_ops, "_sliding_active_logged", True)
     monkeypatch.setenv(gemma4_fused_ops.GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
 
-    # Case 1: S <= window (16 <= 32, mirrors 1024x16 / 1024x1 with W=1024) -> pure-causal FA4 fwd + FA4 bwd.
+    # Case 1a (default): HALO_GEMMA4_FA4_CAUSAL_BWD=0 -> stays on C++ FA2 bwd even when S <= window (zero CuTeDSL bwd JIT/host overhead).
     q1 = torch.randn(2, 16, 4, 32, dtype=torch.bfloat16, requires_grad=True)
     k1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
     v1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    out1_def = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0)
+    out1_def.sum().backward()
+    assert calls == [
+        ("fa4_fwd", {"causal": True, "window_size": (31, 0), "return_lse": True}),
+        ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
+    ]
+
+    # Case 1b (opt-in): HALO_GEMMA4_FA4_CAUSAL_BWD=1 with S <= window -> pure-causal FA4 fwd + FA4 bwd.
+    calls.clear()
+    monkeypatch.setenv(gemma4_fused_ops.GEMMA4_FA4_CAUSAL_BWD_ENV, "1")
     out1 = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0)
     out1.sum().backward()
     assert calls == [
@@ -1641,12 +1651,12 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
         ("fa4_bwd", {"causal": True, "deterministic": False}),
     ]
 
-    # Case 1b: S <= window with deterministic=True -> routes backward to validated FA2 deterministic kernel.
+    # Case 1c: S <= window with deterministic=True -> routes backward to validated FA2 deterministic kernel.
     calls.clear()
     out1d = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0, deterministic=True)
     out1d.sum().backward()
     assert calls == [
-        ("fa4_fwd", {"causal": True, "window_size": None, "return_lse": True}),
+        ("fa4_fwd", {"causal": True, "window_size": (31, 0), "return_lse": True}),
         ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
     ]
 
@@ -1809,16 +1819,27 @@ def test_fused_gemma4_lm_head_ce_compaction_and_chunk_mem_const(monkeypatch):
             return True
 
     dummy = torch.nn.Module()
+    dummy.train(True)
     dummy.lm_head = torch.nn.Linear(16, 32, bias=False)
     dummy.lm_head.weight = torch.nn.Parameter(dummy.lm_head.weight.detach().as_subclass(_FakeCudaTensor))
     monkeypatch.setattr(gemma4_family, "_is_plain_tensor", lambda obj: True)
     monkeypatch.setattr(gemma4_family, "_has_liger_flce", lambda: True)
+    # Training with skip_logits=None (default when DistributedSFTTrainer clears use_liger_kernel on VLM) fires!
+    assert gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=None, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
+    )
     assert gemma4_family._can_use_fused_gemma4_head(
         dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
     )
     assert not gemma4_family._can_use_fused_gemma4_head(
         dummy, skip_logits=False, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
     )
+    # Eval mode with skip_logits=None keeps logits on upstream path.
+    dummy.train(False)
+    assert not gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=None, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
+    )
+    dummy.train(True)
     assert not gemma4_family._can_use_fused_gemma4_head(
         dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=1, kwargs={}
     )
