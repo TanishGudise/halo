@@ -40,6 +40,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.decoder_layer_graphs import install_layer_graphs
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -248,7 +249,7 @@ def apply_run_model_policies(
     model, model_config, *, sinks_policy: SinksPolicy, attn_implementation: str, sinks_pretrained: bool = True
 ) -> None:
     """The run policies every loaded model takes: Hub tags, generation config, prefix-LM causal default, family patches
-    present, sinks policy.
+    present, sinks policy, decoder layer graphs.
     ``sinks_pretrained=False`` skips only a neutralized policy, with no pretrained sinks to neutralize. A sink-dropping
     backend over live sinks raises."""
     model.add_model_tags(list(HUB_TAGS))
@@ -258,3 +259,5 @@ def apply_run_model_policies(
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)
+    # Else a small batch on one GPU spends its step launching each decoder layer's kernels from Python.
+    install_layer_graphs(model, model_config)

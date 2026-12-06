@@ -1,0 +1,290 @@
+"""CUDA graphs over whole decoder layers on small static batches (``HALO_LAYER_GRAPHS``, on by default), for the dense
+families in :data:`GRAPHED_LAYERS` (Qwen3).
+
+A small batch on one GPU can be host-bound: at a thousand tokens a step, Qwen3-4B's layers can run on the GPU faster
+than Python and autograd launch their kernels, and the step then costs what its launches cost. Each decoder layer here is
+captured once per input geometry with ``torch.cuda.make_graphed_callables`` after a few eager calls, then replayed
+forward and backward: one graph launch per layer and direction instead of a few dozen kernels. A replay launches the
+kernels the eager call launched, with the arguments it launched them with, so it computes the eager call's bits. The
+embedding, the rotary tables, the final norm and the loss stay eager around the layers.
+
+A graph bakes its tensors' addresses, so the layers graph on one process only: FSDP2 reshards and re-gathers a
+layer's parameters between its forward and its backward, and a layer whose parameters move anyway drops to eager for
+the rest of the run. A call runs eager when the layer needs Python inside it or computes something a replay would not
+repeat: a cache, gradient checkpointing, a hook on a module inside the layer or a global one, dropout, positional
+arguments or a keyword argument that is neither a tensor nor a plain scalar, more than :data:`MAX_TOKENS` tokens, no
+CUDA, evaluation, or ``torch.compile`` tracing. Tensor keyword arguments (the rotary ``position_embeddings``, the
+varlen ``cu_seq_lens``) are graph inputs; scalar ones (``max_length_q``) key the graph with the shapes."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import types
+from collections.abc import Callable, Sequence
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.distributed.fsdp import FSDPModule
+
+from halo.env import env_flag
+
+logger = logging.getLogger(__name__)
+
+LAYER_GRAPHS_ENV = "HALO_LAYER_GRAPHS"
+# model_type -> the decoder layer classes captured whole. Each takes ``(hidden_states, **kwargs)`` and returns a tensor.
+GRAPHED_LAYERS: dict[str, tuple[str, ...]] = {"qwen3": ("Qwen3DecoderLayer",)}
+# Tokens per call above which a step is no longer launch-bound enough to repay a graph's memory.
+MAX_TOKENS = 4096
+# Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
+# kernels and configs eager runs.
+WARMUP_CALLS = 2
+# make_graphed_callables' own warm-up passes, run on a side stream right before capture.
+CAPTURE_WARMUP_ITERS = 2
+_STATE_ATTR = "_halo_layer_graphs"
+_SCALARS = (bool, int, float, str, type(None))
+# Keyword arguments a replay would ignore: a cache the layer writes, or a request to build one.
+_CACHE_KWARGS = ("cache", "past_key_values", "past_key_value")
+_logged: set[str] = set()
+
+
+def layer_graphs_enabled() -> bool:
+    return env_flag(LAYER_GRAPHS_ENV, True)
+
+
+def _log_once(key: str, message: str) -> None:
+    if key not in _logged:
+        _logged.add(key)
+        logger.info(message)
+
+
+class _LayerGraphs:
+    """One decoder layer's captured graphs, keyed by input geometry."""
+
+    def __init__(self, layer: nn.Module) -> None:
+        self.calls: dict[tuple, int] = {}
+        self.graphed: dict[tuple, tuple[Callable, tuple]] = {}
+        self.refused: str | None = None
+        # Read once: modules and dropout are fixed at load; hooks are re-read every call.
+        self.inner = tuple(module for name, module in layer.named_modules() if name)
+        self.dropout = _dropout(layer)
+
+
+def _dropout(layer: nn.Module) -> str | None:
+    for name, module in layer.named_modules():
+        if isinstance(module, nn.Dropout) and module.p > 0:
+            return f"dropout at {name}"
+        if float(getattr(module, "attention_dropout", 0.0) or 0.0) > 0:
+            return f"attention dropout at {name or 'the layer'}"
+    return None
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _global_hooks() -> bool:
+    hooks = torch.nn.modules.module
+    return bool(
+        hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
+
+
+def install_layer_graphs(model: nn.Module, model_config) -> int:
+    """Bind the graphed forward on every decoder layer of ``model`` whose family :data:`GRAPHED_LAYERS` lists; returns
+    how many. The binding is an instance attribute over the class's forward, which every eager call still runs."""
+    names = GRAPHED_LAYERS.get(getattr(model_config, "model_type", None))
+    if not names or not layer_graphs_enabled():
+        return 0
+    bound = 0
+    for module in model.modules():
+        if type(module).__name__ in names and _STATE_ATTR not in module.__dict__:
+            object.__setattr__(module, _STATE_ATTR, _LayerGraphs(module))
+            module.forward = types.MethodType(graphed_layer_forward, module)
+            bound += 1
+    return bound
+
+
+def _flatten(kwargs: dict) -> tuple[tuple, list[torch.Tensor]] | None:
+    """``(spec, tensors)``: each keyword argument in name order as a scalar, a tensor or a tuple of tensors; ``None``
+    for any other value, which a graph cannot take."""
+    spec, tensors = [], []
+    for name in sorted(kwargs):
+        value = kwargs[name]
+        if isinstance(value, torch.Tensor):
+            spec.append((name, "tensor", None))
+            tensors.append(value)
+        elif isinstance(value, (tuple, list)) and value and all(isinstance(v, torch.Tensor) for v in value):
+            spec.append((name, "tensors", len(value)))
+            tensors.extend(value)
+        elif isinstance(value, _SCALARS):
+            spec.append((name, "scalar", value))
+        else:
+            return None
+    return tuple(spec), tensors
+
+
+def _unflatten(spec: tuple, tensors: Sequence[torch.Tensor]) -> dict:
+    kwargs, it = {}, iter(tensors)
+    for name, kind, value in spec:
+        if kind == "tensor":
+            kwargs[name] = next(it)
+        elif kind == "tensors":
+            kwargs[name] = tuple(next(it) for _ in range(value))
+        else:
+            kwargs[name] = value
+    return kwargs
+
+
+def _cuda_training_call(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    return hidden_states.is_cuda and layer.training and torch.is_grad_enabled()
+
+
+def _one_process(layer: nn.Module) -> bool:
+    if isinstance(layer, FSDPModule):
+        return False
+    return not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1)
+
+
+def call_refusal(layer: nn.Module, hidden_states, args: tuple, kwargs: dict) -> str | None:
+    """Why this call of ``layer`` must run eager, else ``None``. Hooks on the layer itself run around the graph and do
+    not count; a hook on a module inside it would be skipped by a replay."""
+    if not layer_graphs_enabled():
+        return "disabled"
+    if not isinstance(hidden_states, torch.Tensor) or args:
+        return "positional arguments"
+    if not _cuda_training_call(layer, hidden_states):
+        return "not a CUDA training call"
+    if hidden_states.shape[:-1].numel() > MAX_TOKENS:
+        return f"more than {MAX_TOKENS} tokens"
+    if not _one_process(layer):
+        return "more than one process"
+    if torch.compiler.is_compiling():
+        return "torch.compile tracing"
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return "already capturing"
+    if getattr(layer, "gradient_checkpointing", False):
+        return "gradient checkpointing"
+    if any(kwargs.get(name) is not None for name in _CACHE_KWARGS) or kwargs.get("use_cache"):
+        return "a cache"
+    state = layer.__dict__[_STATE_ATTR]
+    if state.dropout is not None:
+        return state.dropout
+    if _global_hooks():
+        return "a global module hook"
+    if any(_has_hooks(module) for module in state.inner):
+        return "a hook inside the layer"
+    return None
+
+
+class _Layer(nn.Module):
+    """The layer's eager forward over flat tensors, as the module ``make_graphed_callables`` takes: its parameters are
+    the layer's, held without registering the layer as a child (the model owns it), and it carries no hooks."""
+
+    def __init__(self, layer: nn.Module, spec: tuple):
+        super().__init__()
+        object.__setattr__(self, "_layer", layer)
+        object.__setattr__(self, "_spec", spec)
+
+    def parameters(self, recurse: bool = True):
+        return self._layer.parameters()
+
+    def buffers(self, recurse: bool = True):
+        return iter(())
+
+    def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor):
+        return type(self._layer).forward(self._layer, hidden_states, **_unflatten(self._spec, tensors))
+
+
+def _key(spec: tuple, tensors: Sequence[torch.Tensor]) -> tuple:
+    autocast = torch.is_autocast_enabled("cuda")
+    return (
+        spec,
+        autocast and torch.get_autocast_dtype("cuda"),
+        tuple((tuple(t.shape), t.stride(), t.dtype, t.device, t.requires_grad) for t in tensors),
+    )
+
+
+def _identity(layer: nn.Module) -> tuple:
+    return tuple((id(p), p.data_ptr()) for p in layer.parameters())
+
+
+def _sample(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().clone().requires_grad_(t.requires_grad)
+
+
+def _autocast_cache_off():
+    """make_graphed_callables refuses autocast's weight-cast cache. Without it each cast reruns, to the same bits."""
+    if not (torch.is_autocast_enabled("cuda") and torch.is_autocast_cache_enabled()):
+        return contextlib.nullcontext()
+    return torch.autocast("cuda", dtype=torch.get_autocast_dtype("cuda"), cache_enabled=False)
+
+
+def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
+    """The decoder layer's forward, replayed from a graph once this layer has run this geometry ``WARMUP_CALLS`` times
+    eagerly and :func:`call_refusal` finds nothing. Bit for bit the eager call."""
+    eager = type(self).forward
+    state = self.__dict__[_STATE_ATTR]
+    if state.refused is not None or call_refusal(self, hidden_states, args, kwargs) is not None:
+        return eager(self, hidden_states, *args, **kwargs)
+    flat = _flatten(kwargs)
+    if flat is None:
+        return eager(self, hidden_states, *args, **kwargs)
+    spec, tensors = flat
+    inputs = (hidden_states, *tensors)
+    key = _key(spec, inputs)
+    entry = state.graphed.get(key)
+    if entry is not None:
+        graphed, identity = entry
+        if identity != _identity(self):
+            # A parameter moved: the graph would read memory the layer no longer owns.
+            state.refused = "parameters moved between steps"
+            state.graphed.clear()
+            _log_once(f"moved:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
+            return eager(self, hidden_states, **kwargs)
+        return graphed(*inputs)
+    calls = state.calls.get(key, 0) + 1
+    state.calls[key] = calls
+    if calls <= WARMUP_CALLS:
+        out = eager(self, hidden_states, **kwargs)
+        if not isinstance(out, torch.Tensor):
+            state.refused = f"the layer returns {type(out).__name__}, not a tensor"
+            _log_once(f"output:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
+        return out
+    try:
+        with _autocast_cache_off():
+            graphed = torch.cuda.make_graphed_callables(
+                _Layer(self, spec),
+                tuple(_sample(t) for t in inputs),
+                num_warmup_iters=CAPTURE_WARMUP_ITERS,
+                allow_unused_input=True,
+            )
+    except Exception as error:  # noqa: BLE001 - any capture failure keeps the layer eager
+        state.refused = f"capture failed: {type(error).__name__}: {error}"
+        _log_once(f"capture:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
+        return eager(self, hidden_states, **kwargs)
+    state.graphed[key] = (graphed, _identity(self))
+    _log_once(f"captured:{key}", f"Layer graphs: capturing each {type(self).__name__} at {tuple(hidden_states.shape)}")
+    return graphed(*inputs)
+
+
+def captured_layers(model: nn.Module) -> int:
+    """How many layer graphs the model holds."""
+    return sum(
+        len(module.__dict__[_STATE_ATTR].graphed) for module in model.modules() if _STATE_ATTR in module.__dict__
+    )
+
+
+def refusals(model: nn.Module) -> list[str]:
+    """Each bound layer's standing refusal, for a test or a log."""
+    return [
+        module.__dict__[_STATE_ATTR].refused
+        for module in model.modules()
+        if _STATE_ATTR in module.__dict__ and module.__dict__[_STATE_ATTR].refused is not None
+    ]
