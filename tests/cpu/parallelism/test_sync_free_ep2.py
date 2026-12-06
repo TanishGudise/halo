@@ -1,0 +1,176 @@
+#!/usr/bin/env python
+"""The sync-free two-rank expert exchange (``halo/distributed/expert_parallel/sync_free_ep2.py``) on gloo ranks: each
+rank's routed output, and the gradients of its tokens, gate weights and own experts, match one process running every
+expert over both ranks' tokens; unequal token counts and a count past the capacity raise."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from halo.distributed.expert_parallel import sync_free_ep2
+from halo.distributed.expert_parallel.moe_layer import layer as layer_module
+from tests.common.gloo import run_gloo_ranks
+
+_EXPERTS, _TOP_K, _HIDDEN, _INTER, _TOKENS = 8, 2, 16, 8, 12
+
+
+def _expert_weights() -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(7)
+    up = torch.randn(_EXPERTS, _HIDDEN, 2 * _INTER, generator=gen) * 0.3
+    down = torch.randn(_EXPERTS, _INTER, _HIDDEN, generator=gen) * 0.3
+    return up, down
+
+
+def _rank_inputs(rank: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(100 + rank)
+    x = torch.randn(_TOKENS, _HIDDEN, generator=gen)
+    logits = torch.randn(_TOKENS, _EXPERTS, generator=gen)
+    weights, idx = torch.softmax(logits, -1).topk(_TOP_K, dim=-1)
+    grad = torch.randn(_TOKENS, _HIDDEN, generator=gen)
+    return x, idx, weights, grad
+
+
+def _ffn(x: torch.Tensor, up: torch.Tensor, down: torch.Tensor) -> torch.Tensor:
+    gate, lin = (x @ up).chunk(2, -1)
+    return (F.silu(gate) * lin) @ down
+
+
+def _grouped(up: torch.Tensor, down: torch.Tensor):
+    """The grouped expert FFN over rows sorted by expert, a loop over ``offs`` here; rows past the last end stay zero."""
+
+    def ffn(tokens: torch.Tensor, offs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        pieces, start = [], 0
+        for expert, end in enumerate(offs.tolist()):
+            pieces.append(_ffn(tokens[start:end], up[expert], down[expert]))
+            start = end
+        pieces.append(tokens.new_zeros((tokens.shape[0] - start, _HIDDEN)))
+        return torch.cat(pieces)
+
+    return ffn
+
+
+def _exchange_worker(rank: int, out_dir: str) -> None:
+    world = dist.get_world_size()
+    per_rank = _EXPERTS // world
+    up_all, down_all = _expert_weights()
+    # This rank's experts, and the reference's copy of every expert.
+    up = up_all[rank * per_rank : (rank + 1) * per_rank].clone().requires_grad_()
+    down = down_all[rank * per_rank : (rank + 1) * per_rank].clone().requires_grad_()
+    x, idx, weights, grad = _rank_inputs(rank)
+    x = x.requires_grad_()
+    weights = weights.requires_grad_()
+    out = sync_free_ep2.sync_free_expert_exchange(
+        x,
+        idx,
+        weights,
+        group=dist.group.WORLD,
+        expert_start=rank * per_rank,
+        experts_per_rank=per_rank,
+        expert_ffn=_grouped(up, down),
+        out_dtype=torch.float32,
+    )
+    (out * grad).sum().backward()
+
+    # Reference: every expert over both ranks' tokens in one process, the loss summed over both ranks.
+    ref_up = up_all.clone().requires_grad_()
+    ref_down = down_all.clone().requires_grad_()
+    ref_out, ref_x, ref_w = None, None, None
+    total = 0.0
+    for r in range(world):
+        rx, ridx, rw, rgrad = _rank_inputs(r)
+        rx, rw = rx.requires_grad_(), rw.requires_grad_()
+        y = torch.zeros_like(rx)
+        for k in range(_TOP_K):
+            for t in range(_TOKENS):
+                e = int(ridx[t, k])
+                y = y.index_add(0, torch.tensor([t]), (rw[t, k] * _ffn(rx[t : t + 1], ref_up[e], ref_down[e])))
+        total = total + (y * rgrad).sum()
+        if r == rank:
+            ref_out, ref_x, ref_w = y, rx, rw
+    total.backward()
+
+    def close(a: torch.Tensor, b: torch.Tensor) -> bool:
+        return torch.allclose(a, b, rtol=1e-5, atol=1e-6)
+
+    sl = slice(rank * per_rank, (rank + 1) * per_rank)
+    result = {
+        "out": close(out.detach(), ref_out.detach()),
+        "grad_x": close(x.grad, ref_x.grad),
+        "grad_weights": close(weights.grad, ref_w.grad),
+        "grad_up": close(up.grad, ref_up.grad[sl]),
+        "grad_down": close(down.grad, ref_down.grad[sl]),
+    }
+    Path(out_dir, f"{rank}.json").write_text(json.dumps(result))
+
+
+def test_the_exchange_matches_every_expert_in_one_process(tmp_path):
+    run_gloo_ranks(_exchange_worker, 2, str(tmp_path))
+    for rank in range(2):
+        result = json.loads(Path(tmp_path, f"{rank}.json").read_text())
+        assert all(result.values()), (rank, result)
+
+
+def _unequal_worker(rank: int, out_dir: str) -> None:
+    sync_free_ep2._checked_groups.clear()
+    x = torch.zeros(4 + rank, _HIDDEN)
+    idx = torch.zeros(4 + rank, _TOP_K, dtype=torch.long)
+    try:
+        sync_free_ep2.sync_free_expert_exchange(
+            x,
+            idx,
+            torch.zeros(4 + rank, _TOP_K),
+            group=dist.group.WORLD,
+            expert_start=rank * 4,
+            experts_per_rank=4,
+            expert_ffn=lambda tokens, offs, ids: tokens,
+            out_dtype=torch.float32,
+        )
+        message = ""
+    except RuntimeError as error:
+        message = str(error)
+    Path(out_dir, f"{rank}.json").write_text(json.dumps({"message": message}))
+
+
+def test_unequal_token_counts_raise_on_every_rank(tmp_path):
+    run_gloo_ranks(_unequal_worker, 2, str(tmp_path))
+    for rank in range(2):
+        assert "equal token counts" in json.loads(Path(tmp_path, f"{rank}.json").read_text())["message"]
+
+
+def test_a_micro_batch_past_the_capacity_raises_before_any_collective(monkeypatch):
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, "8")
+    with pytest.raises(RuntimeError, match="at most"):
+        sync_free_ep2.sync_free_expert_exchange(
+            torch.zeros(9, _HIDDEN),
+            torch.zeros(9, _TOP_K, dtype=torch.long),
+            torch.zeros(9, _TOP_K),
+            group=None,
+            expert_start=0,
+            experts_per_rank=4,
+            expert_ffn=lambda tokens, offs, ids: tokens,
+            out_dtype=torch.float32,
+        )
+
+
+def test_the_layer_takes_the_exchange_only_where_every_rank_can(monkeypatch):
+    def takes(**overrides) -> bool:
+        fields = {"ep_size": 2, "expert_tp_size": 1, "_use_grouped_mm": True, **overrides}
+        return layer_module.EPMoELayerBase.takes_sync_free_exchange(SimpleNamespace(**fields))
+
+    assert not takes(), "off by default"
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    assert takes()
+    assert not takes(ep_size=4) and not takes(ep_size=1)
+    assert not takes(expert_tp_size=2)
+    assert not takes(_use_grouped_mm=False)
+    monkeypatch.setattr(layer_module, "active_recompute_scope", lambda: object())
+    assert not takes(), "a recompute replays DeepEP's dispatch, which this path has no counterpart for"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

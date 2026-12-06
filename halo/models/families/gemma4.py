@@ -37,7 +37,7 @@ from halo.kernels.gemma4_norms import (
 )
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
 from halo.models.attention.selection import flash_attention_deterministic
-from halo.models.families.gemma4_dense_graphs import layer_refusal, run_segment
+from halo.models.families.gemma4_dense_graphs import layer_refusal, run_segment, whole_layer_graphable
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -308,6 +308,15 @@ def _graphed_segment_a(layer, hidden_states, cos, sin, attention_mask, position_
     return _segment_a(layer, hidden_states, (cos, sin), attention_mask, position_ids, {}, None, {})
 
 
+def _graphed_layer(layer, hidden_states, cos, sin, attention_mask, position_ids):
+    """The whole decoder layer over tensors only, when its experts exchange tokens with no host decision."""
+    residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _graphed_segment_a(
+        layer, hidden_states, cos, sin, attention_mask, position_ids
+    )
+    experts_out = layer.experts(h_moe_flat, top_k_index, top_k_weights)
+    return _segment_b(layer, mlp_out, experts_out, residual)
+
+
 def _segment_b(layer: nn.Module, mlp_out: torch.Tensor, experts_out: torch.Tensor, residual: torch.Tensor):
     """The post-FFN norm chain and residual (with ``layer_scalar`` unless per-layer inputs follow)."""
     has_ple = bool(layer.hidden_size_per_layer_input)
@@ -354,6 +363,17 @@ def _decoder_layer_forward(upstream):
 
         if not (_MLP_OVERLAP_ENABLED or _MLP_OVERLAP_FWD_ENABLED):
             graphable = layer_refusal(self, hidden_states, cache, kwargs) is None
+            has_ple = bool(self.hidden_size_per_layer_input)
+            if graphable and not has_ple and whole_layer_graphable(self):
+                cos, sin = position_embeddings
+                return run_segment(
+                    self,
+                    "layer",
+                    _graphed_layer,
+                    (hidden_states, cos, sin, attention_mask, position_ids),
+                    graphable=True,
+                    with_experts=True,
+                )
             if graphable:
                 cos, sin = position_embeddings
                 residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = run_segment(
@@ -375,7 +395,6 @@ def _decoder_layer_forward(upstream):
                     kwargs,
                 )
             experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
-            has_ple = bool(self.hidden_size_per_layer_input)
             hidden_states = run_segment(
                 self, "b", _segment_b, (mlp_out, experts_out, residual), graphable=graphable and not has_ple
             )

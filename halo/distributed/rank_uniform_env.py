@@ -17,6 +17,12 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.distributed.expert_parallel.sync_free_ep2 import (
+    EP2_SYNC_FREE_ENV,
+    EP2_SYNC_FREE_TOKENS_ENV,
+    ep2_sync_free_enabled,
+    ep2_sync_free_tokens,
+)
 from halo.distributed.fsdp import LAYERS_PER_UNIT_ENV, zero2_layers_per_unit
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
@@ -56,6 +62,9 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_CACHED_TAIL_SYNC": host_sync.CACHED_TAIL_SYNC,
         # Ranks grouping layers differently run different all-gathers and reduce-scatters, which hang.
         LAYERS_PER_UNIT_ENV: zero2_layers_per_unit(),
+        # One rank on the static exchange and its peer on DeepEP enter different collectives and hang.
+        EP2_SYNC_FREE_ENV: ep2_sync_free_enabled(),
+        EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
         GEMMA4_SLIDING_BACKEND_ENV: gemma4_sliding_backend(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
