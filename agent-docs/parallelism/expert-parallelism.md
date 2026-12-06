@@ -276,6 +276,12 @@ What an EP run has to plan around:
   intranode only. It is rejected at config time for a cross-node group, a dispatch width above 8
   NVLink peers or above `gpus_per_node`, or a rank count DeepEP ships no tuned `Config` for.
 
+## Sync-free EP2 exchange
+
+DeepEP's dispatch reads per-expert receive counts on the host and sizes its buffers from them, so each MoE layer stalls the host once per forward and splits the layer around a host decision; on a host-bound small batch that also keeps the layer out of one CUDA graph. At two EP ranks without expert TP, `HALO_EP2_SYNC_FREE=1` exchanges tokens through `sync_free_expert_exchange` (`halo/distributed/expert_parallel/sync_free_ep2.py`) instead. Each rank all-gathers both ranks' tokens, routing ids and gate weights; sorts its own experts' slots with the route-sort kernels, every other slot in a sentinel group past them; runs the grouped expert FFN over its experts' groups; forms each token's weighted sum over those slots (`MoEWeightedUnpermute`); and reduce-scatters, so each rank gets its tokens' sum over both ranks' experts. Every shape follows from the token count and `top_k`, nothing is read back, and the backward runs the same exchange reversed.
+
+The per-rank partial is the sum DeepEP's receiving rank forms over its local slots, in slot order, rounded to the activation dtype, and the reduce-scatter adds the two ranks' partials as DeepEP's combine does. It matches DeepEP bit for bit only where the grouped GEMM takes the same tile path for the same group sizes, which is checked on GPU; until then treat it as fp32-close. The buffers hold both ranks' tokens times `top_k` rows, about twice what DeepEP receives on a balanced batch. Both ranks must hold the same token count, checked once with a host gather on the first call, and at most `HALO_EP2_SYNC_FREE_TOKENS` (default 4096); a larger micro-batch raises on that rank. A recompute keeps DeepEP, whose dispatch replay this path has no counterpart for.
+
 ## Gradient synchronization
 
 Hybrid sync, with one EP group:

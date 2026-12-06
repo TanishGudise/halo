@@ -75,7 +75,7 @@ _MEMBER_ORDERS = {
         ("pipeline_parallel",),
     ),
     "distributed.expert_parallel": (
-        ("config",),
+        ("config", "sync_free_ep2"),
         ("deepep",),
         ("moe_layer",),
         ("families",),

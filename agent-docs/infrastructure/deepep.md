@@ -89,6 +89,7 @@ run:
   matmuls round through TF32.
 - `HALO_CACHED_TAIL_SYNC` decides whether a rank agrees grad presence over a gloo mirror or over NCCL.
 - `HALO_FSDP_LAYERS_PER_UNIT` decides which FSDP2 shard groups a rank all-gathers and reduce-scatters.
+- `HALO_EP2_SYNC_FREE` and `HALO_EP2_SYNC_FREE_TOKENS` decide whether a rank exchanges tokens through DeepEP or the static all-gather and reduce-scatter, and that exchange's size.
 - `HALO_WEIGHT_SYNC_GATHER_AHEAD` sets the order in which a push issues its expert gathers, and
   `HALO_WEIGHT_SYNC_PARITY_PROBE` whether a rank runs the first push's probe forward.
 - `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`,

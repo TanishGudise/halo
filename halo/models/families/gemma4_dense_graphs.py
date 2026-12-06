@@ -69,10 +69,25 @@ def _state(layer: nn.Module) -> _LayerGraphs:
     return state
 
 
-def segment_parameters(layer: nn.Module) -> tuple[nn.Parameter, ...]:
-    """The layer's parameters both segments may read: every one outside the experts, as the layer holds them now
-    (FSDP2's unsharded parameters inside a forward)."""
-    return tuple(param for name, param in layer.named_parameters() if not name.startswith(_EXPERT_PREFIX))
+def segment_parameters(layer: nn.Module, *, with_experts: bool = False) -> tuple[nn.Parameter, ...]:
+    """The layer's parameters a segment may read, as the layer holds them now (FSDP2's unsharded parameters inside a
+    forward): every one outside the experts, or every one for the whole-layer segment."""
+    return tuple(
+        param for name, param in layer.named_parameters() if with_experts or not name.startswith(_EXPERT_PREFIX)
+    )
+
+
+def whole_layer_graphable(layer: nn.Module) -> bool:
+    """Whether the layer's MoE can sit inside its graph: its experts exchange tokens with no host decision
+    (``takes_sync_free_exchange``, ``HALO_EP2_SYNC_FREE``), carry no hook, and time their spans with the host-only
+    ``record_function``."""
+    experts = getattr(layer, "experts", None)
+    takes = getattr(experts, "takes_sync_free_exchange", None)
+    if takes is None or not takes():
+        return False
+    if getattr(experts, "_perf", torch.profiler.record_function) is not torch.profiler.record_function:
+        return False
+    return not any(_has_hooks(module) for module in experts.modules())
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -190,6 +205,7 @@ def run_segment(
     inputs: Sequence[torch.Tensor | None],
     *,
     graphable: bool,
+    with_experts: bool = False,
 ):
     """``fn(layer, *inputs)``, replayed from a graph once this layer has run this segment and geometry
     ``WARMUP_CALLS`` times eagerly and ``graphable`` (``layer_refusal`` found nothing). Bit for bit the eager call."""
@@ -199,7 +215,7 @@ def run_segment(
     if state.refused is not None:
         return fn(layer, *inputs)
     key = _key(name, inputs)
-    params = segment_parameters(layer)
+    params = segment_parameters(layer, with_experts=with_experts)
     entry = state.graphed.get(key)
     if entry is not None:
         graphed, identity = entry

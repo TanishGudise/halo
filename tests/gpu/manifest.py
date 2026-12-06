@@ -1069,6 +1069,9 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=("--family qwen3_moe", "--family gpt_oss", "--family zaya"),
     ),
     # The --expert-tp-size 2 rows are EP+ETP on four ranks; launched by hand on two they run pure ETP.
+    "parallelism/ep/test_ep2_sync_free_exchange.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=900
+    ),
     "parallelism/ep/test_ep_family_vs_reference.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(_TINY_MOE_FAMILIES)),

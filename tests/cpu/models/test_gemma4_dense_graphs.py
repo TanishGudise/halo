@@ -206,6 +206,43 @@ def test_the_refusals(monkeypatch):
     assert graphs.layer_refusal(experts_hooked, hidden, None, {}) is None
 
 
+class _StaticExperts(nn.Module):
+    def __init__(self, takes: bool = True):
+        super().__init__()
+        self.bank = nn.Parameter(torch.zeros(2, 4, 4))
+        self.takes = takes
+        self._perf = torch.profiler.record_function
+
+    def takes_sync_free_exchange(self) -> bool:
+        return self.takes
+
+
+def test_the_whole_layer_graphs_only_over_a_static_exchange():
+    layer = _Toy()
+    assert not graphs.whole_layer_graphable(layer), "a plain experts module has no static exchange"
+    layer.experts = _StaticExperts()
+    assert graphs.whole_layer_graphable(layer)
+    layer.experts.takes = False
+    assert not graphs.whole_layer_graphable(layer)
+    layer.experts.takes = True
+    layer.experts.register_forward_hook(lambda *args: None)
+    assert not graphs.whole_layer_graphable(layer), "a hook on the experts would be skipped by a replay"
+    timed = _Toy()
+    timed.experts = _StaticExperts()
+    timed.experts._perf = lambda name: None
+    assert not graphs.whole_layer_graphable(timed), "a span timer other than record_function may sync"
+
+
+def test_the_whole_layer_segment_captures_the_expert_banks_too(fake_capture):
+    layer = _Toy()
+    layer.experts = _StaticExperts()
+    x = torch.randn(3, 4)
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(layer, "layer", _toy_segment, (x, None), graphable=True, with_experts=True)
+    module = fake_capture.calls[0][0]
+    assert list(module.parameters()) == [layer.lin.weight, layer.lin.bias, layer.experts.bank]
+
+
 def _storage_worker(rank: int, out_dir: str, keep: bool) -> None:
     torch.manual_seed(0)
     model = nn.Sequential(*[nn.Linear(8, 8) for _ in range(3)])

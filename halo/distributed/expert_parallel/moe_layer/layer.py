@@ -20,9 +20,11 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
+from halo.distributed.expert_parallel.sync_free_ep2 import ep2_sync_free_enabled, sync_free_expert_exchange
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -329,6 +331,19 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        if self.takes_sync_free_exchange():
+            with self._perf("ep.sync_free_exchange"):
+                return sync_free_expert_exchange(
+                    flat,
+                    experts,
+                    weights,
+                    group=self.dispatcher.dispatch_group,
+                    expert_start=self.expert_start,
+                    experts_per_rank=self.experts_per_rank,
+                    expert_ffn=lambda tokens, offs, ids: self._sync_free_ffn(tokens, offs, ids, input_dtype),
+                    out_dtype=input_dtype,
+                )
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
@@ -348,6 +363,26 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def takes_sync_free_exchange(self) -> bool:
+        """Whether this layer exchanges tokens through :func:`sync_free_expert_exchange` instead of DeepEP: under
+        ``HALO_EP2_SYNC_FREE``, at two EP ranks without expert TP, on the grouped GEMM, outside a recompute (whose
+        replay of DeepEP's dispatch this path has no counterpart for). Every input is rank-uniform, so all ranks take
+        the same exchange."""
+        return (
+            ep2_sync_free_enabled()
+            and self.ep_size == 2
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and active_recompute_scope() is None
+        )
+
+    def _sync_free_ffn(
+        self, tokens: torch.Tensor, offs: torch.Tensor, expert_ids: torch.Tensor, output_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """The grouped expert FFN as :meth:`_compute_experts_grouped` runs it, over the exchange's sorted rows."""
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            return self._grouped_expert_ffn(tokens, offs, expert_ids, output_dtype)
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
