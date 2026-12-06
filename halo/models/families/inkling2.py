@@ -17,6 +17,12 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_wave1 import (
+    wrap_causal_lm_forward,
+    wrap_conditional_gen_forward,
+    wrap_decoder_layer_with_wave1,
+    wrap_text_model_forward,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -317,6 +323,43 @@ def _dynamic_short_convolution_forward(upstream):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+_CONDITIONAL_GEN_PARAMETERS = (
+    "self",
+    "input_ids",
+    "pixel_values",
+    "image_grid_thw",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "labels",
+    "use_cache",
+    "logits_to_keep",
+    "mm_encoder_outputs",
+    "kwargs",
+)
+_CAUSAL_LM_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "labels",
+    "use_cache",
+    "logits_to_keep",
+    "kwargs",
+)
+_TEXT_MODEL_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
+    "kwargs",
+)
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -328,11 +371,18 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     router = cls("TopKRouter")
     if router.forward is _router_forward:
         return
+    cond_gen = cls("ForConditionalGeneration")
+    causal_lm = cls("ForCausalLM")
+    text_model = cls("TextModel")
+    output_cls = cls("CausalLMOutputWithPast")
     upstream = {
         "relative_distance": modeling.get_relative_distance,
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "conditional_gen": cond_gen.forward,
+        "causal_lm": causal_lm.forward,
+        "text_model": text_model.forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -352,6 +402,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(
+        upstream["conditional_gen"], _CONDITIONAL_GEN_PARAMETERS, "wrap_conditional_gen_forward"
+    )
+    verify_upstream_parameters(upstream["causal_lm"], _CAUSAL_LM_PARAMETERS, "wrap_causal_lm_forward")
+    verify_upstream_parameters(upstream["text_model"], _TEXT_MODEL_PARAMETERS, "wrap_text_model_forward")
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -362,9 +417,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    cond_gen.forward = wrap_conditional_gen_forward(upstream["conditional_gen"], output_cls)
+    causal_lm.forward = wrap_causal_lm_forward(upstream["causal_lm"], output_cls)
+    text_model.forward = wrap_text_model_forward(upstream["text_model"])
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        layer.forward = wrap_decoder_layer_with_wave1(_decoder_layer_forward(layer.forward))
 
 
 def warm_inkling2_attention_residuals(model: nn.Module) -> None:

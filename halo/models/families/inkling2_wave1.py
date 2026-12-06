@@ -1,0 +1,990 @@
+"""Inkling-2-Mini (and Inkling 2) Wave 1 optimizations:
+
+1. **Fused frozen LM-head + softcap + cross-entropy (P1):** replaces materialized ``[B, S, V]`` fp32 logits +
+   ``Inkling2LoopSoftcap`` + cross-entropy with Liger's chunked ``liger_fused_linear_cross_entropy`` over compacted
+   supervised tokens (``shift_labels != ignore_index``) with tuned ``chunk_mem_const``. Under attention-only LoRA
+   ``lm_head.weight.requires_grad`` is False, so Liger skips ``grad_weight`` allocation and the ``dW`` GEMM as well.
+2. **Budget-aware adaptive GC bypass + 1-GPU whole-layer CUDA graphs (P0):** on 1-GPU CUDA runs, measures live GPU
+   headroom before decoder activations allocate and bypasses activation checkpointing on as many layer calls as safely
+   fit (prioritizing full-attention calls first, then evenly spaced sliding calls). When all calls fit and
+   ``n_tokens <= HALO_INKLING2_GRAPH_MAX_TOKENS`` on canonical single-document sequences, captures per-call-ordinal
+   whole-layer forward/backward CUDA graphs (keyed by ``call_idx`` so looped passes 0/1/2 own disjoint static buffers
+   and never alias).
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import math
+import threading
+import weakref
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+import torch.nn as nn
+from transformers.models.inkling2.modeling_inkling2 import Inkling2Softcap
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
+
+try:
+    from liger_kernel.transformers import functional as _liger_functional
+except ImportError:
+    _liger_functional = None
+
+from halo.env import env_flag, env_float, env_positive_int
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+_LABEL_IGNORE_INDEX = -100
+_DEFAULT_FLCE_CHUNK_TOKENS = 2048
+_DEFAULT_GRAPH_MAX_TOKENS = 4096
+_DEFAULT_GC_SAFETY_GIB = 28.0
+# Conservative saved-activation footprint per 1k tokens per uncheckpointed Inkling-2-Mini layer call (GiB):
+# covers bf16 attention/MLP/MoE top-k=8 activations + fp32 block/message residual inputs with headroom.
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.185
+# Extra per-call headroom when capturing independent per-call CUDA graphs (private pool scratch + static surfaces).
+_GRAPH_GIB_PER_1K_TOK_PER_CALL = 0.240
+# Eager warmup calls per (call_idx, geometry) before capturing a whole-layer CUDA graph so FlexAttention,
+# attention_residual, causal_conv1d, grouped_mm, and crossing_taps/BlockMask caches are all populated first.
+_GRAPH_WARMUP_CALLS = 2
+_GRAPH_CAPTURE_WARMUP_ITERS = 2
+
+_SOFTCAP_TYPES = (Inkling2LoopSoftcap, Inkling2Softcap, nn.Identity)
+
+_fused_head_logged = False
+_adaptive_gc_logged_shapes: set[tuple[int, int, int, bool]] = set()
+_graph_active_logged_models: set[int] = set()
+_graph_fallback_logged: set[tuple[int, int]] = set()
+
+_plan_state = threading.local()
+# Static canonical position_ids ([1, seq_len]) per (device, seq_len) so warmup populates BlockMask and crossing_taps
+# caches on the exact tensor closed over by graphed callables.
+_canonical_position_ids_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def fused_head_enabled() -> bool:
+    return env_flag("HALO_INKLING2_FUSED_HEAD", True)
+
+
+def flce_chunk_tokens() -> int:
+    return env_positive_int("HALO_INKLING2_FLCE_CHUNK_TOKENS", _DEFAULT_FLCE_CHUNK_TOKENS)
+
+
+def adaptive_gc_enabled() -> bool:
+    return env_flag("HALO_INKLING2_ADAPTIVE_GC", True)
+
+
+def cuda_graphs_enabled() -> bool:
+    return env_flag("HALO_INKLING2_CUDA_GRAPHS", True)
+
+
+def graph_max_tokens() -> int:
+    return env_positive_int("HALO_INKLING2_GRAPH_MAX_TOKENS", _DEFAULT_GRAPH_MAX_TOKENS)
+
+
+def gc_safety_gib() -> float:
+    return max(0.0, float(env_float("HALO_INKLING2_GC_SAFETY_GIB", _DEFAULT_GC_SAFETY_GIB)))
+
+
+def _has_liger_flce() -> bool:
+    return _liger_functional is not None and hasattr(_liger_functional, "liger_fused_linear_cross_entropy")
+
+
+def _is_plain_tensor(tensor: torch.Tensor | None) -> bool:
+    return tensor is not None and type(tensor) in (torch.Tensor, nn.Parameter)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        getattr(module, "_forward_hooks", None)
+        or getattr(module, "_forward_pre_hooks", None)
+        or getattr(module, "_backward_hooks", None)
+        or getattr(module, "_backward_pre_hooks", None)
+    )
+
+
+def _has_hooks_recursive(module: nn.Module) -> bool:
+    return any(_has_hooks(sub) for sub in module.modules())
+
+
+def _is_fsdp_module(module: nn.Module) -> bool:
+    return any(cls.__name__ == "FSDPModule" for cls in type(module).__mro__)
+
+
+def _layer_has_stateful_moe_tracking(layer: nn.Module) -> bool:
+    """True when an EP MoE submodule tracks balancing load counts or routing replay/capture state."""
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        return False
+    if getattr(mlp, BALANCING_BIASES_ATTR, None) is not None:
+        return True
+    if getattr(mlp, "_capture_routing", False):
+        return True
+    return getattr(mlp, "_forced_topk_indices", None) is not None
+
+
+# ---------------------------------------------------------------------------
+# P1: Fused Frozen LM-Head + Softcap + Cross-Entropy
+# ---------------------------------------------------------------------------
+
+
+def _inkling2_flce_chunk_mem_const(
+    n_tokens: int,
+    hidden_size: int,
+    vocab_size: int,
+    target_chunk: int = _DEFAULT_FLCE_CHUNK_TOKENS,
+) -> int:
+    """Choose Liger FLCE's ``chunk_mem_const`` so ``chunk_size`` lands near ``min(n_tokens, target_chunk)``.
+
+    Liger sets ``inc_factor = cdiv(V, chunk_mem_const * H)`` and ``chunk_size = min(BT, next_pow2(cdiv(BT, inc_factor)))``.
+    With default ``chunk_mem_const=1`` on Inkling-2-Mini (``V=200058, H=2304``), ``inc_factor=87`` splits 16k tokens
+    into 64 tiny chunks; picking ``C = cdiv(V, H * max(1, BT // target))`` keeps transient logits bounded (~0.76 GiB
+    at ``target=2048``) while saturating cuBLAS and Triton.
+    """
+    if n_tokens <= 0 or hidden_size <= 0 or vocab_size <= 0:
+        return 1
+    target = max(1, min(int(n_tokens), max(1, int(target_chunk))))
+    max_inc = max(1, int(n_tokens) // target)
+    denom = int(hidden_size) * max_inc
+    return max(1, math.ceil(int(vocab_size) / denom))
+
+
+def _resolve_softcap(model: nn.Module) -> tuple[bool, float | None]:
+    """Return ``(compatible, softcap_value)`` for ``model.logit_softcap``."""
+    mod = getattr(model, "logit_softcap", None)
+    if mod is None:
+        return True, None
+    if type(mod) not in _SOFTCAP_TYPES or _has_hooks(mod):
+        return False, None
+    if isinstance(mod, nn.Identity):
+        return True, None
+    softcap = getattr(mod, "softcap", None)
+    if softcap is None:
+        return True, None
+    return True, float(softcap)
+
+
+def _can_use_fused_inkling2_head(
+    model: nn.Module,
+    *,
+    skip_logits: bool | None,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    logits_to_keep: int | torch.Tensor,
+    kwargs: dict[str, Any],
+) -> bool:
+    """Whether Inkling 2 / Inkling-2-Mini can score through fused Liger FLCE without materializing ``[B, S, V]`` logits.
+
+    Matches ``halo/model_loading/liger/cross_entropy.py:_resolve_fused_scoring``: when ``skip_logits`` is omitted
+    (the default on multimodal wrappers whose ``use_liger_kernel`` is cleared during load), a training forward with
+    labels takes the fused head automatically while ``skip_logits=False`` or eval forwards keep full logits.
+    """
+    if not (fused_head_enabled() and _has_liger_flce()):
+        return False
+    has_labels = labels is not None or shift_labels is not None
+    if not has_labels:
+        return False
+    effective_skip = (model.training and has_labels) if skip_logits is None else bool(skip_logits)
+    if not effective_skip:
+        return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
+    if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+        return False
+    if kwargs.get("return_dict") is False or kwargs.get("use_token_scaling", False):
+        return False
+    head = getattr(model, "lm_head", None)
+    if type(head) is not nn.Linear or head.bias is not None or _has_hooks(head):
+        return False
+    if not (_is_plain_tensor(head.weight) and head.weight.is_cuda):
+        return False
+    softcap_ok, _ = _resolve_softcap(model)
+    return softcap_ok
+
+
+def fused_inkling2_lm_head_ce(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    softcap: float | None = None,
+    ignore_index: int = _LABEL_IGNORE_INDEX,
+    num_items_in_batch: int | torch.Tensor | None = None,
+    return_token_accuracy: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused ``lm_head`` + ``softcap`` + cross-entropy over compacted supervised tokens.
+
+    Under ``train_on_completions_only=True``, compacting ``shift_targets != ignore_index`` before Liger FLCE skips
+    both the ``[N, V]`` projection and softmax on prompt tokens. When ``lm_head_weight.requires_grad`` is False
+    (attention-only LoRA), Liger skips ``grad_weight`` allocation and the ``dW`` GEMM automatically.
+    """
+    if _liger_functional is None:
+        raise RuntimeError("liger_kernel is required for fused_inkling2_lm_head_ce")
+    liger_fused_linear_cross_entropy = _liger_functional.liger_fused_linear_cross_entropy
+
+    hidden_size = hidden_states.shape[-1]
+    if shift_labels is None:
+        if labels is None:
+            raise ValueError("fused_inkling2_lm_head_ce requires either labels or shift_labels")
+        shift_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
+        shift_targets = labels[..., 1:].reshape(-1)
+    else:
+        shift_hidden = hidden_states.reshape(-1, hidden_size)
+        shift_targets = shift_labels.reshape(-1)
+
+    if shift_targets.device != shift_hidden.device:
+        shift_targets = shift_targets.to(shift_hidden.device)
+    if shift_targets.dtype != torch.long:
+        shift_targets = shift_targets.to(torch.long)
+
+    valid_idx = (shift_targets != ignore_index).nonzero(as_tuple=True)[0]
+    n_valid = int(valid_idx.numel())
+    if n_valid == 0:
+        zero_loss = (hidden_states.sum() * 0.0).float()
+        if lm_head_weight.requires_grad:
+            zero_loss = zero_loss + (lm_head_weight.sum() * 0.0).float()
+        acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
+        return zero_loss, acc
+
+    if n_valid < shift_targets.numel():
+        compact_hidden = shift_hidden.index_select(0, valid_idx).contiguous()
+        compact_targets = shift_targets.index_select(0, valid_idx).contiguous()
+    else:
+        compact_hidden = shift_hidden.contiguous()
+        compact_targets = shift_targets.contiguous()
+
+    weight = lm_head_weight
+    if weight.dtype != compact_hidden.dtype:
+        weight = weight.to(compact_hidden.dtype)
+
+    chunk_tokens = flce_chunk_tokens()
+    chunk_mem_const = _inkling2_flce_chunk_mem_const(n_valid, hidden_size, weight.shape[0], target_chunk=chunk_tokens)
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+
+    global _fused_head_logged
+    if not _fused_head_logged and is_global_main_process():
+        _fused_head_logged = True
+        logger.info(
+            "[inkling2] fused LM-head CE active: softcap=%s, chunk_tokens=%d, chunk_mem_const=%d, "
+            "frozen_head=%s, supervised=%d/%d",
+            softcap,
+            chunk_tokens,
+            chunk_mem_const,
+            not lm_head_weight.requires_grad,
+            n_valid,
+            shift_targets.numel(),
+        )
+
+    result = liger_fused_linear_cross_entropy(
+        compact_hidden,
+        weight,
+        compact_targets,
+        None,
+        ignore_index=ignore_index,
+        reduction=reduction,
+        softcap=softcap,
+        accum_dtype=torch.float32,
+        return_token_accuracy=return_token_accuracy,
+        chunk_mem_const=chunk_mem_const,
+    )
+    loss = result.loss
+    token_accuracy = result.token_accuracy if return_token_accuracy else None
+    if num_items_in_batch is not None:
+        if isinstance(num_items_in_batch, torch.Tensor):
+            denom = num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
+        else:
+            denom = float(num_items_in_batch)
+        loss = loss / denom
+    return loss, token_accuracy
+
+
+def wrap_conditional_gen_forward(upstream, output_cls):
+    """Wrap ``Inkling2[Loop]ForConditionalGeneration.forward`` with the P1 fused head fast path."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        skip_logits = kwargs.pop("skip_logits", None)
+        shift_labels = kwargs.pop("shift_labels", None)
+        if not _can_use_fused_inkling2_head(
+            self,
+            skip_logits=skip_logits,
+            labels=labels,
+            shift_labels=shift_labels,
+            logits_to_keep=logits_to_keep,
+            kwargs=kwargs,
+        ):
+            if shift_labels is not None:
+                kwargs["shift_labels"] = shift_labels
+            return upstream(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        ignore_index = kwargs.pop("ignore_index", _LABEL_IGNORE_INDEX)
+        return_token_accuracy = kwargs.pop("return_token_accuracy", True)
+
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        _, softcap = _resolve_softcap(self)
+        loss, token_accuracy = fused_inkling2_lm_head_ce(
+            hidden_states,
+            self.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=bool(return_token_accuracy),
+        )
+        out = output_cls(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
+            audio_outputs=getattr(outputs, "audio_outputs", None),
+            router_logits=outputs.router_logits,
+        )
+        if token_accuracy is not None:
+            out["token_accuracy"] = token_accuracy
+        return out
+
+    return forward
+
+
+def wrap_causal_lm_forward(upstream, output_cls):
+    """Wrap ``Inkling2[Loop]ForCausalLM.forward`` with the P1 fused head fast path."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs,
+    ):
+        skip_logits = kwargs.pop("skip_logits", None)
+        shift_labels = kwargs.pop("shift_labels", None)
+        if not _can_use_fused_inkling2_head(
+            self,
+            skip_logits=skip_logits,
+            labels=labels,
+            shift_labels=shift_labels,
+            logits_to_keep=logits_to_keep,
+            kwargs=kwargs,
+        ):
+            if shift_labels is not None:
+                kwargs["shift_labels"] = shift_labels
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        ignore_index = kwargs.pop("ignore_index", _LABEL_IGNORE_INDEX)
+        return_token_accuracy = kwargs.pop("return_token_accuracy", True)
+
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        _, softcap = _resolve_softcap(self)
+        loss, token_accuracy = fused_inkling2_lm_head_ce(
+            hidden_states,
+            self.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=bool(return_token_accuracy),
+        )
+        out = output_cls(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+        )
+        if token_accuracy is not None:
+            out["token_accuracy"] = token_accuracy
+        return out
+
+    return forward
+
+
+# ---------------------------------------------------------------------------
+# P0: Budget-Aware Adaptive GC Bypass + 1-GPU Whole-Layer CUDA Graphs
+# ---------------------------------------------------------------------------
+
+
+def _build_call_schedule(text_model: nn.Module) -> tuple[bool, ...]:
+    """Return ``is_full_attention`` per decoder-layer call in exact ``forward`` execution order."""
+    layers = getattr(text_model, "layers", None)
+    if not layers:
+        return ()
+    config = getattr(text_model, "config", None)
+    loop_start = getattr(config, "loop_layer_index_start", None)
+    loop_end = getattr(config, "loop_layer_index_end", None)
+    loop_passes = getattr(config, "loop_num_passes", 1)
+
+    def _is_full(layer: nn.Module) -> bool:
+        return getattr(layer, "attention_type", None) == "full_attention" or "Full" in type(layer).__name__
+
+    if loop_start is None or loop_end is None or loop_passes <= 1:
+        return tuple(_is_full(layer) for layer in layers)
+
+    schedule: list[bool] = []
+    # Pre-loop
+    schedule.extend(_is_full(layer) for layer in layers[:loop_start])
+    # First pass + remaining loop passes
+    loop_flags = [_is_full(layer) for layer in layers[loop_start:loop_end]]
+    for _ in range(int(loop_passes)):
+        schedule.extend(loop_flags)
+    # Post-loop
+    schedule.extend(_is_full(layer) for layer in layers[loop_end:])
+    return tuple(schedule)
+
+
+def _pick_evenly_spaced(indices: list[int], count: int) -> list[int]:
+    if count <= 0 or not indices:
+        return []
+    if count >= len(indices):
+        return list(indices)
+    n = len(indices)
+    return [indices[int(j * n / count)] for j in range(count)]
+
+
+def _select_skip_gc_calls(
+    is_full_flags: tuple[bool, ...],
+    n_tokens: int,
+    total_mem_bytes: int,
+    alloc_bytes: int,
+    *,
+    safety_gib: float = _DEFAULT_GC_SAFETY_GIB,
+    gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
+) -> frozenset[int]:
+    """Select which decoder-layer call ordinals safely bypass activation checkpointing.
+
+    Prioritizes full-attention calls (most expensive to recompute), then evenly spaced sliding calls, bounded by
+    ``avail_gib = max(0, total_gib - alloc_gib - safety_gib)`` at ``gib_per_1k_tok_per_call`` per 1k tokens per call.
+    """
+    total_calls = len(is_full_flags)
+    if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
+        return frozenset()
+    total_gib = total_mem_bytes / float(1 << 30)
+    alloc_gib = max(0, alloc_bytes) / float(1 << 30)
+    avail_gib = max(0.0, total_gib - alloc_gib - max(0.0, safety_gib))
+    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
+    budget = min(total_calls, int(avail_gib // per_call_gib))
+    if budget <= 0:
+        return frozenset()
+    if budget >= total_calls:
+        return frozenset(range(total_calls))
+
+    full_indices = [i for i, is_full in enumerate(is_full_flags) if is_full]
+    sliding_indices = [i for i, is_full in enumerate(is_full_flags) if not is_full]
+    chosen = _pick_evenly_spaced(full_indices, min(budget, len(full_indices)))
+    remaining = budget - len(chosen)
+    if remaining > 0:
+        chosen.extend(_pick_evenly_spaced(sliding_indices, remaining))
+    return frozenset(chosen)
+
+
+def _get_canonical_position_ids(device: torch.device, seq_len: int) -> torch.Tensor:
+    key = (device, seq_len)
+    cached = _canonical_position_ids_cache.get(key)
+    if cached is None:
+        cached = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+        _canonical_position_ids_cache[key] = cached
+    return cached
+
+
+def _position_ids_are_canonical(position_ids: torch.Tensor | None, seq_len: int, device: torch.device) -> bool:
+    """True when ``position_ids`` is absent or every row equals ``0..seq_len-1``."""
+    if position_ids is None:
+        return True
+    if position_ids.ndim != 2 or position_ids.shape[1] != seq_len:
+        return False
+    canonical = _get_canonical_position_ids(device, seq_len)
+    if position_ids is canonical:
+        return True
+    return bool((position_ids == canonical).all())
+
+
+@dataclass
+class _GraphEntry:
+    graphed: Any
+    param_ptrs: tuple[int, ...]
+    param_count: int
+
+
+class _GraphedLayerAdapter(nn.Module):
+    """Thin ``nn.Module`` wrapper passed to ``torch.cuda.make_graphed_callables``.
+
+    Holding ``self.layer`` as a submodule lets ``make_graphed_callables`` register every trainable parameter of
+    ``layer`` in its autograd function without mutating ``layer.forward`` itself. Reconstructs the zero-stride
+    ``relative_distance`` view inside the capture so PyTorch never materializes a dense ``[S, S]`` clone.
+    """
+
+    def __init__(
+        self,
+        layer: nn.Module,
+        inner_forward,
+        static_position_ids: torch.Tensor,
+        seq_len: int,
+        cache_offset: int | None,
+    ) -> None:
+        super().__init__()
+        self.layer = layer
+        self._inner_forward = inner_forward
+        self._static_position_ids = static_position_ids
+        self._seq_len = seq_len
+        self._cache_offset = cache_offset
+
+    def forward(self, *dynamic_tensors: torch.Tensor) -> torch.Tensor:
+        rel_dist = torch.zeros((), dtype=torch.long, device=dynamic_tensors[0].device).expand(
+            self._seq_len, self._seq_len
+        )
+        call_kwargs: dict[str, Any] = {
+            "attention_mask": None,
+            "relative_distance": rel_dist,
+            "conv_mask": None,
+            "cache": None,
+            "position_ids": self._static_position_ids,
+        }
+        if self._cache_offset is not None:
+            call_kwargs["cache_offset"] = self._cache_offset
+        return self._inner_forward(self.layer, *dynamic_tensors, **call_kwargs)
+
+
+@dataclass
+class _ModelGraphState:
+    """Per-model 1-GPU CUDA graph cache keyed by ``(call_idx, geometry_key)``."""
+
+    warmups: dict[tuple[int, tuple], int] = field(default_factory=dict)
+    entries: dict[tuple[int, tuple], _GraphEntry] = field(default_factory=dict)
+    failed: set[tuple[int, tuple]] = field(default_factory=set)
+
+    def run_or_capture(
+        self,
+        *,
+        call_idx: int,
+        layer: nn.Module,
+        inner_forward,
+        dynamic_tensors: tuple[torch.Tensor, ...],
+        static_position_ids: torch.Tensor,
+        seq_len: int,
+        cache_offset: int | None,
+        model_id: int,
+    ) -> torch.Tensor | None:
+        """Run a cached CUDA graph, warm up eagerly, or capture one. Returns ``None`` to fall back to eager."""
+        ac_enabled = torch.is_autocast_enabled("cuda")
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        geometry_key = (
+            tuple((t.shape, t.dtype, t.requires_grad) for t in dynamic_tensors),
+            seq_len,
+            cache_offset,
+            layer.training,
+            ac_enabled,
+            ac_dtype,
+        )
+        cache_key = (call_idx, geometry_key)
+        if cache_key in self.failed:
+            return None
+
+        if _has_hooks_recursive(layer) or _is_fsdp_module(layer) or _layer_has_stateful_moe_tracking(layer):
+            return None
+
+        trainable_ptrs = tuple(p.data_ptr() for p in layer.parameters() if p.requires_grad)
+        param_count = sum(1 for _ in layer.parameters())
+
+        entry = self.entries.get(cache_key)
+        if entry is not None:
+            if entry.param_ptrs == trainable_ptrs and entry.param_count == param_count:
+                return entry.graphed(*dynamic_tensors)
+            # Parameters were rebound/replaced; invalidate cleanly.
+            del self.entries[cache_key]
+
+        seen = self.warmups.get(cache_key, 0)
+        if seen < _GRAPH_WARMUP_CALLS:
+            self.warmups[cache_key] = seen + 1
+            return None
+
+        # Capture in its own private graph pool (pool=None) so disjoint call ordinals (including passes 0/1/2 of
+        # looped layers) NEVER overwrite one another's saved-for-backward buffers before backward replays.
+        adapter = _GraphedLayerAdapter(layer, inner_forward, static_position_ids, seq_len, cache_offset)
+        adapter.train(layer.training)
+        sample_args = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in dynamic_tensors)
+        try:
+            with torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype, cache_enabled=False):
+                graphed = torch.cuda.make_graphed_callables(
+                    adapter,
+                    sample_args,
+                    num_warmup_iters=_GRAPH_CAPTURE_WARMUP_ITERS,
+                    allow_unused_input=True,
+                )
+        except Exception as exc:
+            self.failed.add(cache_key)
+            warn_key = (model_id, call_idx)
+            if warn_key not in _graph_fallback_logged:
+                _graph_fallback_logged.add(warn_key)
+                logger.warning(
+                    "[inkling2] whole-layer CUDA graph capture fell back to eager_no_gc at call_idx=%d (%s): %s",
+                    call_idx,
+                    type(layer).__name__,
+                    exc,
+                )
+            return None
+
+        self.entries[cache_key] = _GraphEntry(
+            graphed=graphed,
+            param_ptrs=trainable_ptrs,
+            param_count=param_count,
+        )
+        if model_id not in _graph_active_logged_models and is_global_main_process():
+            _graph_active_logged_models.add(model_id)
+            logger.info(
+                "[inkling2] 1-GPU whole-layer CUDA graphs active (seq_len=%d, first_call_idx=%d)",
+                seq_len,
+                call_idx,
+            )
+        return graphed(*dynamic_tensors)
+
+
+_model_graph_states: weakref.WeakKeyDictionary[nn.Module, _ModelGraphState] = weakref.WeakKeyDictionary()
+
+
+def _get_model_graph_state(text_model: nn.Module) -> _ModelGraphState:
+    state = _model_graph_states.get(text_model)
+    if state is None:
+        state = _ModelGraphState()
+        _model_graph_states[text_model] = state
+    return state
+
+
+@dataclass
+class _StepPlan:
+    model_id: int
+    total_calls: int
+    skip_gc_calls: frozenset[int]
+    graph_eligible: bool
+    static_position_ids: torch.Tensor | None
+    graph_state: _ModelGraphState | None
+    seq_len: int
+    call_idx: int = 0
+
+    def next_call_idx(self) -> int:
+        idx = self.call_idx
+        self.call_idx = idx + 1
+        return idx
+
+
+def _active_step_plan() -> _StepPlan | None:
+    stack: list[_StepPlan] | None = getattr(_plan_state, "stack", None)
+    return stack[-1] if stack else None
+
+
+def _build_step_plan(
+    text_model: nn.Module,
+    *,
+    input_ids: torch.Tensor | None,
+    inputs_embeds: torch.Tensor | None,
+    attention_mask: torch.Tensor | dict | None,
+    position_ids: torch.Tensor | None,
+    cache,
+    use_cache: bool | None,
+    kwargs: dict[str, Any],
+) -> tuple[_StepPlan | None, torch.Tensor | None]:
+    """Compute this forward's adaptive GC / CUDA-graph plan (or ``None`` when Wave 1 P0 does not apply).
+
+    Returns ``(plan, replacement_position_ids)`` where ``replacement_position_ids`` is the cached static canonical
+    ``position_ids`` tensor whenever graph capture is eligible so warmup and capture share the same cache attributes.
+    """
+    if not (adaptive_gc_enabled() and text_model.training and torch.is_grad_enabled()):
+        return None, position_ids
+    if get_global_world_size() > 1 or _is_fsdp_module(text_model):
+        return None, position_ids
+    ref = inputs_embeds if inputs_embeds is not None else input_ids
+    if ref is None or not ref.is_cuda or ref.ndim < 2:
+        return None, position_ids
+
+    device = ref.device
+    batch_size, seq_len = int(ref.shape[0]), int(ref.shape[1])
+    n_tokens = batch_size * seq_len
+    is_full_flags = _build_call_schedule(text_model)
+    total_calls = len(is_full_flags)
+    if total_calls == 0:
+        return None, position_ids
+
+    total_mem_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    alloc_bytes = int(torch.cuda.memory_allocated(device))
+    safety_gib = gc_safety_gib()
+    skip_gc_calls = _select_skip_gc_calls(
+        is_full_flags,
+        n_tokens,
+        total_mem_bytes,
+        alloc_bytes,
+        safety_gib=safety_gib,
+    )
+
+    avail_gib = max(0.0, (total_mem_bytes - alloc_bytes) / float(1 << 30) - safety_gib)
+    graph_vram_needed = total_calls * _GRAPH_GIB_PER_1K_TOK_PER_CALL * (n_tokens / 1024.0)
+
+    # Allow 1-GPU whole-layer graphs only when every call skips GC, VRAM comfortably fits private graph pools,
+    # no cache/extra outputs are requested, and position_ids is canonical single-document 0..S-1.
+    graph_candidate = (
+        cuda_graphs_enabled()
+        and len(skip_gc_calls) == total_calls
+        and n_tokens <= graph_max_tokens()
+        and avail_gib >= graph_vram_needed
+        and cache is None
+        and not use_cache
+        and not isinstance(attention_mask, dict)
+        and not kwargs.get("output_attentions", False)
+        and not kwargs.get("output_hidden_states", False)
+        and not kwargs.get("output_router_logits", False)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    static_pos: torch.Tensor | None = None
+    replacement_pos = position_ids
+    graph_eligible = False
+    if graph_candidate and _position_ids_are_canonical(position_ids, seq_len, device):
+        static_pos = _get_canonical_position_ids(device, seq_len)
+        # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
+        replacement_pos = static_pos
+        graph_eligible = True
+
+    log_key = (n_tokens, len(skip_gc_calls), total_calls, graph_eligible)
+    if log_key not in _adaptive_gc_logged_shapes and is_global_main_process():
+        _adaptive_gc_logged_shapes.add(log_key)
+        logger.info(
+            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, graph_eligible=%s "
+            "(alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
+            n_tokens,
+            batch_size,
+            seq_len,
+            len(skip_gc_calls),
+            total_calls,
+            graph_eligible,
+            alloc_bytes / float(1 << 30),
+            total_mem_bytes / float(1 << 30),
+            safety_gib,
+        )
+
+    plan = _StepPlan(
+        model_id=id(text_model),
+        total_calls=total_calls,
+        skip_gc_calls=skip_gc_calls,
+        graph_eligible=graph_eligible,
+        static_position_ids=static_pos,
+        graph_state=_get_model_graph_state(text_model) if graph_eligible else None,
+        seq_len=seq_len,
+    )
+    return plan, replacement_pos
+
+
+def wrap_text_model_forward(upstream):
+    """Wrap ``Inkling2LoopTextModel.forward`` (and ``Inkling2TextModel.forward``) to publish a per-forward step plan."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        plan, effective_position_ids = _build_step_plan(
+            self,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            kwargs=kwargs,
+        )
+        if plan is None:
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        stack = getattr(_plan_state, "stack", None)
+        if stack is None:
+            stack = _plan_state.stack = []
+        stack.append(plan)
+        try:
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=effective_position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        finally:
+            stack.pop()
+
+    return forward
+
+
+def _extra_kwargs_allow_graph(kwargs: dict[str, Any]) -> bool:
+    """Reject graph capture if caller passed non-trivial extra kwargs (e.g. tensors or output flags)."""
+    for key, value in kwargs.items():
+        if key in ("attention_mask", "relative_distance", "conv_mask", "cache", "cache_offset", "position_ids"):
+            continue
+        if isinstance(value, torch.Tensor):
+            return False
+        if key in ("output_attentions", "output_router_logits", "use_cache") and value:
+            return False
+    return True
+
+
+def _run_checkpointed(layer: nn.Module, inner_forward, args: tuple, kwargs: dict[str, Any]):
+    """Exact ``GradientCheckpointingLayer`` checkpoint branch when Wave 1 keeps a layer checkpointed."""
+    ckpt_kwargs = dict(kwargs)
+    if ckpt_kwargs.get("use_cache"):
+        ckpt_kwargs["use_cache"] = False
+    if not getattr(layer, "_can_checkpoint_with_cache", False):
+        if ckpt_kwargs.get("cache") is not None:
+            ckpt_kwargs["cache"] = None
+        if ckpt_kwargs.get("layer_past") is not None:
+            ckpt_kwargs["layer_past"] = None
+    return layer._gradient_checkpointing_func(functools.partial(inner_forward, layer, **ckpt_kwargs), *args)
+
+
+def wrap_decoder_layer_with_wave1(inner_forward):
+    """Outermost decoder-layer forward combining ``GradientCheckpointingLayer``, adaptive GC bypass, and 1-GPU graphs.
+
+    Installed directly as ``layer_cls.forward`` (without re-running ``GradientCheckpointingLayer.__init_subclass__`` on
+    the base class). If FSDP2 later creates a dynamic ``FSDP<Layer>`` subclass, ``GradientCheckpointingLayer`` wraps
+    that subclass outside this wrapper, so ``is_outermost`` becomes False here and FSDP2's own checkpointing runs once
+    with zero double-checkpointing.
+    """
+
+    @takes_legacy_cache_names
+    @functools.wraps(inner_forward)
+    def forward(self, *args, **kwargs):
+        is_outermost = type(self).forward is forward
+        plan = _active_step_plan() if (is_outermost and self.training and torch.is_grad_enabled()) else None
+        call_idx = plan.next_call_idx() if plan is not None else -1
+
+        should_checkpoint = is_outermost and self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        if plan is None or _is_fsdp_module(self) or get_global_world_size() > 1:
+            if should_checkpoint:
+                return _run_checkpointed(self, inner_forward, args, kwargs)
+            return inner_forward(self, *args, **kwargs)
+
+        skip_gc = call_idx in plan.skip_gc_calls
+        if should_checkpoint and not skip_gc:
+            return _run_checkpointed(self, inner_forward, args, kwargs)
+
+        # Try 1-GPU whole-layer CUDA graph when eligible (all calls skip GC, canonical unpadded single-doc sequence).
+        if (
+            plan.graph_eligible
+            and plan.graph_state is not None
+            and plan.static_position_ids is not None
+            and kwargs.get("attention_mask") is None
+            and kwargs.get("conv_mask") is None
+            and kwargs.get("cache") is None
+            and len(args) in (2, 3)
+            and all(isinstance(arg, torch.Tensor) and arg.is_cuda for arg in args)
+            and _extra_kwargs_allow_graph(kwargs)
+        ):
+            cache_offset = kwargs.get("cache_offset") if "cache_offset" in kwargs else None
+            graphed_out = plan.graph_state.run_or_capture(
+                call_idx=call_idx,
+                layer=self,
+                inner_forward=inner_forward,
+                dynamic_tensors=args,
+                static_position_ids=plan.static_position_ids,
+                seq_len=plan.seq_len,
+                cache_offset=cache_offset,
+                model_id=plan.model_id,
+            )
+            if graphed_out is not None:
+                return graphed_out
+
+        return inner_forward(self, *args, **kwargs)
+
+    return forward
