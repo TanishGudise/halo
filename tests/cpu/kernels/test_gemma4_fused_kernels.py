@@ -984,5 +984,125 @@ def test_fa4_fwd_fa2_bwd_sliding_lse_alignment_and_window_args(monkeypatch):
     assert torch.all(k.grad == 1.0) and torch.all(v.grad == 2.0)
 
 
+def test_create_masks_for_generate_tags_pure_causal_sliding_for_multimodal_wrapper():
+    """``Gemma4Model.forward`` builds masks via ``create_masks_for_generate``; verify pure-causal tagging and safety."""
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig  # noqa: PLC0415
+
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+
+    assert gemma4_family.UPSTREAM_CREATE_MASKS_FOR_GENERATE is not None
+    wrapped = gemma4_family._wrapped_create_masks_for_generate(gemma4_family.UPSTREAM_CREATE_MASKS_FOR_GENERATE)
+
+    text_cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        enable_moe_block=False,
+        hidden_size_per_layer_input=0,
+    )
+    text_cfg._attn_implementation = "sdpa"
+    cfg = Gemma4Config(text_config=text_cfg)
+    cfg.text_config._attn_implementation = "sdpa"
+
+    x = torch.randn(2, 16, 64)
+    pos = torch.arange(16).unsqueeze(0)
+    packed_pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]
+    )
+    ones_mask = torch.ones(2, 16, dtype=torch.long)
+    pad_mask = torch.ones(2, 16, dtype=torch.long)
+    pad_mask[1, 12:] = 0
+    dense_4d = torch.ones(2, 1, 16, 16, dtype=torch.bool)
+
+    for am, pids, expect_pure in (
+        (None, pos, True),
+        (ones_mask, pos, True),
+        (pad_mask, pos, False),
+        (None, packed_pos, False),
+        (dense_4d, pos, False),
+    ):
+        masks = wrapped(config=text_cfg, inputs_embeds=x, attention_mask=am, cache=None, position_ids=pids)
+        assert isinstance(masks, dict)
+        sm = masks["sliding_attention"]
+        assert gemma4_family._is_pure_causal_sliding_mask(sm) is expect_pure
+
+    # Verify Gemma4ForConditionalGeneration.forward actually reaches the tagged sliding mask once patched.
+    gemma4_family.apply_gemma4_patches()
+    model = Gemma4ForConditionalGeneration(cfg).eval()
+    seen_pure: list[bool] = []
+    sliding_attn = model.model.language_model.layers[0].self_attn
+
+    def _spy_pre(_mod, _args, kwargs):
+        seen_pure.append(gemma4_family._is_pure_causal_sliding_mask(kwargs.get("attention_mask")))
+
+    handle = sliding_attn.register_forward_pre_hook(_spy_pre, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            model(input_ids=torch.randint(0, 128, (2, 16)), attention_mask=ones_mask)
+            model(input_ids=torch.randint(0, 128, (2, 16)), attention_mask=pad_mask)
+    finally:
+        handle.remove()
+    assert seen_pure == [True, False]
+
+
+def test_small_batch_token_threshold_and_mlp_overlap_default():
+    """Below ``_FUSED_PROJ_MIN_TOKENS`` (4096), weight-concat QKV/MLP skip copies while sliding fast path stays on."""
+    from transformers import Gemma4TextConfig  # noqa: PLC0415
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention, Gemma4TextMLP  # noqa: PLC0415
+
+    from halo.kernels import fused_glu, gemma4_fused_ops, gemma4_norms, gemma4_router  # noqa: PLC0415
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+
+    assert fused_glu._FAST_TANH_ENABLED is False
+    assert gemma4_family._MLP_OVERLAP_ENABLED is False
+    assert gemma4_family._FUSED_PROJ_MIN_TOKENS == 4096
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    cfg = Gemma4TextConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        sliding_window=1024,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    attn = Gemma4TextAttention(cfg, layer_idx=0)
+    mlp = Gemma4TextMLP(cfg, layer_idx=0)
+
+    small_x = torch.zeros(1, 2048, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    large_x = torch.zeros(1, 4096, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+
+    assert gemma4_family._can_use_fused_qkv(attn, small_x) is False
+    assert gemma4_family._can_use_fused_mlp(mlp, small_x) is False
+    assert gemma4_family._can_use_fast_sliding_attn(attn, small_x, None, None, {}) is True
+
+    assert gemma4_family._can_use_fused_qkv(attn, large_x) is True
+    assert gemma4_family._can_use_fused_mlp(mlp, large_x) is True
+
+    # Proportional persistent CTA scaling: smaller partial-dW buffers at 1024/2048, full saturation at 16384+.
+    assert gemma4_norms._persistent_ctas(1024) == 32
+    assert gemma4_norms._persistent_ctas(2048) == 64
+    assert gemma4_norms._persistent_ctas(4096) == 128
+    assert gemma4_norms._persistent_ctas(16384) == 256
+    assert gemma4_router._router_persistent_ctas(2048) == 64
+    assert gemma4_router._router_persistent_ctas(16384) == 160
+    assert gemma4_fused_ops._qkv_persistent_ctas(2048) == 32
+    assert gemma4_fused_ops._qkv_persistent_ctas(16384 * 32) == 512
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

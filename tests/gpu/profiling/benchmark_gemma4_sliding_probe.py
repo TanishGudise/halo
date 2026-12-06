@@ -364,6 +364,23 @@ def _run_single_mode(args: argparse.Namespace) -> dict[str, Any]:
                 "dk": _diff_stats(pk_g.grad, ref_dk),
                 "dv": _diff_stats(pv_g.grad, ref_dv),
             }
+            # Also measure parity at realistic Gemma 4 QK-norm RMS scales (rms(Q)~1.0, rms(K)~0.0625 => std(S)~1.0).
+            pk_s = (pk * 0.0625).detach()
+            ref_so, ref_sdq, ref_sdk, ref_sdv = _fp32_sliding_reference(
+                pq, pk_s, pv, pg, window=args.window, scale=args.scale
+            )
+            pq_sg = pq.detach().clone().requires_grad_(True)
+            pk_sg = pk_s.detach().clone().requires_grad_(True)
+            pv_sg = pv.detach().clone().requires_grad_(True)
+            p_so = p_fwd(pq_sg, pk_sg, pv_sg)
+            p_so.backward(pg)
+            record["parity_gemma4_scaled"] = {
+                "seq": p_seq,
+                "out": _diff_stats(p_so, ref_so),
+                "dq": _diff_stats(pq_sg.grad, ref_sdq),
+                "dk": _diff_stats(pk_sg.grad, ref_sdk),
+                "dv": _diff_stats(pv_sg.grad, ref_sdv),
+            }
         else:
             with torch.no_grad():
                 p_out = p_fwd(pq_g, pk_g, pv_g)

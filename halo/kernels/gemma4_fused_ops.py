@@ -43,10 +43,20 @@ _fa2_available: bool | None = None
 _fa4_available: bool | None = None
 _fa4_fallback_warned = False
 
-_QKV_PERSISTENT_CTAS = 1024
+_QKV_PERSISTENT_CTAS = 512
+_QKV_BWD_MIN_ROWS_PER_CTA = 64
 _QKV_FWD_ROWS = 4
 _REDUCE_BLOCK_D = 256
 _MAX_FUSED_HEAD_DIM = 1024
+
+
+def _qkv_persistent_ctas(total_rows: int) -> int:
+    """Scale persistent QKV-norm backward CTAs proportionally to ``total_rows`` (capped at ``_QKV_PERSISTENT_CTAS``)."""
+    return max(
+        1,
+        min(_QKV_PERSISTENT_CTAS, (total_rows + _QKV_BWD_MIN_ROWS_PER_CTA - 1) // _QKV_BWD_MIN_ROWS_PER_CTA),
+    )
+
 
 _mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
@@ -163,6 +173,13 @@ class _FusedGateUpLinear(torch.autograd.Function):
                 dw_gate = torch.matmul(grad_2d[:, :m].t(), x_2d)
             else:
                 dw_up = torch.matmul(grad_2d[:, m:].t(), x_2d)
+            if x.is_cuda:
+                default_stream = torch.cuda.default_stream(x.device)
+                if torch.cuda.current_stream(x.device) != default_stream:
+                    if dw_gate is not None:
+                        dw_gate.record_stream(default_stream)
+                    if dw_up is not None:
+                        dw_up.record_stream(default_stream)
 
         dx = None
         if needs_x:
@@ -542,7 +559,7 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
 
         dqkv = torch.empty_like(qkv_c)
         total_rows = n_tok * total_h
-        num_ctas = min(_QKV_PERSISTENT_CTAS, max(1, total_rows))
+        num_ctas = _qkv_persistent_ctas(total_rows)
         block_d = _next_pow2(head_dim)
 
         partial_dqw = (

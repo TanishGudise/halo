@@ -47,13 +47,20 @@ _FUSED_LAYER_ENABLED = env_flag("HALO_GEMMA4_FUSED_LAYER", True)
 _FUSED_RMS_NORM_ENABLED = env_flag("HALO_GEMMA4_FUSED_RMS_NORM", True)
 _FUSED_MLP_ENABLED = env_flag("HALO_GEMMA4_FUSED_MLP", True)
 _FUSED_QKV_ENABLED = env_flag("HALO_GEMMA4_FUSED_QKV", True)
-_MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", True)
+# Disabled by default: running MLP backward on a side stream races FSDP2 post-backward on dw_gate/dw_up/dw_down
+# and adds 120 stream wait-events/step. Opt-in via HALO_GEMMA4_MLP_OVERLAP=1 only for non-FSDP A/B profiling.
+_MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
+
+# Minimum token count per rank for weight-concatenating QKV / Gate+Up GEMM fusion. Below 4096 tokens, activations
+# fit in B300 L2 cache (~11.5 MB at 2048x1) while torch.cat copies 8.5 GB/step of weights across 30 layers.
+_FUSED_PROJ_MIN_TOKENS = 4096
 
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_DECODER_LAYER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
 UPSTREAM_CREATE_CAUSAL_MASK = gemma4_modeling.create_causal_mask
 UPSTREAM_CREATE_SLIDING_MASK = gemma4_modeling.create_sliding_window_causal_mask
+UPSTREAM_CREATE_MASKS_FOR_GENERATE = getattr(gemma4_modeling, "create_masks_for_generate", None)
 
 # Stamped on a sliding mask built by ``Gemma4TextModel.forward`` when ``create_causal_mask`` returned None
 # (unpacked, unpadded, cache-free single-document sequence), proving pure causal sliding-window semantics.
@@ -140,8 +147,14 @@ def _is_gelu_tanh_mlp(mlp: nn.Module) -> bool:
     return ok
 
 
+def _num_tokens(x: torch.Tensor) -> int:
+    return x.numel() // x.shape[-1] if x.ndim >= 1 and x.shape[-1] > 0 else 0
+
+
 def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
     if not (_FUSED_MLP_ENABLED and x.is_cuda):
+        return False
+    if _num_tokens(x) < _FUSED_PROJ_MIN_TOKENS:
         return False
     if _has_hooks(mlp):
         return False
@@ -158,6 +171,8 @@ def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
 def _can_overlap_mlp_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
     """Overlap Gemma 4's parallel dense MLP with DeepEP all-to-all dispatch/combine when ``ep_size > 1``."""
     if not (_MLP_OVERLAP_ENABLED and h_mlp.is_cuda):
+        return False
+    if _num_tokens(h_mlp) < _FUSED_PROJ_MIN_TOKENS:
         return False
     if getattr(layer.experts, "ep_size", 1) <= 1:
         return False
@@ -197,6 +212,8 @@ def _can_use_fused_moe_chain(layer: nn.Module, hidden_states: torch.Tensor) -> b
 def _can_use_fused_qkv(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
     """Whether ``attn`` can run the fused QKV/QK projection + single-pass strided QKV-RMSNorm."""
     if not (_FUSED_QKV_ENABLED and hidden_states.is_cuda):
+        return False
+    if _num_tokens(hidden_states) < _FUSED_PROJ_MIN_TOKENS:
         return False
     if getattr(attn, "is_kv_shared_layer", False):
         return False
@@ -359,11 +376,33 @@ def _can_use_fast_sliding_attn(
     return getattr(getattr(attn, "config", None), "attn_logit_softcapping", None) is None
 
 
+def _is_standard_mask_args(kwargs: dict) -> bool:
+    """True when mask creation kwargs have no cache, no custom mask overlays, and no prebuilt 4D mask."""
+    if kwargs.get("cache") is not None:
+        return False
+    if (
+        kwargs.get("or_mask_function") is not None
+        or kwargs.get("and_mask_function") is not None
+        or kwargs.get("block_sequence_ids") is not None
+    ):
+        return False
+    attn_mask = kwargs.get("attention_mask")
+    if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim == 4:
+        return False
+    config = kwargs.get("config")
+    if config is not None:
+        text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+        impl = getattr(text_cfg, "_attn_implementation", None)
+        if impl not in (None, "sdpa", "sdpa_flex_sliding"):
+            return False
+    return True
+
+
 def _wrapped_create_causal_mask(upstream):
     @functools.wraps(upstream)
     def create_causal_mask(*args, **kwargs):
         mask = upstream(*args, **kwargs)
-        _mask_tag_state.full_is_none = mask is None and kwargs.get("cache") is None
+        _mask_tag_state.full_is_none = mask is None and _is_standard_mask_args(kwargs)
         return mask
 
     return create_causal_mask
@@ -375,11 +414,30 @@ def _wrapped_create_sliding_mask(upstream):
         full_is_none = getattr(_mask_tag_state, "full_is_none", False)
         _mask_tag_state.full_is_none = False
         mask = upstream(*args, **kwargs)
-        if full_is_none and kwargs.get("cache") is None and isinstance(mask, torch.Tensor):
+        if full_is_none and _is_standard_mask_args(kwargs) and isinstance(mask, torch.Tensor):
             setattr(mask, _PURE_CAUSAL_SLIDING_ATTR, True)
         return mask
 
     return create_sliding_window_causal_mask
+
+
+def _wrapped_create_masks_for_generate(upstream):
+    """Wrap ``Gemma4Model.forward``'s mask builder so multimodal-wrapper text runs tag pure-causal sliding masks."""
+
+    @functools.wraps(upstream)
+    def create_masks_for_generate(*args, **kwargs):
+        masks = upstream(*args, **kwargs)
+        if (
+            isinstance(masks, dict)
+            and _is_standard_mask_args(kwargs)
+            and "full_attention" in masks
+            and masks["full_attention"] is None
+            and isinstance(masks.get("sliding_attention"), torch.Tensor)
+        ):
+            setattr(masks["sliding_attention"], _PURE_CAUSAL_SLIDING_ATTR, True)
+        return masks
+
+    return create_masks_for_generate
 
 
 def _attention_forward(upstream):
@@ -521,6 +579,10 @@ def apply_gemma4_patches() -> None:
     patch_layer_forward(gemma4_modeling.Gemma4TextAttention, _attention_forward(UPSTREAM_ATTENTION_FORWARD))
     gemma4_modeling.create_causal_mask = _wrapped_create_causal_mask(UPSTREAM_CREATE_CAUSAL_MASK)
     gemma4_modeling.create_sliding_window_causal_mask = _wrapped_create_sliding_mask(UPSTREAM_CREATE_SLIDING_MASK)
+    if UPSTREAM_CREATE_MASKS_FOR_GENERATE is not None:
+        gemma4_modeling.create_masks_for_generate = _wrapped_create_masks_for_generate(
+            UPSTREAM_CREATE_MASKS_FOR_GENERATE
+        )
     _patched = True
     if is_global_main_process():
         logger.info(

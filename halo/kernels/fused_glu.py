@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 
 # ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
 _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
-# On SM80+ CUDA bf16/fp16 inputs, single-cycle ``tanh.approx.f32`` is bit-exact after bf16 rounding (< 5e-7 fp32).
-_FAST_TANH_ENABLED = env_flag("HALO_FUSED_GLU_FAST_TANH", True)
+# Opt-in hardware ``tanh.approx.f32`` (~2^-11 rel error) on SM80+ 16-bit inputs; off by default to keep exact libdevice.tanh.
+_FAST_TANH_ENABLED = env_flag("HALO_FUSED_GLU_FAST_TANH", False)
 _TRITON_INTERPRET = env_flag("TRITON_INTERPRET", False)
 
 _SILU = 0
@@ -91,7 +91,7 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
 
 
 def _use_fast_tanh(tensor: torch.Tensor) -> bool:
-    """Use hardware ``tanh.approx.f32`` on SM80+ CUDA 16-bit inputs (0 ULP in bf16/fp16); keep exact libdevice on fp32."""
+    """Opt-in hardware ``tanh.approx.f32`` on SM80+ CUDA 16-bit inputs when ``HALO_FUSED_GLU_FAST_TANH=1``; default exact."""
     if not (_FAST_TANH_ENABLED and not _TRITON_INTERPRET and tensor.is_cuda):
         return False
     if tensor.dtype not in (torch.bfloat16, torch.float16):

@@ -27,9 +27,18 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 
 # Persistent grid ceiling for single-pass dX + partial-dW backward kernels (covers 160-SM Blackwell B300).
 _MAX_PERSISTENT_CTAS = 256
+# Target at least 32 rows per CTA so small-batch steps (1024x1/2048x1) avoid oversized partial-dW buffers & reductions.
+_MIN_ROWS_PER_PERSISTENT_CTA = 32
 # Maximum hidden dimension handled by single-pass register-resident kernels before falling back to eager.
 _MAX_FUSED_HIDDEN = 8192
 _REDUCE_BLOCK_D = 256
+
+
+def _persistent_ctas(n_rows: int) -> int:
+    """Scale persistent backward CTAs proportionally to ``n_rows``, capping at ``_MAX_PERSISTENT_CTAS``."""
+    return max(
+        1, min(_MAX_PERSISTENT_CTAS, (n_rows + _MIN_ROWS_PER_PERSISTENT_CTA - 1) // _MIN_ROWS_PER_PERSISTENT_CTA)
+    )
 
 
 def _next_pow2(n: int) -> int:
@@ -287,9 +296,10 @@ if triton is not None:
         x_hat_m = res_mid * rstd_m
 
         tl.store(h_mlp_ptr + off, x_hat_m * w_pre1, mask=col_mask)
-        # Match Gemma4TextRouter: norm(residual) casts to input dtype, then multiplies by scale * scalar_root_size.
+        # Match Gemma4TextRouter: norm(residual) casts to input dtype, multiplies by scale (cast), then scalar_root_size.
         x_hat_rtr = x_hat_m.to(h_rtr_ptr.dtype.element_ty).to(tl.float32)
-        tl.store(h_rtr_ptr + off, x_hat_rtr * w_rtr * scalar_root_size, mask=col_mask)
+        scaled_rtr = (x_hat_rtr * w_rtr).to(h_rtr_ptr.dtype.element_ty).to(tl.float32)
+        tl.store(h_rtr_ptr + off, scaled_rtr * scalar_root_size, mask=col_mask)
         tl.store(h_moe_ptr + off, x_hat_m * w_pre2, mask=col_mask)
 
     @triton.jit(do_not_specialize=["n_rows", "num_ctas", "scalar_root_size"])
@@ -628,7 +638,7 @@ class _FusedRMSNorm(torch.autograd.Function):
 
         if block_d <= 512:
             rows = _small_d_rows(block_d)
-            num_ctas = min(triton.cdiv(n_rows, rows), _MAX_PERSISTENT_CTAS)
+            num_ctas = min(triton.cdiv(n_rows, rows * 4), _MAX_PERSISTENT_CTAS)
             partial_dw = (
                 torch.empty((1, num_ctas, hidden), device=x2d.device, dtype=torch.float32) if need_w_grad else dx
             )
@@ -651,7 +661,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 num_warps=4,
             )
         else:
-            num_ctas = min(n_rows, _MAX_PERSISTENT_CTAS)
+            num_ctas = _persistent_ctas(n_rows)
             partial_dw = (
                 torch.empty((1, num_ctas, hidden), device=x2d.device, dtype=torch.float32) if need_w_grad else dx
             )
@@ -784,7 +794,7 @@ class _FusedPostAttnAddTriNorm(torch.autograd.Function):
         d_h_moe2d = torch.zeros_like(attn2d) if d_h_moe is None else d_h_moe.contiguous().view(n_rows, hidden)
 
         block_d = _next_pow2(hidden)
-        num_ctas = min(n_rows, _MAX_PERSISTENT_CTAS)
+        num_ctas = _persistent_ctas(n_rows)
         any_w_grad = need_w_post or need_w_pre1 or need_w_rtr or need_w_pre2
         partial_dw = (
             torch.empty((4, num_ctas, hidden), device=attn2d.device, dtype=torch.float32) if any_w_grad else d_attn
@@ -954,7 +964,7 @@ class _FusedPostFFNDualNormResidual(torch.autograd.Function):
 
         d_out2d = d_out.contiguous().view(n_rows, hidden)
         block_d = _next_pow2(hidden)
-        num_ctas = min(n_rows, _MAX_PERSISTENT_CTAS)
+        num_ctas = _persistent_ctas(n_rows)
         any_w_grad = need_w1 or need_w2 or need_w_post
         partial_dw = (
             torch.empty((3, num_ctas, hidden), device=mlp2d.device, dtype=torch.float32) if any_w_grad else d_mlp
