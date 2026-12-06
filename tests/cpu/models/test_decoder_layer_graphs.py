@@ -130,6 +130,20 @@ def test_another_geometry_or_scalar_captures_on_its_own(fake_capture):
     assert graphs.captured_layers(model) == 2 * _LAYERS
 
 
+def test_a_geometry_that_changes_every_call_drops_the_layer_to_eager(monkeypatch, fake_capture):
+    """A scalar keyword argument that counts something keys a new graph every call; the cap stops the warm-up."""
+    monkeypatch.setattr(graphs, "MAX_GEOMETRIES", 3)
+    model = _model()
+    graphs.install_layer_graphs(model, model.config)
+    layer = model.model.layers[0]
+    x = torch.randn(1, _SEQ, 32, requires_grad=True)
+    pos = model.model.rotary_emb(x, torch.arange(_SEQ)[None])
+    for count in range(5):
+        layer(x, position_embeddings=pos, items=count)
+    assert len(fake_capture.calls) == 0
+    assert graphs.refusals(model) == ["more than 3 input geometries"]
+
+
 def test_a_parameter_that_moved_drops_the_layer_to_eager(fake_capture):
     model = _model()
     graphs.install_layer_graphs(model, model.config)
@@ -193,12 +207,19 @@ def test_a_global_hook_runs_eager(fake_capture):
         handle.remove()
 
 
-def test_a_cache_runs_eager(fake_capture):
+def test_a_cache_runs_eager_and_says_so(fake_capture, caplog):
     model = _model()
     graphs.install_layer_graphs(model, model.config)
-    for step in range(graphs.WARMUP_CALLS + 2):
-        model(**_batch(step), use_cache=True).loss.backward()
+    graphs._logged.discard("refusal:a cache")
+    with caplog.at_level("INFO", logger=graphs.__name__):
+        for step in range(graphs.WARMUP_CALLS + 2):
+            model(**_batch(step), use_cache=True).loss.backward()
     assert len(fake_capture.calls) == 0
+    assert graphs.call_refusals(model) == ["a cache"] * _LAYERS
+    assert sum("runs eager for a cache" in record.message for record in caplog.records) == 1
+    # A later call with no cache clears the record.
+    model(**_batch(0), use_cache=False).loss.backward()
+    assert graphs.call_refusals(model) == []
 
 
 def test_more_than_the_token_cap_runs_eager(monkeypatch, fake_capture):
@@ -234,6 +255,7 @@ def test_a_keyword_argument_a_graph_cannot_take_runs_eager(fake_capture):
     for _ in range(graphs.WARMUP_CALLS + 2):
         layer(x, position_embeddings=model.model.rotary_emb(x, torch.arange(_SEQ)[None]), extra={"a": 1})
     assert len(fake_capture.calls) == 0
+    assert graphs.call_refusals(model)[0].startswith("keyword arguments a graph cannot take")
 
 
 def test_flatten_and_unflatten_round_trip():

@@ -19,7 +19,7 @@ A call runs its eager forward when the graph could not repeat it:
 - a hook on a module inside the layer, or a global module hook (a hook on the layer itself still runs, around the graph);
 - a positional argument, or a keyword argument that is neither a tensor, a tuple of tensors nor a plain scalar.
 
-A layer whose parameters moved since its capture, or whose capture failed, runs eager for the rest of the run and logs why once. `HALO_LAYER_GRAPHS=0` leaves every layer eager.
+A layer whose parameters moved since its capture, whose capture failed, or that has seen more than eight input geometries (`MAX_GEOMETRIES`: each captured one holds its own memory, and a scalar argument that changes every call would never capture) runs eager for the rest of the run. Every reason is logged once at INFO, so a run whose layers never capture says why. `HALO_LAYER_GRAPHS=0` leaves every layer eager.
 
 ## Tests
 

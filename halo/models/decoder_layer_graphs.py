@@ -42,6 +42,9 @@ MAX_TOKENS = 4096
 WARMUP_CALLS = 2
 # make_graphed_callables' own warm-up passes, run on a side stream right before capture.
 CAPTURE_WARMUP_ITERS = 2
+# Geometries a layer may see before it runs eager for good: each captured one holds its own memory, and a geometry
+# that changes every call (a scalar argument counting something) would warm up forever without capturing.
+MAX_GEOMETRIES = 8
 _STATE_ATTR = "_halo_layer_graphs"
 _SCALARS = (bool, int, float, str, type(None))
 # Keyword arguments a replay would ignore: a cache the layer writes, or a request to build one.
@@ -66,6 +69,8 @@ class _LayerGraphs:
         self.calls: dict[tuple, int] = {}
         self.graphed: dict[tuple, tuple[Callable, tuple]] = {}
         self.refused: str | None = None
+        # Why the last call ran eager, when it was the call's own reason (a cache, the token cap) and not a standing one.
+        self.last_refusal: str | None = None
         # Read once: modules and dropout are fixed at load; hooks are re-read every call.
         self.inner = tuple(module for name, module in layer.named_modules() if name)
         self.dropout = _dropout(layer)
@@ -231,11 +236,17 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
     eagerly and :func:`call_refusal` finds nothing. Bit for bit the eager call."""
     eager = type(self).forward
     state = self.__dict__[_STATE_ATTR]
-    if state.refused is not None or call_refusal(self, hidden_states, args, kwargs) is not None:
+    if state.refused is not None:
         return eager(self, hidden_states, *args, **kwargs)
-    flat = _flatten(kwargs)
+    reason = call_refusal(self, hidden_states, args, kwargs)
+    flat = None if reason is not None else _flatten(kwargs)
     if flat is None:
+        reason = reason or f"keyword arguments a graph cannot take ({sorted(kwargs)})"
+        state.last_refusal = reason
+        # Once per reason, so a run whose layers never capture says why.
+        _log_once(f"refusal:{reason}", f"Layer graphs: {type(self).__name__} runs eager for {reason}")
         return eager(self, hidden_states, *args, **kwargs)
+    state.last_refusal = None
     spec, tensors = flat
     inputs = (hidden_states, *tensors)
     key = _key(spec, inputs)
@@ -249,6 +260,11 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
             _log_once(f"moved:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
             return eager(self, hidden_states, **kwargs)
         return graphed(*inputs)
+    if key not in state.calls and len(state.calls) >= MAX_GEOMETRIES:
+        state.refused = f"more than {MAX_GEOMETRIES} input geometries"
+        state.graphed.clear()
+        _log_once(f"geometries:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
+        return eager(self, hidden_states, **kwargs)
     calls = state.calls.get(key, 0) + 1
     state.calls[key] = calls
     if calls <= WARMUP_CALLS:
@@ -279,6 +295,15 @@ def captured_layers(model: nn.Module) -> int:
     return sum(
         len(module.__dict__[_STATE_ATTR].graphed) for module in model.modules() if _STATE_ATTR in module.__dict__
     )
+
+
+def call_refusals(model: nn.Module) -> list[str]:
+    """Why each bound layer's last call ran eager, where that call had its own reason."""
+    return [
+        module.__dict__[_STATE_ATTR].last_refusal
+        for module in model.modules()
+        if _STATE_ATTR in module.__dict__ and module.__dict__[_STATE_ATTR].last_refusal is not None
+    ]
 
 
 def refusals(model: nn.Module) -> list[str]:

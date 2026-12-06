@@ -72,7 +72,7 @@ def _train(base: Qwen3ForCausalLM, seq: int, graphed: bool) -> dict:
         "replay_ms": statistics.median(times[graphs.WARMUP_CALLS + 1 :]),
         "bound": bound,
         "captured": graphs.captured_layers(model),
-        "refusals": graphs.refusals(model),
+        "refusals": graphs.refusals(model) + graphs.call_refusals(model),
     }
 
 
