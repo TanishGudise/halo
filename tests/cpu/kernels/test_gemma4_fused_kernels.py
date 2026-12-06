@@ -1475,5 +1475,465 @@ def test_gemma4_fwd_kernels_ieee_div_rn_sqrt_rn_ptx(sm_arch):
             assert re.search(r"sqrt\.rn\.f32", ptx), f"{name} sm_{sm_arch} missing IEEE sqrt.rn.f32"
 
 
+@pytest.mark.parametrize("sm_arch", [100, 103])
+def test_gemma4_global_attn_and_qkv_bwd_rows4_ptx(sm_arch):
+    """Global-attention Triton kernels and vectorized ``ROWS=4`` QKV-RMSNorm backward compile spill-free on SM100/103."""
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
+    triton = pytest.importorskip("triton")
+    tc = pytest.importorskip("triton.compiler")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _global_attn_bwd_p_ds_kernel,
+        _global_attn_fwd_softmax_kernel,
+        _qkv_rms_norm_bwd_persistent_kernel,
+    )
+
+    specs = [
+        (
+            "qkv_bwd_d256_r4",
+            _qkv_rms_norm_bwd_persistent_kernel,
+            {
+                "qkv_ptr": "*bf16",
+                "qw_ptr": "*bf16",
+                "kw_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "dq_out_ptr": "*bf16",
+                "dk_out_ptr": "*bf16",
+                "dv_out_ptr": "*bf16",
+                "dqkv_ptr": "*bf16",
+                "partial_dqw_ptr": "*fp32",
+                "partial_dkw_ptr": "*fp32",
+                "n_tok": "i32",
+                "seq_len": "i32",
+                "dq_sb": "i64",
+                "dq_ss": "i64",
+                "dq_sh": "i64",
+                "dk_sb": "i64",
+                "dk_ss": "i64",
+                "dk_sh": "i64",
+                "dv_sb": "i64",
+                "dv_ss": "i64",
+                "dv_sh": "i64",
+                "num_ctas": "i32",
+            },
+            {
+                "H_Q": 16,
+                "H_KV": 8,
+                "TOTAL_H": 32,
+                "D": 256,
+                "K_EQ_V": False,
+                "NEEDS_QW": True,
+                "NEEDS_KW": True,
+                "BLOCK_D": 256,
+                "ROWS": 4,
+            },
+            4,
+        ),
+        (
+            "global_fwd_softmax",
+            _global_attn_fwd_softmax_kernel,
+            {
+                "scores_ptr": "*fp32",
+                "probs_ptr": "*bf16",
+                "lse_ptr": "*fp32",
+                "kv_len": "i32",
+                "q_start": "i32",
+                "ql": "i32",
+                "scale": "fp32",
+            },
+            {"G": 8, "BLOCK_K": 1024},
+            8,
+        ),
+        (
+            "global_bwd_p_ds",
+            _global_attn_bwd_p_ds_kernel,
+            {
+                "scores_ptr": "*fp32",
+                "dp_ptr": "*fp32",
+                "lse_ptr": "*fp32",
+                "delta_ptr": "*fp32",
+                "p_ptr": "*bf16",
+                "ds_ptr": "*bf16",
+                "kv_len": "i32",
+                "q_start": "i32",
+                "ql": "i32",
+                "scale": "fp32",
+            },
+            {"G": 8, "BLOCK_K": 512},
+            4,
+        ),
+    ]
+    target = GPUTarget("cuda", sm_arch, 32)
+    for name, fn, sig, consts, num_warps in specs:
+        ptx = triton.compile(
+            tc.ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+        ).asm["ptx"]
+        assert not re.search(r"rsqrt\.approx", ptx), f"{name} sm_{sm_arch} emitted rsqrt.approx"
+        assert not re.search(r"fma\.rn\.bf16", ptx), f"{name} sm_{sm_arch} emitted fma.rn.bf16"
+        assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} sm_{sm_arch} spilled to local memory"
+
+
+def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
+    """When ``S <= window``, ``_FA4FwdFA2BwdSliding`` runs pure-causal FA4 forward AND FA4 SM100 backward (zero FA2)."""
+    import sys  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake_fa4_fwd(q, k, v, softmax_scale=1.0, causal=False, window_size=None, return_lse=False):
+        calls.append(("fa4_fwd", {"causal": causal, "window_size": window_size, "return_lse": return_lse}))
+        out = q * 0.5
+        lse = torch.zeros((q.shape[0], q.shape[2], q.shape[1]), dtype=torch.float32)
+        return out, lse
+
+    def fake_fa4_bwd(
+        q, k, v, out, dout, lse, softmax_scale=1.0, causal=False, dq=None, dk=None, dv=None, deterministic=False
+    ):
+        calls.append(("fa4_bwd", {"causal": causal, "deterministic": deterministic}))
+        dq.copy_(dout * 0.5)
+        dk.zero_()
+        dv.zero_()
+        return dq, dk, dv
+
+    def fake_fa2_bwd(dout, q, k, v, out, lse, dq, dk, dv, dropout_p, scale, causal, w_left, w_right, *rest):
+        calls.append(("fa2_bwd", {"causal": causal, "w_left": w_left, "w_right": w_right}))
+        dq.copy_(dout * 0.25)
+        dk.zero_()
+        dv.zero_()
+
+    fa_pkg = types.ModuleType("flash_attn")
+    fa_iface = types.ModuleType("flash_attn.flash_attn_interface")
+    fa_iface._flash_attn_backward = fake_fa2_bwd
+    fa_cute = types.ModuleType("flash_attn.cute")
+    fa_cute_iface = types.ModuleType("flash_attn.cute.interface")
+    fa_cute_iface._flash_attn_fwd = fake_fa4_fwd
+    fa_cute_iface._flash_attn_bwd = fake_fa4_bwd
+    fa_cute.interface = fa_cute_iface
+    fa_pkg.flash_attn_interface = fa_iface
+    fa_pkg.cute = fa_cute
+    monkeypatch.setitem(sys.modules, "flash_attn", fa_pkg)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", fa_iface)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", fa_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", fa_cute_iface)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa2_available", True)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa4_available", True)
+    monkeypatch.setattr(gemma4_fused_ops, "_fa4_bwd_available", True)
+    monkeypatch.setattr(gemma4_fused_ops, "_sliding_active_logged", True)
+    monkeypatch.setenv(gemma4_fused_ops.GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
+
+    # Case 1: S <= window (16 <= 32, mirrors 1024x16 / 1024x1 with W=1024) -> pure-causal FA4 fwd + FA4 bwd.
+    q1 = torch.randn(2, 16, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    k1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    v1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    out1 = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0)
+    out1.sum().backward()
+    assert calls == [
+        ("fa4_fwd", {"causal": True, "window_size": None, "return_lse": True}),
+        ("fa4_bwd", {"causal": True, "deterministic": False}),
+    ]
+
+    # Case 2: S > window (48 > 32, mirrors 2048x8 / 16384x1 with W=1024) -> windowed FA4 fwd + FA2 sliding bwd.
+    calls.clear()
+    q2 = torch.randn(1, 48, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    k2 = torch.randn(1, 48, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    v2 = torch.randn(1, 48, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    out2 = gemma4_fused_ops.gemma4_sliding_attention(q2, k2, v2, window=32, scale=1.0)
+    out2.sum().backward()
+    assert calls == [
+        ("fa4_fwd", {"causal": True, "window_size": (31, 0), "return_lse": True}),
+        ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
+    ]
+
+
+def test_causal_block_global_attn_fwd_bwd_parity_and_budget(monkeypatch):
+    """``_CausalBlockGlobalAttn`` matches eager causal GQA across multiple query blocks and respects the 2 GiB budget."""
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    # Budget gate: only points exceeding sdpa_flex_sliding's 2 GiB full-square matmul budget trigger block_mm.
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 1024) is False
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 4096) is False
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(16, 16, 1024) is False
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(8, 16, 2048) is True
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(5, 16, 4096) is True
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(2, 16, 8192) is True
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 16384) is True
+
+    # Each target point's chosen BQ keeps per-chunk fp32 scores <= 1 GiB.
+    for batch, seq in ((8, 2048), (5, 4096), (2, 8192), (1, 16384)):
+        bq = gemma4_fused_ops._global_block_q(batch * 2, 8, seq)
+        assert 128 <= bq <= 2048
+        assert batch * 16 * bq * seq * 4 <= gemma4_fused_ops._GLOBAL_BLOCK_SCORE_BUDGET_BYTES
+
+    monkeypatch.setattr(gemma4_fused_ops, "_global_block_q", lambda bk, g, seq, budget_bytes=0: min(seq, 12))
+    torch.manual_seed(13)
+    batch, seq, h_q, h_kv, head_dim = 2, 36, 8, 2, 32
+    scale = head_dim**-0.5
+    q = torch.randn(batch, seq, h_q, head_dim, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(batch, seq, h_kv, head_dim, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(batch, seq, h_kv, head_dim, dtype=torch.float32, requires_grad=True)
+    grad_out = torch.randn_like(q)
+
+    q_r = q.detach().clone().requires_grad_(True)
+    k_r = k.detach().clone().requires_grad_(True)
+    v_r = v.detach().clone().requires_grad_(True)
+    kk = k_r.repeat_interleave(h_q // h_kv, dim=2)
+    vv = v_r.repeat_interleave(h_q // h_kv, dim=2)
+    scores = torch.einsum("bshd,bthd->bhst", q_r, kk) * scale
+    scores = scores.masked_fill(
+        torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)[None, None], float("-inf")
+    )
+    out_ref = torch.einsum("bhst,bthd->bshd", torch.softmax(scores, dim=-1), vv)
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q_r, k_r, v_r), grad_out)
+
+    out_got = gemma4_fused_ops.gemma4_global_attention(q, k, v, scale=scale, force=True)
+    dq_got, dk_got, dv_got = torch.autograd.grad(out_got, (q, k, v), grad_out)
+    torch.testing.assert_close(out_got, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dq_got, dq_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dk_got, dk_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dv_got, dv_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_fused_gemma4_lm_head_ce_compaction_and_chunk_mem_const(monkeypatch):
+    """``fused_gemma4_lm_head_ce`` compacts ignored tokens, tunes ``chunk_mem_const`` to <=2048, and matches eager."""
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    liger_f = pytest.importorskip("liger_kernel.transformers.functional")
+    from transformers.loss.loss_utils import ForCausalLMLoss  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+
+    # Verify chunk_mem_const yields chunk_size <= 2048 (<=1.07 GiB logits) across all Gemma 4 batch sizes.
+    vocab, hidden, target = 262_144, 2816, 2048
+    for n_tok in (512, 1024, 2048, 4096, 8192, 10_000, 16_384, 20_480):
+        c = gemma4_fused_ops._gemma4_flce_chunk_mem_const(n_tok, hidden, vocab, target)
+        inc_factor = (vocab + c * hidden - 1) // (c * hidden)
+        raw = (n_tok + inc_factor - 1) // inc_factor
+        chunk_size = min(1 << (raw - 1).bit_length() if raw > 1 else 1, n_tok)
+        assert chunk_size <= target
+
+    # Stub Liger FLCE on CPU to verify compaction, chunk_mem_const, softcap, num_items_in_batch, and gradients.
+    recorded: dict[str, object] = {}
+
+    def fake_liger_flce(
+        inp,
+        weight,
+        targets,
+        ignore_index=-100,
+        reduction="mean",
+        softcap=None,
+        accum_dtype=None,
+        return_token_accuracy=False,
+        chunk_mem_const=1,
+    ):
+        recorded["n_valid"] = inp.shape[0]
+        recorded["chunk_mem_const"] = chunk_mem_const
+        recorded["softcap"] = softcap
+        recorded["accum_dtype"] = accum_dtype
+        logits = F.linear(inp, weight).float()
+        if softcap is not None:
+            logits = torch.tanh(logits / softcap) * softcap
+        loss = F.cross_entropy(logits, targets, ignore_index=ignore_index, reduction=reduction)
+        acc = (logits.argmax(dim=-1) == targets).float().mean() if return_token_accuracy else None
+        return (loss, None, acc) if return_token_accuracy else loss
+
+    monkeypatch.setattr(liger_f, "liger_fused_linear_cross_entropy", fake_liger_flce)
+    monkeypatch.setattr(gemma4_fused_ops, "_fused_head_active_logged", True)
+
+    torch.manual_seed(19)
+    batch, seq, h_dim, v_size = 2, 32, 48, 128
+    h = torch.randn(batch, seq, h_dim, dtype=torch.float32, requires_grad=True)
+    w = (0.05 * torch.randn(v_size, h_dim)).requires_grad_(True)
+    labels = torch.randint(0, v_size, (batch, seq))
+    labels[:, : seq // 2] = -100  # ~50% ignored (train_on_completions_only)
+
+    # Eager Gemma4ForConditionalGeneration reference with num_items_in_batch.
+    num_items = int((F.pad(labels, (0, 1), value=-100)[..., 1:] != -100).sum().item())
+    logits_ref = torch.tanh(F.linear(h, w) / 30.0) * 30.0
+    loss_ref = ForCausalLMLoss(logits_ref, labels, v_size, num_items_in_batch=num_items)
+    gh_ref, gw_ref = torch.autograd.grad(loss_ref, (h, w))
+
+    h2 = h.detach().clone().requires_grad_(True)
+    w2 = w.detach().clone().requires_grad_(True)
+    loss_got, acc_got = gemma4_fused_ops.fused_gemma4_lm_head_ce(
+        h2,
+        w2,
+        labels=labels,
+        softcap=30.0,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+    )
+    gh_got, gw_got = torch.autograd.grad(loss_got, (h2, w2))
+
+    assert recorded["n_valid"] == num_items
+    assert recorded["softcap"] == 30.0
+    assert recorded["accum_dtype"] == torch.float32
+    assert acc_got is not None and 0.0 <= float(acc_got) <= 1.0
+    torch.testing.assert_close(loss_got, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gh_got, gh_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw_got, gw_ref, rtol=1e-5, atol=1e-5)
+
+    # All-ignored batch still preserves live autograd dependency on hidden_states and lm_head.weight.
+    all_ign = torch.full((batch, seq), -100, dtype=torch.long)
+    h3 = h.detach().clone().requires_grad_(True)
+    w3 = w.detach().clone().requires_grad_(True)
+    loss_zero, acc_zero = gemma4_fused_ops.fused_gemma4_lm_head_ce(
+        h3, w3, labels=all_ign, softcap=30.0, return_token_accuracy=True
+    )
+    assert float(loss_zero.detach()) == 0.0 and float(acc_zero.detach()) == 0.0
+    gh3, gw3 = torch.autograd.grad(loss_zero, (h3, w3))
+    assert float(gh3.abs().max()) == 0.0 and float(gw3.abs().max()) == 0.0
+
+    # Gate checks on _can_use_fused_gemma4_head.
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    dummy = torch.nn.Module()
+    dummy.lm_head = torch.nn.Linear(16, 32, bias=False)
+    dummy.lm_head.weight = torch.nn.Parameter(dummy.lm_head.weight.detach().as_subclass(_FakeCudaTensor))
+    monkeypatch.setattr(gemma4_family, "_is_plain_tensor", lambda obj: True)
+    monkeypatch.setattr(gemma4_family, "_has_liger_flce", lambda: True)
+    assert gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
+    )
+    assert not gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=False, labels=labels, shift_labels=None, logits_to_keep=0, kwargs={}
+    )
+    assert not gemma4_family._can_use_fused_gemma4_head(
+        dummy, skip_logits=True, labels=labels, shift_labels=None, logits_to_keep=1, kwargs={}
+    )
+
+
+def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
+    """Verify global-attention Triton kernels and vectorized ``ROWS=4`` QKV-RMSNorm backward under ``TRITON_INTERPRET=1``."""
+    import os  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    triton = pytest.importorskip("triton")
+
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _global_attn_bwd_p_ds_kernel,
+        _global_attn_fwd_softmax_kernel,
+        _qkv_rms_norm_bwd_persistent_kernel,
+        _qkv_rms_norm_eager,
+        _qkv_rms_norm_fwd_kernel,
+        _reduce_qkv_dw_kernel,
+    )
+
+    torch.manual_seed(29)
+    bk, ql, group, q0, kv_len, scale = 2, 6, 4, 10, 16, 1.0
+    scores = torch.randn(bk, ql * group, kv_len, dtype=torch.float32)
+    dp = torch.randn(bk, ql * group, kv_len, dtype=torch.float32)
+    delta = torch.randn(bk, ql, group, dtype=torch.float32)
+
+    s4 = scores.view(bk, ql, group, kv_len) * scale
+    q_pos = torch.arange(q0, q0 + ql)[:, None]
+    k_pos = torch.arange(kv_len)[None, :]
+    valid = (k_pos <= q_pos)[None, :, None, :]
+    lse_ref = torch.logsumexp(s4.masked_fill(~valid, float("-inf")), dim=-1)
+    p_ref = torch.where(valid, torch.exp(s4 - lse_ref.unsqueeze(-1)), 0.0)
+    ds_ref = p_ref * (dp.view(bk, ql, group, kv_len) - delta.unsqueeze(-1)) * scale
+
+    probs_tri = torch.empty_like(scores)
+    lse_tri = torch.empty((bk, ql, group), dtype=torch.float32)
+    _global_attn_fwd_softmax_kernel[(bk * ql * group,)](
+        scores, probs_tri, lse_tri, kv_len, q0, ql, scale, G=group, BLOCK_K=16
+    )
+    torch.testing.assert_close(lse_tri, lse_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(probs_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
+
+    p_bwd_tri = torch.empty_like(scores)
+    ds_bwd_tri = torch.empty_like(scores)
+    _global_attn_bwd_p_ds_kernel[(bk * ql * group, triton.cdiv(kv_len, 16))](
+        scores, dp, lse_tri, delta, p_bwd_tri, ds_bwd_tri, kv_len, q0, ql, scale, G=group, BLOCK_K=16
+    )
+    torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
+
+    for k_eq_v, seq in ((False, 7), (True, 9)):
+        h_q, h_kv, head_dim = 4, 2, 64
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        qkv = torch.randn(2, seq, total_h * head_dim, dtype=torch.float32, requires_grad=True)
+        qw = torch.randn(head_dim, dtype=torch.float32, requires_grad=True)
+        kw = torch.randn(head_dim, dtype=torch.float32, requires_grad=True)
+        qo, ko, vo = _qkv_rms_norm_eager(qkv, qw, kw, h_q, h_kv, head_dim, 1e-6, k_eq_v)
+        dqo, dko, dvo = torch.randn_like(qo), torch.randn_like(ko), torch.randn_like(vo)
+        dqkv_ref, dqw_ref, dkw_ref = torch.autograd.grad((qo, ko, vo), (qkv, qw, kw), (dqo, dko, dvo))
+
+        n_tok = 2 * seq
+        q_t, k_t, v_t = torch.empty_like(qo), torch.empty_like(ko), torch.empty_like(vo)
+        rstd = torch.empty((n_tok, total_h), dtype=torch.float32)
+        _qkv_rms_norm_fwd_kernel[(triton.cdiv(n_tok, 4), total_h)](
+            qkv.detach(),
+            qw.detach(),
+            kw.detach(),
+            q_t,
+            k_t,
+            v_t,
+            rstd,
+            n_tok,
+            1e-6,
+            H_Q=h_q,
+            H_KV=h_kv,
+            D=head_dim,
+            K_EQ_V=k_eq_v,
+            BLOCK_D=64,
+            ROWS=4,
+        )
+        dqkv_t = torch.empty_like(qkv)
+        num_ctas = 4
+        pdqw = torch.empty((num_ctas, head_dim), dtype=torch.float32)
+        pdkw = torch.empty((num_ctas, head_dim), dtype=torch.float32)
+        _qkv_rms_norm_bwd_persistent_kernel[(num_ctas,)](
+            qkv.detach(),
+            qw.detach(),
+            kw.detach(),
+            rstd,
+            dqo,
+            dko,
+            dvo,
+            dqkv_t,
+            pdqw,
+            pdkw,
+            n_tok,
+            seq,
+            dqo.stride(0),
+            dqo.stride(1),
+            dqo.stride(2),
+            dko.stride(0),
+            dko.stride(1),
+            dko.stride(2),
+            dvo.stride(0),
+            dvo.stride(1),
+            dvo.stride(2),
+            num_ctas,
+            H_Q=h_q,
+            H_KV=h_kv,
+            TOTAL_H=total_h,
+            D=head_dim,
+            K_EQ_V=k_eq_v,
+            NEEDS_QW=True,
+            NEEDS_KW=True,
+            BLOCK_D=64,
+            ROWS=4,
+        )
+        dqw_t, dkw_t = torch.empty_like(qw), torch.empty_like(kw)
+        _reduce_qkv_dw_kernel[(1,)](pdqw, dqw_t, num_ctas, D=head_dim, BLOCK_D=256)
+        _reduce_qkv_dw_kernel[(1,)](pdkw, dkw_t, num_ctas, D=head_dim, BLOCK_D=256)
+        torch.testing.assert_close(dqkv_t, dqkv_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dqw_t, dqw_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dkw_t, dkw_ref, rtol=1e-4, atol=1e-4)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -21,9 +21,12 @@ from halo.env import env_flag
 from halo.kernels.gemma4_fused_ops import (
     enter_mlp_overlap_stream,
     exit_mlp_overlap_stream,
+    fused_gemma4_lm_head_ce,
     fused_gemma4_mlp,
     fused_qkv_linear,
     fused_qkv_rms_norm,
+    gemma4_global_attention,
+    gemma4_global_backend,
     gemma4_sliding_attention,
     gemma4_sliding_backend,
     get_mlp_overlap_stream,
@@ -49,6 +52,7 @@ _FUSED_LAYER_ENABLED = env_flag("HALO_GEMMA4_FUSED_LAYER", True)
 _FUSED_RMS_NORM_ENABLED = env_flag("HALO_GEMMA4_FUSED_RMS_NORM", True)
 _FUSED_MLP_ENABLED = env_flag("HALO_GEMMA4_FUSED_MLP", True)
 _FUSED_QKV_ENABLED = env_flag("HALO_GEMMA4_FUSED_QKV", True)
+_FUSED_HEAD_ENABLED = env_flag("HALO_GEMMA4_FUSED_HEAD", True)
 # Disabled by default: running MLP backward on a side stream races FSDP2 post-backward on dw_gate/dw_up/dw_down
 # and adds 120 stream wait-events/step. Opt-in via HALO_GEMMA4_MLP_OVERLAP=1 only for non-FSDP A/B profiling.
 _MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
@@ -64,6 +68,10 @@ _FUSED_PROJ_MIN_TOKENS = 4096
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_DECODER_LAYER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
+UPSTREAM_CONDITIONAL_GEN_FORWARD = getattr(gemma4_modeling, "Gemma4ForConditionalGeneration", None)
+UPSTREAM_CONDITIONAL_GEN_FORWARD = (
+    UPSTREAM_CONDITIONAL_GEN_FORWARD.forward if UPSTREAM_CONDITIONAL_GEN_FORWARD is not None else None
+)
 UPSTREAM_CREATE_CAUSAL_MASK = gemma4_modeling.create_causal_mask
 UPSTREAM_CREATE_SLIDING_MASK = gemma4_modeling.create_sliding_window_causal_mask
 UPSTREAM_CREATE_MASKS_FOR_GENERATE = getattr(gemma4_modeling, "create_masks_for_generate", None)
@@ -93,6 +101,43 @@ _EXPECTED_ATTENTION_PARAMS = (
     "cache",
     "kwargs",
 )
+_EXPECTED_CONDITIONAL_GEN_PARAMS = (
+    "self",
+    "input_ids",
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "attention_mask",
+    "input_features_mask",
+    "position_ids",
+    "image_position_ids",
+    "video_position_ids",
+    "num_frames_per_video",
+    "cache",
+    "mm_token_type_ids",
+    "inputs_embeds",
+    "labels",
+    "use_cache",
+    "logits_to_keep",
+    "per_layer_inputs",
+    "mm_encoder_outputs",
+    "kwargs",
+)
+
+_liger_flce_available: bool | None = None
+
+
+def _has_liger_flce() -> bool:
+    global _liger_flce_available
+    if _liger_flce_available is None:
+        try:
+            from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: F401, PLC0415
+
+            _liger_flce_available = True
+        except Exception:
+            _liger_flce_available = False
+    return _liger_flce_available
+
 
 _GELU_PROBE = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 _GELU_CACHE_ATTR = "_halo_gemma4_is_gelu_tanh"
@@ -402,6 +447,55 @@ def _can_use_fast_sliding_attn(
     return getattr(getattr(attn, "config", None), "attn_logit_softcapping", None) is None
 
 
+def _can_use_fast_global_attn(
+    attn: nn.Module,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache,
+    kwargs: dict,
+) -> bool:
+    """Whether ``attn`` is a Gemma 4 wide-head (``D>256``) pure-causal global layer eligible for ``block_mm``."""
+    if gemma4_global_backend() == "stock":
+        return False
+    if not (hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float16)):
+        return False
+    if getattr(attn, "is_sliding", False) or not getattr(attn, "is_causal", False):
+        return False
+    if getattr(attn, "head_dim", 0) <= 256:
+        return False
+    if cache is not None or attention_mask is not None:
+        return False
+    if attn.training and getattr(attn, "attention_dropout", 0.0) > 0.0:
+        return False
+    if kwargs.get("output_attentions", False) or kwargs.get("s_aux") is not None:
+        return False
+    return getattr(getattr(attn, "config", None), "attn_logit_softcapping", None) is None
+
+
+def _can_use_fused_gemma4_head(
+    model: nn.Module,
+    *,
+    skip_logits: bool | None,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    logits_to_keep: int | torch.Tensor,
+    kwargs: dict,
+) -> bool:
+    """Whether ``Gemma4ForConditionalGeneration.forward`` can run fused LM-head + softcap + CE without logits."""
+    if not (_FUSED_HEAD_ENABLED and skip_logits is True and _has_liger_flce()):
+        return False
+    if labels is None and shift_labels is None:
+        return False
+    if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+        return False
+    if kwargs.get("return_dict") is False or kwargs.get("use_token_scaling", False):
+        return False
+    head = getattr(model, "lm_head", None)
+    if type(head) is not nn.Linear or head.bias is not None or _has_hooks(head):
+        return False
+    return _is_plain_tensor(head.weight) and head.weight.is_cuda
+
+
 def _is_standard_mask_args(kwargs: dict) -> bool:
     """True when mask creation kwargs have no cache, no custom mask overlays, and no prebuilt 4D mask."""
     if kwargs.get("cache") is not None:
@@ -482,7 +576,8 @@ def _attention_forward(upstream):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         use_fused_qkv = _can_use_fused_qkv(self, hidden_states)
         use_fast_sliding = _can_use_fast_sliding_attn(self, hidden_states, attention_mask, cache, kwargs)
-        if not (use_fused_qkv or use_fast_sliding):
+        use_fast_global = _can_use_fast_global_attn(self, hidden_states, attention_mask, cache, kwargs)
+        if not (use_fused_qkv or use_fast_sliding or use_fast_global):
             return upstream(
                 self,
                 hidden_states,
@@ -554,6 +649,22 @@ def _attention_forward(upstream):
                 attn_output = self.o_proj(attn_output)
                 return attn_output, None
 
+        if use_fast_global and query_states.shape[1] == key_states.shape[1]:
+            attn_output = gemma4_global_attention(
+                query_states,
+                key_states,
+                value_states,
+                scale=self.scaling,
+            )
+            if attn_output is not None:
+                if self.store_full_length_kv:
+                    shared_kv_states[self.layer_type] = key_states.transpose(1, 2), value_states.transpose(1, 2)
+                attn_output = attn_output.reshape(*input_shape, -1)
+                if not attn_output.is_contiguous():
+                    attn_output = attn_output.contiguous()
+                attn_output = self.o_proj(attn_output)
+                return attn_output, None
+
         # Fallback / global D=512 path: [B, H, S, D] layout into ALL_ATTENTION_FUNCTIONS (sdpa_flex_sliding / sdpa).
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
@@ -586,8 +697,129 @@ def _attention_forward(upstream):
     return forward
 
 
+def _conditional_gen_forward(upstream):
+    """Fuses ``Gemma4ForConditionalGeneration``'s LM head + softcap + CE when ``skip_logits=True``."""
+
+    @functools.wraps(upstream)
+    @takes_legacy_cache_names
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        input_features: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        input_features_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        image_position_ids: torch.LongTensor | None = None,
+        video_position_ids: torch.LongTensor | None = None,
+        num_frames_per_video: torch.LongTensor | None = None,
+        cache=None,
+        mm_token_type_ids: torch.LongTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        per_layer_inputs: torch.Tensor | None = None,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        skip_logits = kwargs.get("skip_logits")
+        shift_labels = kwargs.get("shift_labels")
+        if not _can_use_fused_gemma4_head(
+            self,
+            skip_logits=skip_logits,
+            labels=labels,
+            shift_labels=shift_labels,
+            logits_to_keep=logits_to_keep,
+            kwargs=kwargs,
+        ):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
+                input_features=input_features,
+                attention_mask=attention_mask,
+                input_features_mask=input_features_mask,
+                position_ids=position_ids,
+                image_position_ids=image_position_ids,
+                video_position_ids=video_position_ids,
+                num_frames_per_video=num_frames_per_video,
+                cache=cache,
+                mm_token_type_ids=mm_token_type_ids,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                per_layer_inputs=per_layer_inputs,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+
+        model_kwargs = dict(kwargs)
+        model_kwargs.pop("skip_logits", None)
+        model_kwargs.pop("shift_labels", None)
+        model_kwargs.pop("use_token_scaling", None)
+        return_token_accuracy = bool(model_kwargs.pop("return_token_accuracy", False))
+        num_items_in_batch = model_kwargs.pop("num_items_in_batch", None)
+        ignore_index = int(model_kwargs.pop("ignore_index", -100))
+
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            input_features=input_features,
+            attention_mask=attention_mask,
+            input_features_mask=input_features_mask,
+            position_ids=position_ids,
+            cache=cache,
+            mm_token_type_ids=mm_token_type_ids,
+            inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
+            labels=labels,
+            use_cache=use_cache,
+            image_position_ids=image_position_ids,
+            video_position_ids=video_position_ids,
+            num_frames_per_video=num_frames_per_video,
+            mm_encoder_outputs=mm_encoder_outputs,
+            logits_to_keep=logits_to_keep,
+            return_dict=True,
+            **model_kwargs,
+        )
+
+        hidden_states = outputs.last_hidden_state
+        text_cfg = self.config.get_text_config()
+        softcap = getattr(text_cfg, "final_logit_softcapping", None)
+        loss, token_accuracy = fused_gemma4_lm_head_ce(
+            hidden_states,
+            self.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+        )
+        out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            shared_kv_states=outputs.shared_kv_states,
+            router_logits=outputs.router_logits,
+        )
+        if return_token_accuracy:
+            out["token_accuracy"] = token_accuracy
+        return out
+
+    return forward
+
+
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4's fused decoder-layer, attention, and pure-causal sliding-mask patches. Idempotent."""
+    """Install Gemma 4's fused decoder-layer, attention, LM-head, and pure-causal mask patches. Idempotent."""
     global _patched
     if _patched:
         return
@@ -603,6 +835,16 @@ def apply_gemma4_patches() -> None:
     )
     patch_layer_forward(gemma4_modeling.Gemma4TextDecoderLayer, _decoder_layer_forward(UPSTREAM_DECODER_LAYER_FORWARD))
     patch_layer_forward(gemma4_modeling.Gemma4TextAttention, _attention_forward(UPSTREAM_ATTENTION_FORWARD))
+    if UPSTREAM_CONDITIONAL_GEN_FORWARD is not None:
+        verify_upstream_parameters(
+            gemma4_modeling.Gemma4ForConditionalGeneration.forward,
+            _EXPECTED_CONDITIONAL_GEN_PARAMS,
+            "Gemma4ForConditionalGeneration.forward",
+        )
+        patch_layer_forward(
+            gemma4_modeling.Gemma4ForConditionalGeneration,
+            _conditional_gen_forward(UPSTREAM_CONDITIONAL_GEN_FORWARD),
+        )
     gemma4_modeling.create_causal_mask = _wrapped_create_causal_mask(UPSTREAM_CREATE_CAUSAL_MASK)
     gemma4_modeling.create_sliding_window_causal_mask = _wrapped_create_sliding_mask(UPSTREAM_CREATE_SLIDING_MASK)
     if UPSTREAM_CREATE_MASKS_FOR_GENERATE is not None:
@@ -612,8 +854,9 @@ def apply_gemma4_patches() -> None:
     _patched = True
     if is_global_main_process():
         logger.info(
-            "Gemma 4: installed fused decoder-layer (norm-chain/router/MLP) and attention "
-            f"(QKV+norm, sliding_backend={gemma4_sliding_backend()}) forwards"
+            "Gemma 4: installed fused decoder-layer (norm-chain/router/MLP), attention "
+            f"(QKV+norm, sliding={gemma4_sliding_backend()}, global={gemma4_global_backend()}), "
+            f"and fused LM-head CE (enabled={_FUSED_HEAD_ENABLED}) forwards"
         )
 
 
