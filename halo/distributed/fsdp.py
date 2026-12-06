@@ -25,7 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+LAYERS_PER_UNIT_ENV = "HALO_FSDP_LAYERS_PER_UNIT"
 
 # Explicit forward prefetching overlaps unit i+1's all-gather with unit i's compute even when DeepEP's per-layer
 # host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching from firing.
@@ -224,8 +225,15 @@ def _layer_units(
     return units
 
 
+def zero2_layers_per_unit() -> int:
+    """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer groups' hooks, collectives
+    and copies per step on a host-bound small batch, and holds up to one more decoder layer's gathered weights,
+    unreduced gradients and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
+    return env_non_negative_int(LAYERS_PER_UNIT_ENV, 0) or LAYERS_PER_UNIT
+
+
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+    return 1 if reshard_after_forward else zero2_layers_per_unit()
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
