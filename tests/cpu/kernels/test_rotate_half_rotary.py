@@ -30,6 +30,20 @@ def test_the_kernel_matches_the_eager_rotary(check):
     assert probe_findings(_PROBE.format(check=check, marker=_MARKER), _MARKER) == []
 
 
+_POSITIONS_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import tests.common.rotary_reference  # the GPU's bf16 rounding in the interpreter
+from tests.common.gemma4_rotary_positions import gemma4_position_findings
+print({_MARKER!r} + "|".join(gemma4_position_findings("cpu", seq=256)))
+"""
+
+
+def test_the_kernel_matches_transformers_at_the_row_shapes_over_packed_and_permuted_positions():
+    """``tests/gpu/kernels/test_rotate_half_rotary_gemma4_positions.py`` runs the same check at 2048 positions."""
+    assert probe_findings(_POSITIONS_PROBE, _MARKER) == []
+
+
 def test_the_interpreter_rounds_like_the_gpu_under_the_probe():
     assert probe_findings(_PROBE.format(check="interpreter_cast_findings", marker=_MARKER), _MARKER) == []
 
