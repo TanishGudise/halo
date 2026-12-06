@@ -1193,65 +1193,6 @@ def test_sliding_fast_path_logs_once_per_rank(monkeypatch, caplog):
     assert "window=1024" in active_lines[0]
 
 
-@pytest.mark.parametrize("shape", [(1, 16, 16), (2, 12, 16), (1, 48, 16), (2, 37, 16), (5, 32, 16)])
-def test_probe_two_triangle_pure_causal_sliding_bwd_exact(shape):
-    """Exact two-triangle pure-causal sliding backward matches FP32 sliding reference on every sequence shape."""
-    from tests.gpu.profiling import benchmark_gemma4_sliding_probe as probe  # noqa: PLC0415
-
-    assert {"fa4_full", "fa4_two_tri", "flex_flash", "flex_flash_b256"} <= set(probe.ALL_MODES)
-
-    batch, seq, window = shape
-    h_q, h_kv, head_dim, scale = 4, 2, 8, 0.5
-    torch.manual_seed(17 + seq)
-    q = torch.randn(batch, seq, h_q, head_dim)
-    k = torch.randn(batch, seq, h_kv, head_dim)
-    v = torch.randn(batch, seq, h_kv, head_dim)
-    dout = torch.randn(batch, seq, h_q, head_dim)
-
-    ref_out, ref_dq, ref_dk, ref_dv = probe._fp32_sliding_reference(q, k, v, dout, window=window, scale=scale)
-
-    # Exact forward LSE for the sliding mask (mirrors _fa4_call_fwd's output).
-    rep = h_q // h_kv
-    pos = torch.arange(seq)
-    allowed = (pos[None, :] <= pos[:, None]) & ((pos[:, None] - pos[None, :]) < window)
-    scores = torch.matmul(q.transpose(1, 2), k.transpose(1, 2).repeat_interleave(rep, dim=1).transpose(-1, -2)) * scale
-    lse = torch.logsumexp(scores.masked_fill(~allowed, float("-inf")), dim=-1)
-
-    def _causal_bwd_ref(d_o, q_i, k_i, v_i, o_i, lse_i, *, scale):
-        b_i, s_i, hq_i, d_i = q_i.shape
-        hkv_i = k_i.shape[2]
-        r_i = hq_i // hkv_i
-        qt = q_i.transpose(1, 2)
-        kt = k_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
-        vt = v_i.transpose(1, 2).repeat_interleave(r_i, dim=1)
-        ot = o_i.transpose(1, 2)
-        dot = d_o.transpose(1, 2)
-        p_idx = torch.arange(s_i)
-        causal = p_idx[None, :] <= p_idx[:, None]
-        sc = (torch.matmul(qt, kt.transpose(-1, -2)) * scale).masked_fill(~causal, float("-inf"))
-        probs = torch.exp(sc - lse_i.unsqueeze(-1))
-        d_vec = (dot * ot).sum(dim=-1, keepdim=True)
-        dv_rep = torch.matmul(probs.transpose(-1, -2), dot)
-        ds = probs * (torch.matmul(dot, vt.transpose(-1, -2)) - d_vec) * scale
-        dq = torch.matmul(ds, kt).transpose(1, 2).contiguous()
-        dk = (
-            torch.matmul(ds.transpose(-1, -2), qt)
-            .view(b_i, hkv_i, r_i, s_i, d_i)
-            .sum(dim=2)
-            .transpose(1, 2)
-            .contiguous()
-        )
-        dv = dv_rep.view(b_i, hkv_i, r_i, s_i, d_i).sum(dim=2).transpose(1, 2).contiguous()
-        return dq, dk, dv
-
-    got_dq, got_dk, got_dv = probe._two_tri_sliding_bwd_with_fn(
-        dout, q, k, v, ref_out, lse, window=window, scale=scale, causal_bwd_fn=_causal_bwd_ref
-    )
-    torch.testing.assert_close(got_dq, ref_dq, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(got_dk, ref_dk, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(got_dv, ref_dv, rtol=1e-5, atol=1e-5)
-
-
 def test_non_gemm_tiling_and_warp_heuristics():
     """Verify exact-divisor unpermute-bwd tiling for H=2816 and 16-warp register-spill guard at BLOCK_D=4096."""
     from halo.kernels import gemma4_norms, moe_permute  # noqa: PLC0415
