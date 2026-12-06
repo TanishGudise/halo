@@ -18,7 +18,14 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
 
 _MAX_PERSISTENT_CTAS = 160
+_MIN_ROWS_PER_PERSISTENT_CTA = 32
 _MAX_FUSED_EXPERTS = 1024
+
+
+def _router_persistent_ctas(n_rows: int) -> int:
+    return max(
+        1, min(_MAX_PERSISTENT_CTAS, (n_rows + _MIN_ROWS_PER_PERSISTENT_CTA - 1) // _MIN_ROWS_PER_PERSISTENT_CTA)
+    )
 
 
 def _next_pow2(n: int) -> int:
@@ -203,7 +210,7 @@ class _FusedGemma4RouterGate(torch.autograd.Function):
         d_weights2d = d_weights.contiguous()
         d_logits = torch.empty_like(logits2d)
         e_pad = _next_pow2(num_experts)
-        num_ctas = min(n_rows, _MAX_PERSISTENT_CTAS)
+        num_ctas = _router_persistent_ctas(n_rows)
         partial_d_scale = (
             torch.empty((num_ctas, num_experts), device=logits2d.device, dtype=torch.float32)
             if need_scale_grad
