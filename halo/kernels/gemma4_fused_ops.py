@@ -26,6 +26,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.kernels.fp32_matmul import bmm_fp32
+
 try:
     import triton
     import triton.language as tl
@@ -39,16 +41,43 @@ GEMMA4_SLIDING_BACKEND_ENV = "HALO_GEMMA4_SLIDING_BACKEND"
 GEMMA4_SLIDING_BACKENDS = ("fa4_fa2", "fa2", "stock")
 _GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
 
+GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
+GEMMA4_GLOBAL_BACKENDS = ("block_mm", "stock")
+_GEMMA4_GLOBAL_DEFAULT = "block_mm"
+
+GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
+_GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 2048
+
+# Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
+_GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
+_GLOBAL_BLOCK_SCORE_BUDGET_BYTES = 1 << 30
+_GLOBAL_SAVED_BYTES_PER_SCORE = 6
+_GLOBAL_SOFTMAX_BLOCK_K = 1024
+_GLOBAL_BWD_BLOCK_K = 512
+
 _fa2_available: bool | None = None
 _fa4_available: bool | None = None
+_fa4_bwd_available: bool | None = None
 _fa4_fallback_warned = False
 _sliding_active_logged = False
+_global_active_logged = False
+_fused_head_active_logged = False
 
 _QKV_PERSISTENT_CTAS = 512
 _QKV_BWD_MIN_ROWS_PER_CTA = 64
 _QKV_FWD_ROWS = 4
+_QKV_BWD_ROWS = 4
 _REDUCE_BLOCK_D = 256
 _MAX_FUSED_HEAD_DIM = 1024
+
+
+def _qkv_bwd_rows_and_warps(block_d: int) -> tuple[int, int]:
+    """Token tile size and warp count for vectorized persistent QKV-RMSNorm backward."""
+    if block_d <= 256:
+        return _QKV_BWD_ROWS, 4
+    if block_d <= 512:
+        return _QKV_BWD_ROWS, 8
+    return 2, 8
 
 
 def _qkv_persistent_ctas(total_rows: int) -> int:
@@ -523,20 +552,23 @@ if triton is not None:
         num_ctas,
         H_Q: tl.constexpr,
         H_KV: tl.constexpr,
+        TOTAL_H: tl.constexpr,
         D: tl.constexpr,
         K_EQ_V: tl.constexpr,
         NEEDS_QW: tl.constexpr,
         NEEDS_KW: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        ROWS: tl.constexpr,
     ):
-        """Single-pass persistent backward writing directly into packed ``dqkv`` with zero-copy strided
-        reads of ``dq_out`` / ``dk_out`` / ``dv_out`` (handles transposed ``dv`` without copying)."""
+        """Vectorized persistent backward processing ``ROWS`` tokens of the same head per iteration, writing
+        directly into packed ``dqkv`` with zero-copy strided reads of ``dq_out`` / ``dk_out`` / ``dv_out``."""
         pid = tl.program_id(0).to(tl.int64)
         cols = tl.arange(0, BLOCK_D)
         col_mask = cols < D
+        row_offs = tl.arange(0, ROWS)
         inv_d = 1.0 / D
-        total_h = H_Q + H_KV if K_EQ_V else H_Q + 2 * H_KV
-        total_rows = n_tok * total_h
+        n_tok_tiles = (n_tok + ROWS - 1) // ROWS
+        total_tiles = n_tok_tiles * TOTAL_H
 
         qw = tl.load(qw_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         kw = tl.load(kw_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
@@ -545,54 +577,55 @@ if triton is not None:
         if NEEDS_KW:
             dkw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-        for idx in range(pid, total_rows, num_ctas):
-            tok = idx // total_h
-            h_global = idx - tok * total_h
-            b = tok // seq_len
-            s = tok - b * seq_len
+        for tile_idx in range(pid, total_tiles, num_ctas):
+            tok_tile = tile_idx // TOTAL_H
+            h_global = tile_idx - tok_tile * TOTAL_H
+            toks = tok_tile * ROWS + row_offs
+            tok_mask = toks < n_tok
+            mask = tok_mask[:, None] & col_mask[None, :]
+            b = toks // seq_len
+            s = toks - b * seq_len
+            row_ids = toks * TOTAL_H + h_global
+            qkv_offs = row_ids[:, None] * D + cols[None, :]
 
-            qkv_off = idx * D + cols
-            x = tl.load(qkv_ptr + qkv_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            rstd = tl.load(rstd_ptr + idx).to(tl.float32)
+            x = tl.load(qkv_ptr + qkv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.load(rstd_ptr + row_ids, mask=tok_mask, other=0.0).to(tl.float32)
 
             if h_global < H_Q:
-                dy_off = b * dq_sb + s * dq_ss + h_global * dq_sh + cols
-                dy = tl.load(dq_out_ptr + dy_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
+                dy_offs = b[:, None] * dq_sb + s[:, None] * dq_ss + h_global * dq_sh + cols[None, :]
+                dy = tl.load(dq_out_ptr + dy_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if NEEDS_QW:
-                    dqw_acc += dy * (x * rstd)
-                g = dy * qw
+                    dqw_acc += tl.sum(dy * (x * rstd[:, None]), axis=0)
+                g = dy * qw[None, :]
             elif h_global < H_Q + H_KV:
                 kh = h_global - H_Q
-                dk_off = b * dk_sb + s * dk_ss + kh * dk_sh + cols
-                dy_k = tl.load(dk_out_ptr + dk_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
+                dk_offs = b[:, None] * dk_sb + s[:, None] * dk_ss + kh * dk_sh + cols[None, :]
+                dy_k = tl.load(dk_out_ptr + dk_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
                     tl.float32
                 )
                 if NEEDS_KW:
-                    dkw_acc += dy_k * (x * rstd)
-                g = dy_k * kw
+                    dkw_acc += tl.sum(dy_k * (x * rstd[:, None]), axis=0)
+                g = dy_k * kw[None, :]
                 if K_EQ_V:
-                    dv_off = b * dv_sb + s * dv_ss + kh * dv_sh + cols
-                    dy_v = tl.load(dv_out_ptr + dv_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
+                    dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + kh * dv_sh + cols[None, :]
+                    dy_v = tl.load(dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
                         tl.float32
                     )
                     g = g + dy_v
             else:
                 vh = h_global - (H_Q + H_KV)
-                dv_off = b * dv_sb + s * dv_ss + vh * dv_sh + cols
-                g = tl.load(dv_out_ptr + dv_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
+                dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + vh * dv_sh + cols[None, :]
+                g = tl.load(dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
-            c = tl.sum(g * x, axis=0) * inv_d
-            dx = rstd * (g - x * (rstd * rstd * c))
-            tl.store(dqkv_ptr + qkv_off, dx, mask=col_mask)
+            c = tl.sum(g * x, axis=1) * inv_d
+            dx = rstd[:, None] * (g - x * (rstd[:, None] * rstd[:, None] * c[:, None]))
+            tl.store(dqkv_ptr + qkv_offs, dx, mask=mask)
 
+        pid_off = pid.to(tl.int64) * D + cols
         if NEEDS_QW:
-            tl.store(partial_dqw_ptr + pid * D + cols, dqw_acc, mask=col_mask)
+            tl.store(partial_dqw_ptr + pid_off, dqw_acc, mask=col_mask)
         if NEEDS_KW:
-            tl.store(partial_dkw_ptr + pid * D + cols, dkw_acc, mask=col_mask)
+            tl.store(partial_dkw_ptr + pid_off, dkw_acc, mask=col_mask)
 
     @triton.jit
     def _reduce_qkv_dw_kernel(partial_ptr, out_ptr, num_ctas, D: tl.constexpr, BLOCK_D: tl.constexpr):
@@ -602,6 +635,93 @@ if triton is not None:
         for cta in range(0, num_ctas):
             acc += tl.load(partial_ptr + cta * D + cols, mask=col_mask, other=0.0)
         tl.store(out_ptr + cols, acc, mask=col_mask)
+
+    @triton.jit(do_not_specialize=["kv_len", "q_start", "ql", "scale"])
+    def _global_attn_fwd_softmax_kernel(
+        scores_ptr,
+        probs_ptr,
+        lse_ptr,
+        kv_len,
+        q_start,
+        ql,
+        scale,
+        G: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused causal mask + scale + online fp32 logsumexp + bf16/fp16 probs write for one query row."""
+        row = tl.program_id(0).to(tl.int64)
+        ql_g = ql * G
+        local_row = row % ql_g
+        q_pos = q_start + (local_row // G)
+        row_off = row * kv_len
+
+        m_max = -float("inf")
+        l_sum = 0.0
+        for k0 in range(0, q_pos + 1, BLOCK_K):
+            offs = k0 + tl.arange(0, BLOCK_K)
+            valid = offs <= q_pos
+            s = tl.load(scores_ptr + row_off + offs, mask=valid, other=-float("inf")).to(tl.float32) * scale
+            tile_max = tl.max(s, axis=0)
+            new_max = tl.maximum(m_max, tile_max)
+            l_sum = l_sum * tl.exp(m_max - new_max) + tl.sum(tl.where(valid, tl.exp(s - new_max), 0.0), axis=0)
+            m_max = new_max
+
+        lse = m_max + tl.log(l_sum)
+        tl.store(lse_ptr + row, lse)
+
+        zeros = tl.zeros((BLOCK_K,), dtype=tl.float32)
+        for k0 in range(0, kv_len, BLOCK_K):
+            offs = k0 + tl.arange(0, BLOCK_K)
+            in_kv = offs < kv_len
+            if k0 <= q_pos:
+                valid = offs <= q_pos
+                s = tl.load(scores_ptr + row_off + offs, mask=valid, other=-float("inf")).to(tl.float32) * scale
+                p = tl.where(valid, tl.exp(s - lse), 0.0)
+            else:
+                p = zeros
+            tl.store(probs_ptr + row_off + offs, p, mask=in_kv)
+
+    @triton.jit(do_not_specialize=["kv_len", "q_start", "ql", "scale"])
+    def _global_attn_bwd_p_ds_kernel(
+        scores_ptr,
+        dp_ptr,
+        lse_ptr,
+        delta_ptr,
+        p_ptr,
+        ds_ptr,
+        kv_len,
+        q_start,
+        ql,
+        scale,
+        G: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused single-pass ``P = exp(S*scale - LSE)`` and ``dS = P * (dP - D) * scale`` (bf16/fp16)."""
+        row = tl.program_id(0).to(tl.int64)
+        k0 = tl.program_id(1).to(tl.int64) * BLOCK_K
+        ql_g = ql * G
+        local_row = row % ql_g
+        q_pos = q_start + (local_row // G)
+        offs = k0 + tl.arange(0, BLOCK_K)
+        in_kv = offs < kv_len
+        base = row * kv_len + offs
+
+        if k0 > q_pos:
+            zeros = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            tl.store(p_ptr + base, zeros, mask=in_kv)
+            tl.store(ds_ptr + base, zeros, mask=in_kv)
+        else:
+            valid = offs <= q_pos
+            lse = tl.load(lse_ptr + row).to(tl.float32)
+            delta = tl.load(delta_ptr + row).to(tl.float32)
+            s = tl.load(scores_ptr + base, mask=valid, other=-float("inf"), eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dp = tl.load(dp_ptr + base, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            p = tl.where(valid, tl.exp(s * scale - lse), 0.0)
+            ds = p * (dp - delta) * scale
+            tl.store(p_ptr + base, p, mask=in_kv)
+            tl.store(ds_ptr + base, ds, mask=in_kv)
 
 
 def _as_4d_last_contig(t: torch.Tensor, batch: int, seq: int, heads: int, head_dim: int) -> torch.Tensor:
@@ -709,8 +829,10 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
 
         dqkv = torch.empty_like(qkv_c)
         total_rows = n_tok * total_h
-        num_ctas = _qkv_persistent_ctas(total_rows)
         block_d = _next_pow2(head_dim)
+        bwd_rows, bwd_warps = _qkv_bwd_rows_and_warps(block_d)
+        total_tiles = triton.cdiv(n_tok, bwd_rows) * total_h
+        num_ctas = max(1, min(_qkv_persistent_ctas(total_rows), total_tiles))
 
         partial_dqw = (
             torch.empty((num_ctas, head_dim), device=qkv_c.device, dtype=torch.float32) if needs_qw else q_w_c
@@ -744,12 +866,14 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
             num_ctas,
             H_Q=h_q,
             H_KV=h_kv,
+            TOTAL_H=total_h,
             D=head_dim,
             K_EQ_V=k_eq_v,
             NEEDS_QW=needs_qw,
             NEEDS_KW=needs_kw,
             BLOCK_D=block_d,
-            num_warps=_num_warps_for_head_dim(block_d),
+            ROWS=bwd_rows,
+            num_warps=bwd_warps,
         )
 
         dqw = dkw = None
@@ -777,6 +901,30 @@ def gemma4_sliding_backend() -> str:
     return raw
 
 
+def gemma4_global_backend() -> str:
+    """Resolved ``HALO_GEMMA4_GLOBAL_BACKEND`` (``block_mm`` or ``stock``); default ``block_mm``."""
+    raw = os.environ.get(GEMMA4_GLOBAL_BACKEND_ENV, "").strip().lower()
+    if not raw:
+        return _GEMMA4_GLOBAL_DEFAULT
+    if raw not in GEMMA4_GLOBAL_BACKENDS:
+        raise ValueError(f"{GEMMA4_GLOBAL_BACKEND_ENV}={raw!r} is not one of {GEMMA4_GLOBAL_BACKENDS}")
+    return raw
+
+
+def gemma4_flce_chunk_tokens() -> int:
+    """Target supervised-token chunk size for Gemma 4's fused LM-head CE (default ``2048``, <=1.07 GiB logits)."""
+    raw = os.environ.get(GEMMA4_FLCE_CHUNK_TOKENS_ENV, "").strip()
+    if not raw:
+        return _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{GEMMA4_FLCE_CHUNK_TOKENS_ENV}={raw!r} must be a positive integer") from exc
+    if val < 1:
+        raise ValueError(f"{GEMMA4_FLCE_CHUNK_TOKENS_ENV}={val} must be >= 1")
+    return val
+
+
 def _has_fa2() -> bool:
     global _fa2_available
     if _fa2_available is None:
@@ -802,8 +950,20 @@ def _has_fa4() -> bool:
     return _fa4_available
 
 
+def _has_fa4_bwd() -> bool:
+    global _fa4_bwd_available
+    if _fa4_bwd_available is None:
+        try:
+            from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
+
+            _fa4_bwd_available = getattr(cute_iface, "_flash_attn_bwd", None) is not None
+        except Exception:
+            _fa4_bwd_available = False
+    return _fa4_bwd_available
+
+
 def _align_lse_for_fa2(lse: torch.Tensor, batch: int, seq: int, heads: int) -> torch.Tensor:
-    """Ensure ``softmax_lse`` is contiguous fp32 ``[B, H, S]`` as required by ``flash_attn::_flash_attn_backward``."""
+    """Ensure ``softmax_lse`` is contiguous fp32 ``[B, H, S]`` as required by FA2 and FA4 backward."""
     lse_f = lse.float()
     if lse_f.ndim == 3 and lse_f.shape == (batch, seq, heads) and seq != heads:
         lse_f = lse_f.transpose(1, 2)
@@ -813,25 +973,70 @@ def _align_lse_for_fa2(lse: torch.Tensor, batch: int, seq: int, heads: int) -> t
 def _fa4_sliding_fwd(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, window: int, scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run FA4 CuTe SM100 forward on ``[B, S, H, D]`` and return ``(out, lse_bhs)``."""
+    """Run FA4 CuTe SM100 forward on ``[B, S, H, D]`` and return ``(out, lse_bhs)``.
+
+    When ``S <= window``, the sliding window is mathematically identical to pure causal attention, so
+    ``window_size`` is omitted to take FA4's pure-causal SM100 2-CTA kernel.
+    """
     from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
 
     fn = getattr(cute_iface, "_flash_attn_fwd", None) or cute_iface.flash_attn_func
     sig = inspect.signature(fn)
-    kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True, "window_size": (window - 1, 0)}
+    pure_causal = q.shape[1] <= window
+    kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
+    if not pure_causal:
+        if "window_size" in sig.parameters:
+            kwargs["window_size"] = (window - 1, 0)
+        elif "window_size_left" in sig.parameters:
+            kwargs["window_size_left"] = window - 1
+            kwargs["window_size_right"] = 0
     if "return_lse" in sig.parameters:
         kwargs["return_lse"] = True
     elif "return_softmax_lse" in sig.parameters:
         kwargs["return_softmax_lse"] = True
-    if "window_size" not in sig.parameters and "window_size_left" in sig.parameters:
-        kwargs.pop("window_size")
-        kwargs["window_size_left"] = window - 1
-        kwargs["window_size_right"] = 0
     res = fn(q, k, v, **kwargs)
     if not isinstance(res, tuple) or len(res) < 2:
         raise RuntimeError("FA4 forward did not return (out, softmax_lse)")
     out, lse = res[0], res[1]
     return out, _align_lse_for_fa2(lse, q.shape[0], q.shape[1], q.shape[2])
+
+
+def _fa4_causal_bwd(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    scale: float,
+    deterministic: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run FA4 CuTe native SM100 2-CTA pure-causal backward (valid whenever ``S <= window``)."""
+    from flash_attn.cute import interface as cute_iface  # noqa: PLC0415
+
+    bwd_fn = cute_iface._flash_attn_bwd
+    sig = inspect.signature(bwd_fn)
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    dout_c = dout.contiguous()
+    lse_c = _align_lse_for_fa2(lse_bhs, q.shape[0], q.shape[1], q.shape[2])
+
+    kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
+    if "dq" in sig.parameters:
+        kwargs["dq"] = dq
+    if "dk" in sig.parameters:
+        kwargs["dk"] = dk
+    if "dv" in sig.parameters:
+        kwargs["dv"] = dv
+    if "deterministic" in sig.parameters:
+        kwargs["deterministic"] = bool(deterministic)
+
+    res = bwd_fn(q, k, v, out, dout_c, lse_c, **kwargs)
+    if isinstance(res, tuple) and len(res) >= 3 and all(isinstance(t, torch.Tensor) for t in res[:3]):
+        return res[0], res[1], res[2]
+    return dq, dk, dv
 
 
 def _fa2_sliding_bwd(
@@ -923,27 +1128,42 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         qc, kc, vc, out, lse_bhs = ctx.saved_tensors
-        dq, dk, dv = _fa2_sliding_bwd(
-            grad_out,
-            qc,
-            kc,
-            vc,
-            out,
-            lse_bhs,
-            window=ctx.window,
-            scale=ctx.scale,
-            deterministic=ctx.deterministic,
-        )
+        # When S <= window, causal sliding attention is mathematically identical to pure causal attention,
+        # so FA4's native SM100 2-CTA backward runs directly (zero local-window assert, zero FA2 fallback).
+        if qc.shape[1] <= ctx.window and _has_fa4_bwd():
+            dq, dk, dv = _fa4_causal_bwd(
+                grad_out,
+                qc,
+                kc,
+                vc,
+                out,
+                lse_bhs,
+                scale=ctx.scale,
+                deterministic=ctx.deterministic,
+            )
+        else:
+            dq, dk, dv = _fa2_sliding_bwd(
+                grad_out,
+                qc,
+                kc,
+                vc,
+                out,
+                lse_bhs,
+                window=ctx.window,
+                scale=ctx.scale,
+                deterministic=ctx.deterministic,
+            )
         return dq, dk, dv, None, None, None
 
 
-def _log_sliding_active_once(backend: str, q: torch.Tensor, k: torch.Tensor, window: int) -> None:
+def _log_sliding_active_once(backend: str, q: torch.Tensor, k: torch.Tensor, window: int, bwd_mode: str = "") -> None:
     """Emit a single per-rank INFO line the first time the Gemma 4 sliding fast path executes."""
     global _sliding_active_logged
     if not _sliding_active_logged:
         _sliding_active_logged = True
+        extra = f" bwd={bwd_mode}" if bwd_mode else ""
         logger.info(
-            f"[gemma4] sliding fast path active: backend={backend} "
+            f"[gemma4] sliding fast path active: backend={backend}{extra} "
             f"q={tuple(q.shape)} kv={tuple(k.shape)} window={int(window)} dtype={q.dtype}"
         )
 
@@ -959,15 +1179,20 @@ def gemma4_sliding_attention(
 ) -> torch.Tensor | None:
     """Causal sliding-window attention on native ``[B, S, H, D]`` tensors via ``fa4_fa2`` or ``fa2``.
 
-    Returns ``None`` when ``HALO_GEMMA4_SLIDING_BACKEND=stock`` or when FlashAttention is unavailable.
+    When ``S <= window``, ``fa4_fa2`` automatically dispatches both forward and backward to FA4's native
+    SM100 2-CTA pure-causal kernel. Returns ``None`` when ``HALO_GEMMA4_SLIDING_BACKEND=stock`` or when
+    FlashAttention is unavailable.
     """
     global _fa4_fallback_warned
     backend = gemma4_sliding_backend()
     if backend == "stock":
         return None
     if backend == "fa4_fa2":
-        if _has_fa4() and _has_fa2():
-            _log_sliding_active_once("fa4_fa2", q, k, window)
+        pure_causal_bwd = q.shape[1] <= int(window) and _has_fa4_bwd()
+        if _has_fa4() and (pure_causal_bwd or _has_fa2()):
+            _log_sliding_active_once(
+                "fa4_fa2", q, k, window, bwd_mode="fa4_causal" if pure_causal_bwd else "fa2_sliding"
+            )
             return _FA4FwdFA2BwdSliding.apply(q, k, v, int(window), float(scale), bool(deterministic))
         if not _fa4_fallback_warned:
             _fa4_fallback_warned = True
@@ -991,6 +1216,306 @@ def gemma4_sliding_attention(
             deterministic=bool(deterministic),
         )
     return None
+
+
+def _global_block_q(bk: int, group: int, seq: int, budget_bytes: int = _GLOBAL_BLOCK_SCORE_BUDGET_BYTES) -> int:
+    """Choose a power-of-2 query block size ``BQ`` in ``[128, 2048]`` capping chunk fp32 scores to ``budget_bytes``."""
+    denom = max(1, bk * group * seq * 4)
+    raw = max(128, budget_bytes // denom)
+    # Round down to power of 2 in [128, 2048], then cap at seq.
+    bq = 1 << (raw.bit_length() - 1)
+    bq = max(128, min(2048, bq))
+    return min(seq, bq)
+
+
+def _global_attn_exceeds_matmul_budget(batch: int, heads: int, seq: int) -> bool:
+    """True when ``sdpa_flex_sliding``'s 2 GiB full-square matmul budget is exceeded (e.g., 2048x8, 4096x5, 8192x2, 16384x1)."""
+    return batch * heads * seq * seq * _GLOBAL_SAVED_BYTES_PER_SCORE > _GLOBAL_MATMUL_BUDGET_BYTES
+
+
+class _CausalBlockGlobalAttn(torch.autograd.Function):
+    """Causal query-blocked Tensor-Core attention for wide-head (``D=512``) GQA layers with ``O(B*H*S)`` saved state.
+
+    Skips the upper causal triangle (25-47% fewer GEMM FLOPs than full-square matmul), avoids 8x KV repetition by
+    folding GQA query groups onto the M axis, keeps transient fp32 scores within ``<= 1 GiB``, and fuses forward
+    causal softmax and backward ``(P, dS)`` recomputation into single-pass Triton kernels on CUDA.
+    """
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+        batch, seq, h_q, head_dim = q.shape
+        h_kv = k.shape[2]
+        group = h_q // h_kv
+        bk = batch * h_kv
+        bq = _global_block_q(bk, group, seq)
+        use_triton = q.is_cuda and triton is not None
+
+        # Layout: q_bk [BK, S, G, D] so any slice q_bk[:, q0:q1].view(BK, ql*G, D) is zero-copy bmm-ready.
+        q_bk = (
+            q.view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        k_bk = k.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
+        v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
+
+        out_bk = torch.empty_like(q_bk)
+        lse = torch.empty((bk, seq, group), device=q.device, dtype=torch.float32)
+
+        for q0 in range(0, seq, bq):
+            q1 = min(q0 + bq, seq)
+            ql = q1 - q0
+            q_c = q_bk[:, q0:q1].view(bk, ql * group, head_dim)
+            k_s = k_bk[:, :q1, :]
+            v_s = v_bk[:, :q1, :]
+
+            scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+            if use_triton:
+                probs = torch.empty(scores.shape, device=q.device, dtype=q.dtype)
+                lse_c = torch.empty((bk, ql, group), device=q.device, dtype=torch.float32)
+                n_rows = bk * ql * group
+                _global_attn_fwd_softmax_kernel[(n_rows,)](
+                    scores,
+                    probs,
+                    lse_c,
+                    q1,
+                    q0,
+                    ql,
+                    float(scale),
+                    G=group,
+                    BLOCK_K=_GLOBAL_SOFTMAX_BLOCK_K,
+                    num_warps=8,
+                )
+                lse[:, q0:q1, :] = lse_c
+            else:
+                if scale != 1.0:
+                    scores = scores * scale
+                s4 = scores.view(bk, ql, group, q1)
+                q_pos = torch.arange(q0, q1, device=q.device)[:, None]
+                k_pos = torch.arange(q1, device=q.device)[None, :]
+                s4 = s4.masked_fill((k_pos > q_pos)[None, :, None, :], float("-inf"))
+                lse_c = torch.logsumexp(s4, dim=-1)
+                lse[:, q0:q1, :] = lse_c
+                probs = torch.exp(s4 - lse_c.unsqueeze(-1)).to(q.dtype).view(bk, ql * group, q1)
+
+            torch.bmm(probs, v_s, out=out_bk[:, q0:q1].view(bk, ql * group, head_dim))
+
+        ctx.save_for_backward(q_bk, k_bk, v_bk, out_bk, lse)
+        ctx.meta = (batch, seq, h_q, h_kv, group, head_dim, bq, float(scale))
+        return out_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q_bk, k_bk, v_bk, out_bk, lse = ctx.saved_tensors
+        batch, seq, h_q, h_kv, group, head_dim, bq, scale = ctx.meta
+        bk = batch * h_kv
+        needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
+        use_triton = q_bk.is_cuda and triton is not None
+
+        do_bk = (
+            grad_out.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        delta = (do_bk.float() * out_bk.float()).sum(dim=-1)  # [BK, S, G] fp32
+
+        dq_bk = torch.empty_like(q_bk) if needs_q else None
+        dk_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None
+        dv_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_v else None
+
+        for q0 in range(0, seq, bq):
+            q1 = min(q0 + bq, seq)
+            ql = q1 - q0
+            q_c = q_bk[:, q0:q1].view(bk, ql * group, head_dim)
+            do_c = do_bk[:, q0:q1].view(bk, ql * group, head_dim)
+            k_s = k_bk[:, :q1, :]
+            v_s = v_bk[:, :q1, :]
+
+            scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+            dp = bmm_fp32(do_c, v_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+
+            if use_triton:
+                p_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
+                ds_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
+                lse_c = lse[:, q0:q1, :].contiguous()
+                delta_c = delta[:, q0:q1, :].contiguous()
+                n_rows = bk * ql * group
+                _global_attn_bwd_p_ds_kernel[(n_rows, triton.cdiv(q1, _GLOBAL_BWD_BLOCK_K))](
+                    scores,
+                    dp,
+                    lse_c,
+                    delta_c,
+                    p_bf16,
+                    ds_bf16,
+                    q1,
+                    q0,
+                    ql,
+                    scale,
+                    G=group,
+                    BLOCK_K=_GLOBAL_BWD_BLOCK_K,
+                    num_warps=4,
+                )
+            else:
+                s4 = scores.view(bk, ql, group, q1)
+                dp4 = dp.view(bk, ql, group, q1)
+                q_pos = torch.arange(q0, q1, device=q_bk.device)[:, None]
+                k_pos = torch.arange(q1, device=q_bk.device)[None, :]
+                valid = (k_pos <= q_pos)[None, :, None, :]
+                p4 = torch.where(valid, torch.exp(s4 * scale - lse[:, q0:q1, :].unsqueeze(-1)), 0.0)
+                ds4 = p4 * (dp4 - delta[:, q0:q1, :].unsqueeze(-1)) * scale
+                p_bf16 = p4.to(q_bk.dtype).view(bk, ql * group, q1)
+                ds_bf16 = ds4.to(q_bk.dtype).view(bk, ql * group, q1)
+
+            if dq_bk is not None:
+                torch.bmm(ds_bf16, k_s, out=dq_bk[:, q0:q1].view(bk, ql * group, head_dim))
+            if dk_f32 is not None:
+                bmm_fp32(ds_bf16.transpose(1, 2), q_c, out=dk_f32[:, :q1, :])
+            if dv_f32 is not None:
+                bmm_fp32(p_bf16.transpose(1, 2), do_c, out=dv_f32[:, :q1, :])
+
+        dq = (
+            dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+            if dq_bk is not None
+            else None
+        )
+        dk = (
+            dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
+            if dk_f32 is not None
+            else None
+        )
+        dv = (
+            dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
+            if dv_f32 is not None
+            else None
+        )
+        return dq, dk, dv, None
+
+
+def _log_global_active_once(q: torch.Tensor, k: torch.Tensor, bq: int) -> None:
+    """Emit a single per-rank INFO line the first time Gemma 4's causal-block global attention runs."""
+    global _global_active_logged
+    if not _global_active_logged:
+        _global_active_logged = True
+        logger.info(
+            f"[gemma4] global fast path active: backend=block_mm "
+            f"q={tuple(q.shape)} kv={tuple(k.shape)} bq={bq} dtype={q.dtype}"
+        )
+
+
+def gemma4_global_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    scale: float,
+    force: bool = False,
+) -> torch.Tensor | None:
+    """Pure-causal query-blocked Tensor-Core attention on ``[B, S, H, D]`` for Gemma 4 ``D=512`` global layers.
+
+    Activates when ``HALO_GEMMA4_GLOBAL_BACKEND=block_mm`` and the layer exceeds ``sdpa_flex_sliding``'s
+    2 GiB full-square matmul budget (where stock falls back to mem-efficient SDPA), or when ``force=True``.
+    Returns ``None`` to fall through to ``sdpa_flex_sliding``.
+    """
+    if gemma4_global_backend() == "stock":
+        return None
+    batch, seq, h_q, _ = q.shape
+    h_kv = k.shape[2]
+    if h_q % h_kv != 0 or seq == 0:
+        return None
+    if not force and not _global_attn_exceeds_matmul_budget(batch, h_q, seq):
+        return None
+    bq = _global_block_q(batch * h_kv, h_q // h_kv, seq)
+    _log_global_active_once(q, k, bq)
+    return _CausalBlockGlobalAttn.apply(q, k, v, float(scale))
+
+
+def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: int, target_chunk: int) -> int:
+    """Compute Liger's ``chunk_mem_const`` so ``fused_linear_cross_entropy`` targets ``min(n_tokens, target_chunk)``."""
+    if n_tokens <= 0 or hidden_size <= 0 or vocab_size <= 0:
+        return 1
+    target = max(1, min(n_tokens, target_chunk))
+    desired_chunks = (n_tokens + target - 1) // target
+    return max(1, (vocab_size + hidden_size * desired_chunks - 1) // (hidden_size * desired_chunks))
+
+
+def _log_fused_head_active_once(n_total: int, n_valid: int, vocab: int, chunk_mem_const: int) -> None:
+    global _fused_head_active_logged
+    if not _fused_head_active_logged:
+        _fused_head_active_logged = True
+        logger.info(
+            f"[gemma4] fused LM-head CE active: valid={n_valid}/{n_total} vocab={vocab} "
+            f"chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()}"
+        )
+
+
+def fused_gemma4_lm_head_ce(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    softcap: float | None = None,
+    ignore_index: int = -100,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    return_token_accuracy: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused LM-head + softcap + CE with supervised-token compaction and tuned Liger ``chunk_mem_const``.
+
+    Compacts out ``ignore_index`` positions (exact 0 loss and 0 gradient) before invoking Liger FLCE so
+    ``train_on_completions_only`` skips ~50% of ``[BT, H] @ [H, V]`` GEMM FLOPs and avoids materializing
+    ``[B, S, 262144]`` logits / softcap / fp32 buffers (~51-64 GiB VRAM at 16k-20k tokens).
+    """
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
+    from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result  # noqa: PLC0415
+
+    hidden_size = lm_head_weight.shape[-1]
+    vocab_size = lm_head_weight.shape[0]
+    if shift_labels is None:
+        assert labels is not None
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+    shift_flat = shift_labels.reshape(-1).to(hidden_states.device)
+    h_flat = hidden_states.reshape(-1, hidden_size)
+    if h_flat.dtype != lm_head_weight.dtype:
+        h_flat = h_flat.to(lm_head_weight.dtype)
+
+    valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
+    n_total = shift_flat.numel()
+    n_valid = valid_idx.numel()
+    if n_valid == 0:
+        # Keep autograd / FSDP2 parameter dependency live on both hidden_states and lm_head_weight.
+        loss = (h_flat[:1, :1].float().sum() * 0.0) + (lm_head_weight[:1, :1].float().sum() * 0.0)
+        acc = torch.zeros((), device=hidden_states.device, dtype=torch.float32) if return_token_accuracy else None
+        return loss, acc
+
+    if n_valid == n_total:
+        h_valid = h_flat.contiguous()
+        t_valid = shift_flat.contiguous()
+    else:
+        h_valid = h_flat.index_select(0, valid_idx)
+        t_valid = shift_flat.index_select(0, valid_idx)
+
+    chunk_mem_const = _gemma4_flce_chunk_mem_const(n_valid, hidden_size, vocab_size, gemma4_flce_chunk_tokens())
+    _log_fused_head_active_once(n_total, n_valid, vocab_size, chunk_mem_const)
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    result = liger_fused_linear_cross_entropy(
+        h_valid,
+        lm_head_weight,
+        t_valid,
+        ignore_index=ignore_index,
+        reduction=reduction,
+        softcap=softcap,
+        accum_dtype=torch.float32,
+        return_token_accuracy=bool(return_token_accuracy),
+        chunk_mem_const=chunk_mem_const,
+    )
+    loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.to(loss.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+        loss = loss / denom
+    return loss, token_accuracy
 
 
 def fused_qkv_rms_norm(
