@@ -1,7 +1,9 @@
 """Rotate-half rotary on one tensor, ``x * cos + rotate_half(x) * sin`` with ``cos``/``sin`` broadcast over the heads,
 as one Triton launch forward and one backward. Each product and the sum round to the input dtype where transformers'
-eager expression rounds them, so a bf16 or fp16 call is bit for bit the eager one, forward and backward; fp32 and fp64
-may differ in the last bit where the compiler contracts a product into the sum.
+eager expression rounds them, so a bf16 or fp16 call is bit for bit the eager one, forward and backward. That holds
+only with FMA contraction off (:data:`COMPILE_OPTIONS`): LLVM narrows each fp32 product rounded to bf16 into a native
+bf16 multiply, and with fusion on the backend contracts it into the sum as ``fma.rn.bf16``, dropping the product's
+rounding (on B300 that moved 11-23% of the elements off eager).
 
 It serves Gemma 4's single-tensor ``apply_rotary_pos_emb``, which Liger's ``(q, k, cos, sin)`` kernel cannot take
 (upstream Liger leaves Gemma 4's rotary eager for that reason). Proportional rotary needs nothing of its own: its
@@ -27,6 +29,8 @@ _FUSED_ROTARY_ENABLED = env_flag("HALO_FUSED_ROTARY", True)
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
 # Elements of one half-head tile a program holds per operand.
 _TILE_ELEMENTS = 2048
+# Compile options of every launch: no product contracted into the sum, as eager rounds it before adding.
+COMPILE_OPTIONS = {"enable_fp_fusion": False}
 
 
 @triton.jit
@@ -128,6 +132,7 @@ def _launch(src: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_d
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         num_warps=4,
+        **COMPILE_OPTIONS,
     )
     return out
 
