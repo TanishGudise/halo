@@ -1,10 +1,4 @@
-"""Gemma 4 decoder-layer norm-chain, router-gate, dense MLP, QKV+norm, and RMSNorm fusions.
-
-Installed through :func:`apply_gemma4_patches` (class-level decoder layer and attention forwards) and
-:func:`apply_gemma4_model_policies` (post-Liger instance binding on ``Gemma4RMSNorm`` so every norm, including
-``input_layernorm`` and fallback Q/K/V norms, runs the single-pass Triton kernel without touching
-``halo/model_loading/liger`` or ``sdpa_flex_sliding.py`` or ``rotate_half_rotary.py``).
-"""
+"""Gemma 4 decoder-layer norm-chain, router-gate, dense MLP, QKV+norm, attention, fused LM-head, and RMSNorm patches."""
 
 from __future__ import annotations
 
@@ -956,6 +950,7 @@ def _conditional_gen_forward(upstream):
             out["token_accuracy"] = token_accuracy
         return out
 
+    forward._halo_gemma4_fused_head = True
     return forward
 
 
@@ -1002,11 +997,20 @@ def apply_gemma4_patches() -> None:
 
 
 def apply_gemma4_model_policies(model: nn.Module, model_config) -> int:
-    """Bind the single-pass Triton RMSNorm forward onto every ``Gemma4RMSNorm`` module (post-Liger).
-
-    Uses ``functools.partial`` so patched modules survive ``torch.save``/``torch.load``. Returns the count bound.
-    """
-    if not _FUSED_RMS_NORM_ENABLED or not model_type_matches(model_config, "gemma4"):
+    """Post-Liger Gemma 4 policies: bind single-pass Triton RMSNorm and re-wrap ``Gemma4ForConditionalGeneration``
+    after Liger's FLCE applier so supervised-token compaction + tuned ``chunk_mem_const`` stay active."""
+    if not model_type_matches(model_config, "gemma4"):
+        return 0
+    if _FUSED_HEAD_ENABLED and hasattr(gemma4_modeling, "Gemma4ForConditionalGeneration"):
+        cls = gemma4_modeling.Gemma4ForConditionalGeneration
+        if not getattr(cls.forward, "_halo_gemma4_fused_head", False):
+            patch_layer_forward(cls, _conditional_gen_forward(cls.forward))
+            if is_global_main_process():
+                logger.info(
+                    "Gemma 4: installed post-Liger compacted fused LM-head CE forward on "
+                    "Gemma4ForConditionalGeneration"
+                )
+    if not _FUSED_RMS_NORM_ENABLED:
         return 0
     bound = 0
     for module in model.modules():

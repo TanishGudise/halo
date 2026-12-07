@@ -1,19 +1,5 @@
-"""Fused Gemma 4 dense MLP, QKV/QK projection, strided QKV-RMSNorm, and EP side-stream overlap ops.
-
-Designed for zero conflict with ``halo/model_loading/liger/*``, ``sdpa_flex_sliding.py``, and
-``rotate_half_rotary.py``:
-
-1. ``fused_gate_up_linear`` / ``fused_gemma4_mlp``: combines ``gate_proj`` + ``up_proj`` into one
-   cuBLAS GEMM (zero extra weight VRAM saved for backward), feeds packed tanh-GeGLU in place, and
-   eliminates the ``dx_gate + dx_up`` HBM add pass (276 MB/layer = 8.3 GB/step at 16k).
-2. ``fused_qkv_linear`` + ``fused_qkv_rms_norm``: combines ``q_proj`` + ``k_proj`` (+ ``v_proj`` on
-   sliding layers) into one GEMM and runs a single strided Triton RMSNorm pass for Q/K/V directly
-   off the packed QKV buffer (with shared ``rstd`` when ``k_eq_v=True`` on global layers, and
-   zero-copy strided ``dv`` reads in backward).
-3. ``enter_mlp_overlap_stream`` / ``exit_mlp_overlap_stream``: autograd-safe stream handoff so
-   Gemma 4's parallel dense MLP runs concurrently with ``EPGemma4MoELayer``'s DeepEP all-to-all
-   dispatch/combine in both forward and backward without racing FSDP2's post-backward hooks.
-"""
+"""Fused Gemma 4 dense MLP, QKV/QK projection, strided QKV-RMSNorm, sliding/global attention fast paths,
+fused LM-head cross-entropy, and EP side-stream overlap ops."""
 
 from __future__ import annotations
 
@@ -26,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_flag
+from halo.env import env_str
 from halo.kernels.fp32_matmul import bmm_fp32
 
 try:
@@ -42,6 +28,7 @@ GEMMA4_SLIDING_BACKEND_ENV = "HALO_GEMMA4_SLIDING_BACKEND"
 GEMMA4_SLIDING_BACKENDS = ("fa4_fa2", "fa2", "stock")
 _GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
 GEMMA4_FA4_CAUSAL_BWD_ENV = "HALO_GEMMA4_FA4_CAUSAL_BWD"
+_GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS = 8192
 
 GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
 GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "stock")
@@ -49,7 +36,7 @@ _GEMMA4_GLOBAL_DEFAULT = "block_mm"
 _GLOBAL_BLOCK_MM_MAX_SEQ = 4096
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
-_GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 2048
+_GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
 
 # Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
 _GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
@@ -975,9 +962,33 @@ def _align_lse_for_fa2(lse: torch.Tensor, batch: int, seq: int, heads: int) -> t
     return lse_f.contiguous()
 
 
-def gemma4_fa4_causal_bwd_enabled() -> bool:
-    """Opt-in FA4 CuTeDSL pure-causal backward when ``S <= window`` (default off to avoid CuTeDSL JIT/host overhead)."""
-    return env_flag(GEMMA4_FA4_CAUSAL_BWD_ENV, False)
+def gemma4_fa4_causal_bwd_mode() -> str:
+    """FA4 pure-causal backward mode when ``S <= window``: ``auto`` (default: ``B*S >= 8192``), ``on``, or ``off``."""
+    raw = (env_str(GEMMA4_FA4_CAUSAL_BWD_ENV) or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("1", "true", "yes", "on"):
+        return "on"
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    logger.warning(f"Ignoring invalid {GEMMA4_FA4_CAUSAL_BWD_ENV}={raw!r}; using 'auto'.")
+    return "auto"
+
+
+def gemma4_use_fa4_causal_bwd(batch: int, seq: int, window: int, deterministic: bool = False) -> bool:
+    """Whether ``fa4_fa2`` dispatches ``S <= window`` backward to FA4's SM100 2-CTA pure-causal kernel.
+
+    Under ``auto`` (default), enables FA4 causal backward on high-token batches (e.g. ``1024x16``, where FA4 bwd saves
+    ~27 ms/step) while keeping host-bound small batches (e.g. ``1024x1``) on C++ FA2 backward without CuTeDSL overhead.
+    """
+    if deterministic or seq > window or not _has_fa4_bwd():
+        return False
+    mode = gemma4_fa4_causal_bwd_mode()
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return int(batch) * int(seq) >= _GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS
 
 
 def _fa4_sliding_fwd(
@@ -1132,9 +1143,7 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
         deterministic: bool,
     ) -> torch.Tensor:
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
-        use_fa4_causal = (
-            gemma4_fa4_causal_bwd_enabled() and qc.shape[1] <= window and _has_fa4_bwd() and not deterministic
-        )
+        use_fa4_causal = gemma4_use_fa4_causal_bwd(qc.shape[0], qc.shape[1], window, deterministic=deterministic)
         out, lse_bhs = _fa4_sliding_fwd(qc, kc, vc, window=window, scale=scale, use_pure_causal=use_fa4_causal)
         ctx.save_for_backward(qc, kc, vc, out, lse_bhs)
         ctx.window = window
@@ -1206,9 +1215,7 @@ def gemma4_sliding_attention(
     if backend == "stock":
         return None
     if backend == "fa4_fa2":
-        pure_causal_bwd = (
-            gemma4_fa4_causal_bwd_enabled() and q.shape[1] <= int(window) and _has_fa4_bwd() and not deterministic
-        )
+        pure_causal_bwd = gemma4_use_fa4_causal_bwd(q.shape[0], q.shape[1], int(window), deterministic=deterministic)
         if _has_fa4() and (pure_causal_bwd or _has_fa2()):
             _log_sliding_active_once(
                 "fa4_fa2", q, k, window, bwd_mode="fa4_causal" if pure_causal_bwd else "fa2_sliding"
@@ -1466,13 +1473,17 @@ def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: in
     return max(1, (vocab_size + hidden_size * desired_chunks - 1) // (hidden_size * desired_chunks))
 
 
-def _log_fused_head_active_once(n_total: int, n_valid: int, vocab: int, chunk_mem_const: int) -> None:
+def _log_fused_head_active_once(
+    n_total: int, n_valid: int, vocab: int, chunk_mem_const: int, softcap: float | None, dtype: torch.dtype
+) -> None:
+    """Emit a single per-rank INFO line the first time the Gemma 4 fused LM-head CE fast path executes."""
     global _fused_head_active_logged
     if not _fused_head_active_logged:
         _fused_head_active_logged = True
         logger.info(
             f"[gemma4] fused LM-head CE active: valid={n_valid}/{n_total} vocab={vocab} "
-            f"chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()}"
+            f"softcap={softcap} chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()} "
+            f"dtype={dtype}"
         )
 
 
@@ -1523,7 +1534,7 @@ def fused_gemma4_lm_head_ce(
         t_valid = shift_flat.index_select(0, valid_idx)
 
     chunk_mem_const = _gemma4_flce_chunk_mem_const(n_valid, hidden_size, vocab_size, gemma4_flce_chunk_tokens())
-    _log_fused_head_active_once(n_total, n_valid, vocab_size, chunk_mem_const)
+    _log_fused_head_active_once(n_total, n_valid, vocab_size, chunk_mem_const, softcap, lm_head_weight.dtype)
     reduction = "sum" if num_items_in_batch is not None else "mean"
     result = liger_fused_linear_cross_entropy(
         h_valid,

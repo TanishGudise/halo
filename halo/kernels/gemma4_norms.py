@@ -1,17 +1,5 @@
-"""Fused Triton RMSNorm and Gemma-4 decoder norm-chain kernels (forward and backward).
-
-Replaces ATen's two-pass ``F.rms_norm`` backward (which hits low SM occupancy on non-power-of-two hidden sizes
-such as ``2816 = 11 * 256`` and high-row-count QK-norms) with single-pass persistent ``dX + partial dW`` Triton
-kernels, and fuses Gemma 4's redundant decoder-layer norm chains:
-
-1. ``fused_rms_norm``: Gemma-mode ``x * rsqrt(mean(x^2) + eps) * (offset + w)`` (with ``weight=None`` support).
-2. ``fused_post_attn_add_tri_norm``: fuses ``post_attention_layernorm(attn) + residual`` together with the three
-   norms that all read the resulting ``residual_mid`` (``pre_feedforward_layernorm``, ``router.norm * scale *
-   scalar_root_size``, and ``pre_feedforward_layernorm_2``), sharing a single ``rstd`` and one linear Jacobian in
-   backward.
-3. ``fused_post_ffn_dual_norm_residual``: fuses ``post_feedforward_layernorm(norm1(mlp) + norm2(experts)) +
-   residual`` (and optional ``* layer_scalar``), eliminating four full-hidden intermediate tensors per layer.
-"""
+"""Fused Triton RMSNorm and Gemma-4 decoder norm-chain kernels (forward and backward): single-pass ``fused_rms_norm``,
+``fused_post_attn_add_tri_norm``, and ``fused_post_ffn_dual_norm_residual``."""
 
 from __future__ import annotations
 
