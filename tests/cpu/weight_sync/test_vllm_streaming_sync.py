@@ -1,9 +1,14 @@
 #!/usr/bin/env python
-"""Multi-buffer vLLM streaming weight sync, zero-copy single-tensor packing, condition-based call waits, and
-double-buffered SGLang arena staging."""
+"""Multi-buffer vLLM streaming weight sync, its per-phase timing line and env-set packed geometry, zero-copy
+single-tensor packing, condition-based call waits, and double-buffered SGLang arena staging."""
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -16,6 +21,7 @@ from halo.weight_sync.clients.server_calls import AsyncCall, wait_for_calls
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.staging import ArenaChunkStager, DoubleArenaChunkStager
 from halo.weight_sync.transport.packed_broadcast import PACKED_NUM_BUFFERS, materialize_packed_group, pack_tensors
+from tests.common.repo import REPO_ROOT
 from tests.common.weight_sync import Wire, offline_client
 
 
@@ -267,6 +273,66 @@ def test_streaming_defers_open_wait_so_stream_named_param_overlaps_slow_open(mon
     assert len(comm.broadcasts) == 1
     assert client._stream_worker is None
     assert client._paused is False
+
+
+def test_a_streamed_sync_logs_its_four_phases(monkeypatch, caplog):
+    client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    tensors = [("w0", torch.arange(10, dtype=torch.bfloat16)), ("w1", torch.arange(4, dtype=torch.bfloat16))]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    for name, tensor in tensors:
+        client.stream_named_param(name, tensor, owned=True)
+    with caplog.at_level(logging.INFO, logger=vllm_module.__name__):
+        client.finish_weight_update()
+    [line] = [r.getMessage() for r in caplog.records if "weight sync phases" in r.getMessage()]
+    values = [float(part.split()[1]) for part in line.split(": ", 1)[1].split(", ")]
+    assert [part.split()[0] for part in line.split(": ", 1)[1].split(", ")] == ["produce", "drain", "close", "resume"]
+    assert len(values) == 4 and all(value >= 0 for value in values), line
+    assert client._stream_started_at is None, "the start stamp must not outlive its sync"
+
+
+def test_an_early_finish_logs_no_phase_line(monkeypatch, caplog):
+    client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    tensors = [("w0", torch.arange(4, dtype=torch.bfloat16)), ("w1", torch.arange(4, dtype=torch.bfloat16))]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    client.stream_named_param(*tensors[0], owned=True)
+    with caplog.at_level(logging.INFO, logger=vllm_module.__name__), pytest.raises(RuntimeError, match="ended early"):
+        client.finish_weight_update()
+    assert not [r for r in caplog.records if "weight sync phases" in r.getMessage()]
+
+
+def test_the_packed_geometry_env_reaches_the_engine_join_and_the_streams():
+    """Both wire parameters ride ``/init_weight_transfer_engine``, so the engine packs as the trainer does."""
+    probe = """
+import json
+from unittest.mock import patch
+import halo.weight_sync.clients.vllm as vllm_module
+from halo.weight_sync.transport import packed_broadcast
+from tests.common.weight_sync import offline_client
+client = offline_client(vllm_module.VLLMWeightSyncClient)
+sent = {}
+with patch.object(client, "_start_collective_rpc", lambda endpoint, timeout, json: sent.update(json)):
+    client.request_engine_join("127.0.0.1", 1234, 2, 1, None)
+print(json.dumps({"bytes": packed_broadcast.PACKED_BUFFER_BYTES, "buffers": packed_broadcast.PACKED_NUM_BUFFERS,
+                  "chunk": vllm_module.WEIGHT_SYNC_CHUNK_BYTES, "init": sent["init_info"]}))
+"""
+    env = {**os.environ, "HALO_WEIGHT_SYNC_PACKED_MB": "2048", "HALO_WEIGHT_SYNC_PACKED_BUFFERS": "3"}
+    env.pop("HALO_WEIGHT_SYNC_CHUNK_MB", None)
+    done = subprocess.run([sys.executable, "-c", probe], env=env, cwd=REPO_ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout.strip().splitlines()[-1])
+    assert got["bytes"] == 2048 << 20 and got["buffers"] == 3
+    assert got["chunk"] == got["bytes"], "the chunk budget must follow the packed buffer, or streaming turns off"
+    assert got["init"]["packed_buffer_size_bytes"] == 2048 << 20 and got["init"]["packed_num_buffers"] == 3
+
+
+def test_the_stream_queue_holds_one_buffer_per_packed_stream(monkeypatch):
+    monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", 3)
+    client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    tensor = torch.arange(4, dtype=torch.bfloat16)
+    client.begin_streaming_update([("w0", tensor.dtype, tuple(tensor.shape))])
+    assert client._stream_queue.maxsize == 3
+    client.stream_named_param("w0", tensor, owned=True)
+    client.finish_weight_update()
 
 
 if __name__ == "__main__":

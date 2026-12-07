@@ -93,7 +93,8 @@ The push is **streamed**: an update is a sequence of declared chunks inside one 
 layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begin_weight_update` …
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
 forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, double-
-buffered buffers on vLLM, typed chunks on SGLang, each the size of its chunk. A chunk is cut before
+buffered buffers on vLLM (`HALO_WEIGHT_SYNC_PACKED_MB`, `HALO_WEIGHT_SYNC_PACKED_BUFFERS`; each sync logs its
+produce / drain / close / resume split at INFO), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
 `HALO_WEIGHT_SYNC_CHUNK_MB` (1 GiB) is exceeded, and a larger tensor rides alone. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate

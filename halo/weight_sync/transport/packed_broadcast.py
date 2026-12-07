@@ -1,16 +1,19 @@
-"""Pack weights into ~1GB buffers and broadcast each as one NCCL op, alternating CUDA streams (the wire format is
-vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
-reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
+"""Pack weights into buffers (1 GiB by default) and broadcast each as one NCCL op, rotating CUDA streams (the wire
+format is vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching
+allocator reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
 from collections.abc import Callable, Sequence
 
 import torch
 
+from halo.env import env_positive_int
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
-PACKED_BUFFER_BYTES = 1024 * 1024 * 1024
-PACKED_NUM_BUFFERS = 2
+# Wire parameters, read once at import. vLLM's engine takes both from the trainer at /init_weight_transfer_engine, so
+# the two ends cannot disagree; each buffer in flight costs its size on the sync GPU and on the engine's GPU.
+PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_PACKED_MB", 1024) << 20
+PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", 2)
 
 
 def allocate_send_buffer(
