@@ -3,6 +3,7 @@ fused LM-head cross-entropy, and EP side-stream overlap ops."""
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import logging
 import os
@@ -12,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_str
+from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import bmm_fp32
 
 try:
@@ -29,11 +30,11 @@ GEMMA4_SLIDING_BACKENDS = ("fa4_fa2", "fa2", "stock")
 _GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
 GEMMA4_FA4_CAUSAL_BWD_ENV = "HALO_GEMMA4_FA4_CAUSAL_BWD"
 _GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS = 8192
+GEMMA4_SLIDING_TWO_TRI_ENV = "HALO_GEMMA4_SLIDING_TWO_TRI"
 
 GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
 GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "stock")
 _GEMMA4_GLOBAL_DEFAULT = "block_mm"
-_GLOBAL_BLOCK_MM_MAX_SEQ = 4096
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
 _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
@@ -42,8 +43,15 @@ _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
 _GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
 _GLOBAL_BLOCK_SCORE_BUDGET_BYTES = 1 << 30
 _GLOBAL_SAVED_BYTES_PER_SCORE = 6
-_GLOBAL_SOFTMAX_BLOCK_K = 1024
-_GLOBAL_BWD_BLOCK_K = 512
+_GLOBAL_SOFTMAX_ROWS = 8
+_GLOBAL_SOFTMAX_BLOCK_K = 512
+_GLOBAL_BWD_ROWS = 8
+_GLOBAL_BWD_BLOCK_K = 256
+_GLOBAL_DELTA_ROWS = 4
+_GLOBAL_DELTA_BLOCK_D = 128
+_TWO_TRI_PACK_ROWS = 8
+_LOG2_E = 1.4426950408889634
+_LN_2 = 0.6931471805599453
 
 _fa2_available: bool | None = None
 _fa4_available: bool | None = None
@@ -569,7 +577,8 @@ if triton is not None:
         if NEEDS_KW:
             dkw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-        for tile_idx in range(pid, total_tiles, num_ctas):
+        tile_idx = pid
+        while tile_idx < total_tiles:
             tok_tile = tile_idx // TOTAL_H
             h_global = tile_idx - tok_tile * TOTAL_H
             toks = tok_tile * ROWS + row_offs
@@ -612,6 +621,7 @@ if triton is not None:
             c = tl.sum(g * x, axis=1) * inv_d
             dx = rstd[:, None] * (g - x * (rstd[:, None] * rstd[:, None] * c[:, None]))
             tl.store(dqkv_ptr + qkv_offs, dx, mask=mask)
+            tile_idx += num_ctas
 
         pid_off = pid.to(tl.int64) * D + cols
         if NEEDS_QW:
@@ -624,56 +634,136 @@ if triton is not None:
         cols = tl.program_id(0) * BLOCK_D + tl.arange(0, BLOCK_D)
         col_mask = cols < D
         acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-        for cta in range(0, num_ctas):
+        cta = 0
+        while cta < num_ctas:
             acc += tl.load(partial_ptr + cta * D + cols, mask=col_mask, other=0.0)
+            cta += 1
         tl.store(out_ptr + cols, acc, mask=col_mask)
 
-    @triton.jit(do_not_specialize=["kv_len", "q_start", "ql", "scale"])
+    _LOG2_E_CONST = tl.constexpr(_LOG2_E)
+    _LN_2_CONST = tl.constexpr(_LN_2)
+
+    @triton.jit(do_not_specialize=["n_rows", "kv_len", "row0", "qk_scale"])
     def _global_attn_fwd_softmax_kernel(
         scores_ptr,
         probs_ptr,
         lse_ptr,
+        stride_sn,
+        stride_sm,
+        stride_pn,
+        stride_pm,
+        stride_ln,
+        n_rows,
         kv_len,
-        q_start,
-        ql,
-        scale,
+        row0,
+        qk_scale,
         G: tl.constexpr,
+        ROWS: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        """Fused causal mask + scale + online fp32 logsumexp + bf16/fp16 probs write for one query row."""
-        row = tl.program_id(0).to(tl.int64)
-        ql_g = ql * G
-        local_row = row % ql_g
-        q_pos = q_start + (local_row // G)
-        row_off = row * kv_len
+        """2D-tiled fused causal mask + online base-2 logsumexp + bf16/fp16 probs write."""
+        n = tl.program_id(1).to(tl.int64)
+        r0_i = tl.program_id(0) * ROWS
+        r0 = r0_i.to(tl.int64)
+        rows = r0 + tl.arange(0, ROWS)
+        row_ok = rows < n_rows
+        q_pos = (row0 + rows) // G
+        max_row = r0_i + ROWS - 1
+        max_row = max_row if max_row < n_rows - 1 else n_rows - 1
+        max_q_pos = (row0 + max_row) // G
 
-        m_max = -float("inf")
-        l_sum = 0.0
-        for k0 in range(0, q_pos + 1, BLOCK_K):
-            offs = k0 + tl.arange(0, BLOCK_K)
-            valid = offs <= q_pos
-            s = tl.load(scores_ptr + row_off + offs, mask=valid, other=-float("inf")).to(tl.float32) * scale
-            tile_max = tl.max(s, axis=0)
-            new_max = tl.maximum(m_max, tile_max)
-            l_sum = l_sum * tl.exp(m_max - new_max) + tl.sum(tl.where(valid, tl.exp(s - new_max), 0.0), axis=0)
-            m_max = new_max
+        m_i = tl.full([ROWS], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([ROWS], dtype=tl.float32)
+        k0 = 0
+        while k0 < kv_len:
+            if k0 <= max_q_pos:
+                cols = k0 + tl.arange(0, BLOCK_K)
+                valid = row_ok[:, None] & (cols[None, :] < kv_len) & (cols[None, :] <= q_pos[:, None])
+                s = tl.load(
+                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
+                    mask=valid,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                x = tl.where(valid, s * qk_scale, -float("inf"))
+                m_new = tl.maximum(m_i, tl.max(x, axis=1))
+                m_diff = tl.where(m_new > -float("inf"), m_i - m_new, 0.0)
+                l_i = l_i * tl.math.exp2(m_diff) + tl.sum(
+                    tl.where(valid, tl.math.exp2(x - m_new[:, None]), 0.0), axis=1
+                )
+                m_i = m_new
+            k0 += BLOCK_K
 
-        lse = m_max + tl.log(l_sum)
-        tl.store(lse_ptr + row, lse)
+        lse2 = m_i + tl.math.log2(l_i)
+        tl.store(lse_ptr + n * stride_ln + row0 + rows, lse2 * _LN_2_CONST, mask=row_ok)
 
-        zeros = tl.zeros((BLOCK_K,), dtype=tl.float32)
-        for k0 in range(0, kv_len, BLOCK_K):
-            offs = k0 + tl.arange(0, BLOCK_K)
-            in_kv = offs < kv_len
-            if k0 <= q_pos:
-                valid = offs <= q_pos
-                s = tl.load(scores_ptr + row_off + offs, mask=valid, other=-float("inf")).to(tl.float32) * scale
-                p = tl.where(valid, tl.exp(s - lse), 0.0)
+        zeros = tl.zeros((ROWS, BLOCK_K), dtype=tl.float32)
+        k0 = 0
+        while k0 < kv_len:
+            cols = k0 + tl.arange(0, BLOCK_K)
+            in_kv = row_ok[:, None] & (cols[None, :] < kv_len)
+            if k0 <= max_q_pos:
+                valid = in_kv & (cols[None, :] <= q_pos[:, None])
+                s = tl.load(
+                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
+                    mask=valid,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
             else:
                 p = zeros
-            tl.store(probs_ptr + row_off + offs, p, mask=in_kv)
+            tl.store(
+                probs_ptr + n * stride_pn + rows[:, None] * stride_pm + cols[None, :],
+                p.to(probs_ptr.dtype.element_ty),
+                mask=in_kv,
+            )
+            k0 += BLOCK_K
 
-    @triton.jit(do_not_specialize=["kv_len", "q_start", "ql", "scale"])
+    @triton.jit(do_not_specialize=["n_tok", "seq_len"])
+    def _global_attn_bwd_delta_kernel(
+        do_ptr,
+        o_ptr,
+        delta_ptr,
+        do_sb,
+        do_ss,
+        do_sh,
+        o_sb,
+        o_ss,
+        o_sh,
+        n_tok,
+        seq_len,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused ``delta[b*H_kv + kh, s, g] = sum_d(dO * O)`` directly from ``[B, S, H, D]`` without fp32 copies."""
+        tok = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h = tl.program_id(1).to(tl.int64)
+        tok_ok = tok < n_tok
+        b = tok // seq_len
+        s = tok - b * seq_len
+        kh = h // G
+        g = h - kh * G
+        do_row = b * do_sb + s * do_ss + h * do_sh
+        o_row = b * o_sb + s * o_ss + h * o_sh
+
+        acc = tl.zeros((ROWS,), dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            mask = tok_ok[:, None] & (cols[None, :] < D)
+            do_v = tl.load(
+                do_ptr + do_row[:, None] + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            o_v = tl.load(
+                o_ptr + o_row[:, None] + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            acc += tl.sum(do_v * o_v, axis=1)
+
+        dst = ((b * H_KV + kh) * seq_len + s) * G + g
+        tl.store(delta_ptr + dst, acc, mask=tok_ok)
+
+    @triton.jit(do_not_specialize=["n_rows", "kv_len", "row0", "qk_scale", "scale"])
     def _global_attn_bwd_p_ds_kernel(
         scores_ptr,
         dp_ptr,
@@ -681,39 +771,167 @@ if triton is not None:
         delta_ptr,
         p_ptr,
         ds_ptr,
+        stride_sn,
+        stride_sm,
+        stride_ln,
+        n_rows,
         kv_len,
-        q_start,
-        ql,
+        row0,
+        qk_scale,
         scale,
         G: tl.constexpr,
-        BLOCK_K: tl.constexpr,
+        ROWS: tl.constexpr,
+        COLS: tl.constexpr,
     ):
-        """Fused single-pass ``P = exp(S*scale - LSE)`` and ``dS = P * (dP - D) * scale`` (bf16/fp16)."""
-        row = tl.program_id(0).to(tl.int64)
-        k0 = tl.program_id(1).to(tl.int64) * BLOCK_K
-        ql_g = ql * G
-        local_row = row % ql_g
-        q_pos = q_start + (local_row // G)
-        offs = k0 + tl.arange(0, BLOCK_K)
-        in_kv = offs < kv_len
-        base = row * kv_len + offs
+        """2D-tiled single-pass ``P = exp2(S*scale*log2(e) - LSE*log2(e))`` and ``dS = P * (dP - D) * scale``."""
+        n = tl.program_id(2).to(tl.int64)
+        r0_i = tl.program_id(0) * ROWS
+        k0_i = tl.program_id(1) * COLS
+        r0 = r0_i.to(tl.int64)
+        k0 = k0_i.to(tl.int64)
+        rows = r0 + tl.arange(0, ROWS)
+        cols = k0 + tl.arange(0, COLS)
+        row_ok = rows < n_rows
+        in_tile = row_ok[:, None] & (cols[None, :] < kv_len)
+        max_row = r0_i + ROWS - 1
+        max_row = max_row if max_row < n_rows - 1 else n_rows - 1
+        max_q_pos = (row0 + max_row) // G
+        base = n * stride_sn + rows[:, None] * stride_sm + cols[None, :]
 
-        if k0 > q_pos:
-            zeros = tl.zeros((BLOCK_K,), dtype=tl.float32)
-            tl.store(p_ptr + base, zeros, mask=in_kv)
-            tl.store(ds_ptr + base, zeros, mask=in_kv)
+        if k0_i > max_q_pos:
+            zeros = tl.zeros((ROWS, COLS), dtype=p_ptr.dtype.element_ty)
+            tl.store(p_ptr + base, zeros, mask=in_tile)
+            tl.store(ds_ptr + base, zeros, mask=in_tile)
         else:
-            valid = offs <= q_pos
-            lse = tl.load(lse_ptr + row).to(tl.float32)
-            delta = tl.load(delta_ptr + row).to(tl.float32)
+            q_pos = (row0 + rows) // G
+            valid = in_tile & (cols[None, :] <= q_pos[:, None])
+            lse2 = (
+                tl.load(lse_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            )
+            delta = tl.load(delta_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32)
             s = tl.load(scores_ptr + base, mask=valid, other=-float("inf"), eviction_policy="evict_first").to(
                 tl.float32
             )
             dp = tl.load(dp_ptr + base, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            p = tl.where(valid, tl.exp(s * scale - lse), 0.0)
-            ds = p * (dp - delta) * scale
-            tl.store(p_ptr + base, p, mask=in_kv)
-            tl.store(ds_ptr + base, ds, mask=in_kv)
+            p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+            ds = p * (dp - delta[:, None]) * scale
+            tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=in_tile)
+            tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=in_tile)
+
+    @triton.jit(do_not_specialize=["seq_pad", "n_pairs", "n_tiles_w", "W"])
+    def _pack_cross_tri_bwd_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        lse_ptr,
+        q_cross_ptr,
+        k_cross_ptr,
+        v_cross_ptr,
+        o_cross_ptr,
+        do_cross_ptr,
+        lse_cross_ptr,
+        seq_pad,
+        n_pairs,
+        n_tiles_w,
+        W,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Coalesced single-pass pack + sequence-flip + 1-row pad for cross-block sliding backward triangles."""
+        pid0 = tl.program_id(0).to(tl.int64)
+        cross_idx = pid0 // n_tiles_w
+        tile_t = pid0 - cross_idx * n_tiles_w
+        h = tl.program_id(1).to(tl.int64)
+        b = cross_idx // n_pairs
+        c = cross_idx - b * n_pairs
+
+        t_out = tile_t * ROWS + tl.arange(0, ROWS)
+        in_w = t_out < W
+        is_real = t_out < (W - 1)
+        cols = tl.arange(0, BLOCK_D)
+        col_ok = cols < D
+        dst_mask = in_w[:, None] & col_ok[None, :]
+        real_mask = is_real[:, None] & col_ok[None, :]
+
+        src_q_t = (c + 1) * W + (W - 2) - t_out
+        src_q_off = ((b * seq_pad + src_q_t[:, None]) * H_Q + h) * D + cols[None, :]
+        dst_q_off = ((cross_idx * W + t_out[:, None]) * H_Q + h) * D + cols[None, :]
+
+        q_val = tl.load(q_ptr + src_q_off, mask=real_mask, other=0.0, eviction_policy="evict_first")
+        tl.store(q_cross_ptr + dst_q_off, q_val, mask=dst_mask)
+        o_val = tl.load(o_ptr + src_q_off, mask=real_mask, other=0.0, eviction_policy="evict_first")
+        tl.store(o_cross_ptr + dst_q_off, o_val, mask=dst_mask)
+        do_val = tl.load(do_ptr + src_q_off, mask=real_mask, other=0.0, eviction_policy="evict_first")
+        tl.store(do_cross_ptr + dst_q_off, do_val, mask=dst_mask)
+        lse_val = tl.load(lse_ptr + (b * H_Q + h) * seq_pad + src_q_t, mask=is_real, other=64.0)
+        tl.store(lse_cross_ptr + (cross_idx * H_Q + h) * W + t_out, lse_val, mask=in_w)
+
+        if h < H_KV:
+            src_kv_t = c * W + (W - 1) - t_out
+            src_kv_off = ((b * seq_pad + src_kv_t[:, None]) * H_KV + h) * D + cols[None, :]
+            dst_kv_off = ((cross_idx * W + t_out[:, None]) * H_KV + h) * D + cols[None, :]
+            k_val = tl.load(k_ptr + src_kv_off, mask=real_mask, other=0.0, eviction_policy="evict_first")
+            tl.store(k_cross_ptr + dst_kv_off, k_val, mask=dst_mask)
+            v_val = tl.load(v_ptr + src_kv_off, mask=real_mask, other=0.0, eviction_policy="evict_first")
+            tl.store(v_cross_ptr + dst_kv_off, v_val, mask=dst_mask)
+
+    @triton.jit(do_not_specialize=["seq_pad", "n_pairs", "n_tiles_r", "W"])
+    def _add_cross_tri_grads_kernel(
+        dq_cross_ptr,
+        dk_cross_ptr,
+        dv_cross_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_pad,
+        n_pairs,
+        n_tiles_r,
+        W,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Race-free coalesced flip-add of cross-block ``(dQ, dK, dV)`` into diagonal output buffers."""
+        pid0 = tl.program_id(0).to(tl.int64)
+        cross_idx = pid0 // n_tiles_r
+        tile_t = pid0 - cross_idx * n_tiles_r
+        h = tl.program_id(1).to(tl.int64)
+        b = cross_idx // n_pairs
+        c = cross_idx - b * n_pairs
+
+        t_in = tile_t * ROWS + tl.arange(0, ROWS)
+        is_real = t_in < (W - 1)
+        cols = tl.arange(0, BLOCK_D)
+        mask = is_real[:, None] & (cols[None, :] < D)
+
+        src_q_off = ((cross_idx * W + t_in[:, None]) * H_Q + h) * D + cols[None, :]
+        dst_q_t = (c + 1) * W + (W - 2) - t_in
+        dst_q_off = ((b * seq_pad + dst_q_t[:, None]) * H_Q + h) * D + cols[None, :]
+        cur_dq = tl.load(dq_ptr + dst_q_off, mask=mask, other=0.0).to(tl.float32)
+        add_dq = tl.load(dq_cross_ptr + src_q_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tl.store(dq_ptr + dst_q_off, (cur_dq + add_dq).to(dq_ptr.dtype.element_ty), mask=mask)
+
+        if h < H_KV:
+            src_kv_off = ((cross_idx * W + t_in[:, None]) * H_KV + h) * D + cols[None, :]
+            dst_kv_t = c * W + (W - 1) - t_in
+            dst_kv_off = ((b * seq_pad + dst_kv_t[:, None]) * H_KV + h) * D + cols[None, :]
+            cur_dk = tl.load(dk_ptr + dst_kv_off, mask=mask, other=0.0).to(tl.float32)
+            add_dk = tl.load(dk_cross_ptr + src_kv_off, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            tl.store(dk_ptr + dst_kv_off, (cur_dk + add_dk).to(dk_ptr.dtype.element_ty), mask=mask)
+            cur_dv = tl.load(dv_ptr + dst_kv_off, mask=mask, other=0.0).to(tl.float32)
+            add_dv = tl.load(dv_cross_ptr + src_kv_off, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            tl.store(dv_ptr + dst_kv_off, (cur_dv + add_dv).to(dv_ptr.dtype.element_ty), mask=mask)
 
 
 def _as_4d_last_contig(t: torch.Tensor, batch: int, seq: int, heads: int, head_dim: int) -> torch.Tensor:
@@ -975,6 +1193,15 @@ def gemma4_fa4_causal_bwd_mode() -> str:
     return "auto"
 
 
+def _use_triton(tensor: torch.Tensor) -> bool:
+    return triton is not None and (tensor.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
+
+
+def gemma4_sliding_two_tri_enabled() -> bool:
+    """Opt-in zero-copy diagonal + fused-cross FA4 two-triangle sliding backward (default off until B300 check)."""
+    return env_flag(GEMMA4_SLIDING_TWO_TRI_ENV, False)
+
+
 def gemma4_use_fa4_causal_bwd(batch: int, seq: int, window: int, deterministic: bool = False) -> bool:
     """Whether ``fa4_fa2`` dispatches ``S <= window`` backward to FA4's SM100 2-CTA pure-causal kernel.
 
@@ -989,6 +1216,18 @@ def gemma4_use_fa4_causal_bwd(batch: int, seq: int, window: int, deterministic: 
     if mode == "off":
         return False
     return int(batch) * int(seq) >= _GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS
+
+
+def gemma4_use_fa4_two_tri_bwd(batch: int, seq: int, window: int, deterministic: bool = False) -> bool:
+    """Whether ``fa4_fa2`` dispatches ``S > window`` backward to zero-copy diagonal + fused Triton cross FA4."""
+    del batch
+    return (
+        gemma4_sliding_two_tri_enabled()
+        and not deterministic
+        and int(seq) > int(window)
+        and int(window) > 1
+        and _has_fa4_bwd()
+    )
 
 
 def _fa4_sliding_fwd(
@@ -1032,6 +1271,9 @@ def _fa4_causal_bwd(
     *,
     scale: float,
     deterministic: bool = False,
+    dq: torch.Tensor | None = None,
+    dk: torch.Tensor | None = None,
+    dv: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run FA4 CuTe native SM100 2-CTA pure-causal backward (valid whenever ``S <= window``)."""
     global _fa4_bwd_params
@@ -1042,26 +1284,313 @@ def _fa4_causal_bwd(
     if params is None:
         params = frozenset(inspect.signature(bwd_fn).parameters)
         _fa4_bwd_params = params
-    dq = torch.empty_like(q)
-    dk = torch.empty_like(k)
-    dv = torch.empty_like(v)
+    dq_buf = torch.empty_like(q) if dq is None else dq
+    dk_buf = torch.empty_like(k) if dk is None else dk
+    dv_buf = torch.empty_like(v) if dv is None else dv
     dout_c = dout.contiguous()
     lse_c = _align_lse_for_fa2(lse_bhs, q.shape[0], q.shape[1], q.shape[2])
 
     kwargs: dict[str, Any] = {"softmax_scale": float(scale), "causal": True}
     if "dq" in params:
-        kwargs["dq"] = dq
+        kwargs["dq"] = dq_buf
     if "dk" in params:
-        kwargs["dk"] = dk
+        kwargs["dk"] = dk_buf
     if "dv" in params:
-        kwargs["dv"] = dv
+        kwargs["dv"] = dv_buf
     if "deterministic" in params:
         kwargs["deterministic"] = bool(deterministic)
 
     res = bwd_fn(q, k, v, out, dout_c, lse_c, **kwargs)
     if isinstance(res, tuple) and len(res) >= 3 and all(isinstance(t, torch.Tensor) for t in res[:3]):
         return res[0], res[1], res[2]
-    return dq, dk, dv
+    return dq_buf, dk_buf, dv_buf
+
+
+def _pack_cross_tri_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    window: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack all ``B*(N-1)`` reversed cross-block sliding triangles into contiguous ``[B*(N-1), W, H, D]`` buffers."""
+    batch, seq_pad, h_q, head_dim = q.shape
+    h_kv = k.shape[2]
+    n_blk = seq_pad // window
+    n_pairs = n_blk - 1
+    n_cross = batch * n_pairs
+
+    q_cross = torch.empty((n_cross, window, h_q, head_dim), device=q.device, dtype=q.dtype)
+    k_cross = torch.empty((n_cross, window, h_kv, head_dim), device=k.device, dtype=k.dtype)
+    v_cross = torch.empty((n_cross, window, h_kv, head_dim), device=v.device, dtype=v.dtype)
+    o_cross = torch.empty((n_cross, window, h_q, head_dim), device=out.device, dtype=out.dtype)
+    do_cross = torch.empty((n_cross, window, h_q, head_dim), device=dout.device, dtype=dout.dtype)
+    lse_cross = torch.empty((n_cross, h_q, window), device=q.device, dtype=torch.float32)
+
+    if _use_triton(q) and head_dim <= _MAX_FUSED_HEAD_DIM:
+        block_d = _next_pow2(head_dim)
+        n_tiles_w = triton.cdiv(window, _TWO_TRI_PACK_ROWS)
+        _pack_cross_tri_bwd_kernel[(n_cross * n_tiles_w, h_q)](
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse_bhs,
+            q_cross,
+            k_cross,
+            v_cross,
+            o_cross,
+            do_cross,
+            lse_cross,
+            seq_pad,
+            n_pairs,
+            n_tiles_w,
+            window,
+            H_Q=h_q,
+            H_KV=h_kv,
+            D=head_dim,
+            ROWS=_TWO_TRI_PACK_ROWS,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return q_cross, k_cross, v_cross, o_cross, do_cross, lse_cross
+
+    q_blk = q.view(batch, n_blk, window, h_q, head_dim)
+    k_blk = k.view(batch, n_blk, window, h_kv, head_dim)
+    v_blk = v.view(batch, n_blk, window, h_kv, head_dim)
+    o_blk = out.view(batch, n_blk, window, h_q, head_dim)
+    do_blk = dout.view(batch, n_blk, window, h_q, head_dim)
+    l_blk = lse_bhs.view(batch, h_q, n_blk, window).transpose(1, 2)
+
+    q_cross[:, :-1] = q_blk[:, 1:, :-1].flip(2).reshape(n_cross, window - 1, h_q, head_dim)
+    q_cross[:, -1] = 0
+    o_cross[:, :-1] = o_blk[:, 1:, :-1].flip(2).reshape(n_cross, window - 1, h_q, head_dim)
+    o_cross[:, -1] = 0
+    do_cross[:, :-1] = do_blk[:, 1:, :-1].flip(2).reshape(n_cross, window - 1, h_q, head_dim)
+    do_cross[:, -1] = 0
+    k_cross[:, :-1] = k_blk[:, :-1, 1:].flip(2).reshape(n_cross, window - 1, h_kv, head_dim)
+    k_cross[:, -1] = 0
+    v_cross[:, :-1] = v_blk[:, :-1, 1:].flip(2).reshape(n_cross, window - 1, h_kv, head_dim)
+    v_cross[:, -1] = 0
+    lse_cross[:, :, :-1] = l_blk[:, 1:, :, :-1].flip(3).reshape(n_cross, h_q, window - 1)
+    lse_cross[:, :, -1] = 64.0
+    return q_cross, k_cross, v_cross, o_cross, do_cross, lse_cross
+
+
+def _add_cross_tri_grads(
+    dq_cross: torch.Tensor,
+    dk_cross: torch.Tensor,
+    dv_cross: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    *,
+    window: int,
+) -> None:
+    """In-place race-free flip-add of cross-block gradients ``(dq_cross, dk_cross, dv_cross)`` into ``(dq, dk, dv)``."""
+    batch, seq_pad, h_q, head_dim = dq.shape
+    h_kv = dk.shape[2]
+    n_blk = seq_pad // window
+    n_pairs = n_blk - 1
+    n_cross = batch * n_pairs
+    real_len = window - 1
+    if real_len <= 0 or n_cross <= 0:
+        return
+
+    if _use_triton(dq) and head_dim <= _MAX_FUSED_HEAD_DIM:
+        block_d = _next_pow2(head_dim)
+        n_tiles_r = triton.cdiv(real_len, _TWO_TRI_PACK_ROWS)
+        _add_cross_tri_grads_kernel[(n_cross * n_tiles_r, h_q)](
+            dq_cross.contiguous(),
+            dk_cross.contiguous(),
+            dv_cross.contiguous(),
+            dq,
+            dk,
+            dv,
+            seq_pad,
+            n_pairs,
+            n_tiles_r,
+            window,
+            H_Q=h_q,
+            H_KV=h_kv,
+            D=head_dim,
+            ROWS=_TWO_TRI_PACK_ROWS,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return
+
+    dq_v = dq.view(batch, n_blk, window, h_q, head_dim)
+    dk_v = dk.view(batch, n_blk, window, h_kv, head_dim)
+    dv_v = dv.view(batch, n_blk, window, h_kv, head_dim)
+    dq_c = dq_cross.view(batch, n_pairs, window, h_q, head_dim)[:, :, :-1].flip(2)
+    dk_c = dk_cross.view(batch, n_pairs, window, h_kv, head_dim)[:, :, :-1].flip(2)
+    dv_c = dv_cross.view(batch, n_pairs, window, h_kv, head_dim)[:, :, :-1].flip(2)
+    dq_v[:, 1:, :-1] = (dq_v[:, 1:, :-1].float() + dq_c.float()).to(dq.dtype)
+    dk_v[:, :-1, 1:] = (dk_v[:, :-1, 1:].float() + dk_c.float()).to(dk.dtype)
+    dv_v[:, :-1, 1:] = (dv_v[:, :-1, 1:].float() + dv_c.float()).to(dv.dtype)
+
+
+def _fa4_two_tri_sliding_bwd_with_fn(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    window: int,
+    scale: float,
+    causal_bwd_fn: Any,
+    pad_cross_even: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-copy diagonal + fused Triton cross two-triangle exact sliding-window backward.
+
+    Splits ``S > W`` into two pure-causal calls of sequence length ``W`` (1.000x exact sliding-window FLOPs):
+      1. Diagonal (``B*N`` blocks): zero-copy ``.view(B*N, W, H, D)`` writing directly into ``(dq, dk, dv)``.
+      2. Cross (``B*(N-1)`` blocks): single fused Triton pack -> pure-causal backward -> single fused Triton flip-add.
+    """
+    batch, seq, h_q, head_dim = q.shape
+    h_kv = k.shape[2]
+    w = int(window)
+    lse_c = _align_lse_for_fa2(lse_bhs, batch, seq, h_q)
+    if seq <= w:
+        return causal_bwd_fn(
+            dout.contiguous(), q.contiguous(), k.contiguous(), v.contiguous(), out.contiguous(), lse_c
+        )
+
+    pad = (-seq) % w
+    seq_pad = seq + pad
+    n_blk = seq_pad // w
+
+    if pad == 0:
+        qp, kp, vp, op, dop, lp = (
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            out.contiguous(),
+            dout.contiguous(),
+            lse_c,
+        )
+    else:
+
+        def _pad_4d(t: torch.Tensor) -> torch.Tensor:
+            zeros = torch.zeros((batch, pad, t.shape[2], t.shape[3]), device=t.device, dtype=t.dtype)
+            return torch.cat((t.contiguous(), zeros), dim=1)
+
+        qp, kp, vp, op, dop = _pad_4d(q), _pad_4d(k), _pad_4d(v), _pad_4d(out), _pad_4d(dout)
+        lp = torch.cat(
+            (lse_c, torch.full((batch, h_q, pad), 64.0, device=lse_c.device, dtype=torch.float32)),
+            dim=2,
+        )
+
+    n_same = batch * n_blk
+    dq = torch.empty_like(qp)
+    dk = torch.empty_like(kp)
+    dv = torch.empty_like(vp)
+
+    # Call 1: zero-copy diagonal views writing directly into output buffers.
+    lse_diag = lp.view(batch, h_q, n_blk, w).permute(0, 2, 1, 3).contiguous().view(n_same, h_q, w)
+    dq_d_in = dq.view(n_same, w, h_q, head_dim)
+    dk_d_in = dk.view(n_same, w, h_kv, head_dim)
+    dv_d_in = dv.view(n_same, w, h_kv, head_dim)
+    dq_d, dk_d, dv_d = causal_bwd_fn(
+        dop.view(n_same, w, h_q, head_dim),
+        qp.view(n_same, w, h_q, head_dim),
+        kp.view(n_same, w, h_kv, head_dim),
+        vp.view(n_same, w, h_kv, head_dim),
+        op.view(n_same, w, h_q, head_dim),
+        lse_diag,
+        dq=dq_d_in,
+        dk=dk_d_in,
+        dv=dv_d_in,
+    )
+    if dq_d.data_ptr() != dq.data_ptr():
+        dq.copy_(dq_d.view_as(dq))
+    if dk_d.data_ptr() != dk.data_ptr():
+        dk.copy_(dk_d.view_as(dk))
+    if dv_d.data_ptr() != dv.data_ptr():
+        dv.copy_(dv_d.view_as(dv))
+
+    # Call 2: fused Triton pack of B*(N-1) cross triangles -> pure-causal backward -> fused Triton flip-add.
+    q_cross, k_cross, v_cross, o_cross, do_cross, lse_cross = _pack_cross_tri_bwd(qp, kp, vp, op, dop, lp, window=w)
+    n_cross = q_cross.shape[0]
+    padded_cross = bool(pad_cross_even and (n_cross % 2 == 1))
+    if padded_cross:
+        q_cross = F.pad(q_cross, (0, 0, 0, 0, 0, 0, 0, 1))
+        k_cross = F.pad(k_cross, (0, 0, 0, 0, 0, 0, 0, 1))
+        v_cross = F.pad(v_cross, (0, 0, 0, 0, 0, 0, 0, 1))
+        o_cross = F.pad(o_cross, (0, 0, 0, 0, 0, 0, 0, 1))
+        do_cross = F.pad(do_cross, (0, 0, 0, 0, 0, 0, 0, 1))
+        lse_cross = F.pad(lse_cross, (0, 0, 0, 0, 0, 1), value=64.0)
+
+    dq_cross, dk_cross, dv_cross = causal_bwd_fn(do_cross, q_cross, k_cross, v_cross, o_cross, lse_cross)
+    if padded_cross:
+        dq_cross, dk_cross, dv_cross = dq_cross[:n_cross], dk_cross[:n_cross], dv_cross[:n_cross]
+    _add_cross_tri_grads(dq_cross, dk_cross, dv_cross, dq, dk, dv, window=w)
+
+    if pad == 0:
+        return dq, dk, dv
+    return dq[:, :seq].contiguous(), dk[:, :seq].contiguous(), dv[:, :seq].contiguous()
+
+
+def _fa4_two_tri_sliding_bwd(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    window: int,
+    scale: float,
+    deterministic: bool = False,
+    pad_cross_even: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch zero-copy diagonal + fused Triton cross sliding backward to FA4's SM100 2-CTA causal kernel."""
+
+    def _call(
+        do_t: torch.Tensor,
+        q_t: torch.Tensor,
+        k_t: torch.Tensor,
+        v_t: torch.Tensor,
+        o_t: torch.Tensor,
+        l_t: torch.Tensor,
+        *,
+        dq: torch.Tensor | None = None,
+        dk: torch.Tensor | None = None,
+        dv: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _fa4_causal_bwd(
+            do_t,
+            q_t,
+            k_t,
+            v_t,
+            o_t,
+            l_t,
+            scale=scale,
+            deterministic=deterministic,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+        )
+
+    return _fa4_two_tri_sliding_bwd_with_fn(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse_bhs,
+        window=window,
+        scale=scale,
+        causal_bwd_fn=_call,
+        pad_cross_even=pad_cross_even,
+    )
 
 
 def _fa2_sliding_bwd(
@@ -1144,19 +1673,23 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
     ) -> torch.Tensor:
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         use_fa4_causal = gemma4_use_fa4_causal_bwd(qc.shape[0], qc.shape[1], window, deterministic=deterministic)
+        use_fa4_two_tri = (
+            False
+            if use_fa4_causal
+            else gemma4_use_fa4_two_tri_bwd(qc.shape[0], qc.shape[1], window, deterministic=deterministic)
+        )
         out, lse_bhs = _fa4_sliding_fwd(qc, kc, vc, window=window, scale=scale, use_pure_causal=use_fa4_causal)
         ctx.save_for_backward(qc, kc, vc, out, lse_bhs)
         ctx.window = window
         ctx.scale = scale
         ctx.deterministic = deterministic
         ctx.use_fa4_causal = use_fa4_causal
+        ctx.use_fa4_two_tri = use_fa4_two_tri
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         qc, kc, vc, out, lse_bhs = ctx.saved_tensors
-        # Opt-in FA4 SM100 2-CTA pure-causal backward (HALO_GEMMA4_FA4_CAUSAL_BWD=1); default stays on C++ FA2 bwd
-        # to avoid CuTeDSL cold-JIT timeouts and per-call Python wrapper overhead on host-bound small batches.
         if ctx.use_fa4_causal:
             dq, dk, dv = _fa4_causal_bwd(
                 grad_out,
@@ -1165,6 +1698,18 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
                 vc,
                 out,
                 lse_bhs,
+                scale=ctx.scale,
+                deterministic=ctx.deterministic,
+            )
+        elif ctx.use_fa4_two_tri:
+            dq, dk, dv = _fa4_two_tri_sliding_bwd(
+                grad_out,
+                qc,
+                kc,
+                vc,
+                out,
+                lse_bhs,
+                window=ctx.window,
                 scale=ctx.scale,
                 deterministic=ctx.deterministic,
             )
@@ -1206,9 +1751,9 @@ def gemma4_sliding_attention(
 ) -> torch.Tensor | None:
     """Causal sliding-window attention on native ``[B, S, H, D]`` tensors via ``fa4_fa2`` or ``fa2``.
 
-    When ``S <= window``, ``fa4_fa2`` automatically dispatches both forward and backward to FA4's native
-    SM100 2-CTA pure-causal kernel. Returns ``None`` when ``HALO_GEMMA4_SLIDING_BACKEND=stock`` or when
-    FlashAttention is unavailable.
+    When ``S <= window`` and ``HALO_GEMMA4_FA4_CAUSAL_BWD`` selects FA4 causal backward (``auto`` at ``B*S >= 8192``),
+    or when ``S > window`` and ``HALO_GEMMA4_SLIDING_TWO_TRI=1``, backward dispatches to FA4's SM100 2-CTA pure-causal
+    kernel; otherwise backward runs C++ FA2 sliding. Returns ``None`` when ``HALO_GEMMA4_SLIDING_BACKEND=stock``.
     """
     global _fa4_fallback_warned
     backend = gemma4_sliding_backend()
@@ -1216,10 +1761,14 @@ def gemma4_sliding_attention(
         return None
     if backend == "fa4_fa2":
         pure_causal_bwd = gemma4_use_fa4_causal_bwd(q.shape[0], q.shape[1], int(window), deterministic=deterministic)
-        if _has_fa4() and (pure_causal_bwd or _has_fa2()):
-            _log_sliding_active_once(
-                "fa4_fa2", q, k, window, bwd_mode="fa4_causal" if pure_causal_bwd else "fa2_sliding"
-            )
+        two_tri_bwd = (
+            False
+            if pure_causal_bwd
+            else gemma4_use_fa4_two_tri_bwd(q.shape[0], q.shape[1], int(window), deterministic=deterministic)
+        )
+        if _has_fa4() and (pure_causal_bwd or two_tri_bwd or _has_fa2()):
+            bwd_mode = "fa4_causal" if pure_causal_bwd else ("fa4_two_tri" if two_tri_bwd else "fa2_sliding")
+            _log_sliding_active_once("fa4_fa2", q, k, window, bwd_mode=bwd_mode)
             return _FA4FwdFA2BwdSliding.apply(q, k, v, int(window), float(scale), bool(deterministic))
         if not _fa4_fallback_warned:
             _fa4_fallback_warned = True
@@ -1260,13 +1809,83 @@ def _global_attn_exceeds_matmul_budget(batch: int, heads: int, seq: int) -> bool
     return batch * heads * seq * seq * _GLOBAL_SAVED_BYTES_PER_SCORE > _GLOBAL_MATMUL_BUDGET_BYTES
 
 
-class _CausalBlockGlobalAttn(torch.autograd.Function):
-    """Causal query-blocked Tensor-Core attention for wide-head (``D=512``) GQA layers with ``O(B*H*S)`` saved state.
+_CUDNN_WIDE_MODULE = "halo.kernels." + "cudnn_wide_attention"
 
-    Skips the upper causal triangle (25-47% fewer GEMM FLOPs than full-square matmul), avoids 8x KV repetition by
-    folding GQA query groups onto the M axis, keeps transient fp32 scores within ``<= 1 GiB``, and fuses forward
-    causal softmax and backward ``(P, dS)`` recomputation into single-pass Triton kernels on CUDA.
-    """
+
+def _try_cudnn_causal_forward(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run cuDNN's fused wide-head causal forward when the optional cuDNN wide-attention module is present."""
+    try:
+        mod = importlib.import_module(_CUDNN_WIDE_MODULE)
+    except ImportError:
+        return None
+    cudnn_causal_forward = getattr(mod, "cudnn_causal_forward", None)
+    if cudnn_causal_forward is None:
+        return None
+    q_t, k_t, v_t = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    if q_t.stride(-1) != 1:
+        q_t = q_t.contiguous()
+    if k_t.stride(-1) != 1:
+        k_t = k_t.contiguous()
+    if v_t.stride(-1) != 1:
+        v_t = v_t.contiguous()
+    return cudnn_causal_forward(q_t, k_t, v_t, float(scale))
+
+
+def _compute_global_bwd_delta(grad_out: torch.Tensor, out: torch.Tensor, *, h_kv: int, group: int) -> torch.Tensor:
+    """Compute ``delta[b*h_kv + kh, s, g] = sum_d(dO * O)`` in fp32 without materializing a full fp32 copy."""
+    batch, seq, h_q, head_dim = out.shape
+    bk = batch * h_kv
+    do_4d = _as_4d_last_contig(grad_out, batch, seq, h_q, head_dim)
+    o_4d = _as_4d_last_contig(out, batch, seq, h_q, head_dim)
+    if _use_triton(out):
+        delta = torch.empty((bk, seq, group), device=out.device, dtype=torch.float32)
+        n_tok = batch * seq
+        _global_attn_bwd_delta_kernel[(triton.cdiv(n_tok, _GLOBAL_DELTA_ROWS), h_q)](
+            do_4d,
+            o_4d,
+            delta,
+            do_4d.stride(0),
+            do_4d.stride(1),
+            do_4d.stride(2),
+            o_4d.stride(0),
+            o_4d.stride(1),
+            o_4d.stride(2),
+            n_tok,
+            seq,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            ROWS=_GLOBAL_DELTA_ROWS,
+            BLOCK_D=_GLOBAL_DELTA_BLOCK_D,
+            num_warps=4,
+        )
+        return delta
+    return (
+        (do_4d.float() * o_4d.float())
+        .sum(dim=-1)
+        .view(batch, seq, h_kv, group)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .view(bk, seq, group)
+    )
+
+
+def _log_global_active_once(q: torch.Tensor, k: torch.Tensor, bq: int, fwd_mode: str) -> None:
+    """Emit a single per-rank INFO line the first time Gemma 4's causal-block global attention runs."""
+    global _global_active_logged
+    if not _global_active_logged:
+        _global_active_logged = True
+        logger.info(
+            f"[gemma4] global fast path active: backend=block_mm fwd={fwd_mode} "
+            f"q={tuple(q.shape)} kv={tuple(k.shape)} bq={bq} dtype={q.dtype}"
+        )
+
+
+class _CausalBlockGlobalAttn(torch.autograd.Function):
+    """Wide-head (``D=512``) GQA causal attention: ``cudnn_causal_forward`` (or block cuBLAS+Triton fallback)
+    paired with single-pass query-blocked Tensor-Core backward and 2D-tiled ``exp2`` Triton ``(P, dS)`` tiles."""
 
     @staticmethod
     def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
@@ -1275,71 +1894,105 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         group = h_q // h_kv
         bk = batch * h_kv
         bq = _global_block_q(bk, group, seq)
-        use_triton = q.is_cuda and triton is not None
 
-        # Layout: q_bk [BK, S, G, D] so any slice q_bk[:, q0:q1].view(BK, ql*G, D) is zero-copy bmm-ready.
+        cudnn_res = _try_cudnn_causal_forward(q, k, v, scale)
+        if cudnn_res is not None:
+            out, lse_bhs = cudnn_res
+            _log_global_active_once(q, k, bq, "cudnn")
+        else:
+            _log_global_active_once(q, k, bq, "block_mm")
+            use_triton = _use_triton(q)
+            q_bk = (
+                q.contiguous()
+                .view(batch, seq, h_kv, group, head_dim)
+                .permute(0, 2, 1, 3, 4)
+                .contiguous()
+                .view(bk, seq, group, head_dim)
+            )
+            k_bk = k.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
+            v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
+
+            out_bk = torch.empty_like(q_bk)
+            lse_bkg = torch.empty((bk, seq, group), device=q.device, dtype=torch.float32)
+            qk_scale = float(scale) * _LOG2_E
+
+            for q0 in range(0, seq, bq):
+                q1 = min(q0 + bq, seq)
+                ql = q1 - q0
+                n_rows = ql * group
+                q_c = q_bk[:, q0:q1].view(bk, n_rows, head_dim)
+                k_s = k_bk[:, :q1, :]
+                v_s = v_bk[:, :q1, :]
+
+                scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+                if use_triton:
+                    probs = torch.empty(scores.shape, device=q.device, dtype=q.dtype)
+                    _global_attn_fwd_softmax_kernel[(triton.cdiv(n_rows, _GLOBAL_SOFTMAX_ROWS), bk)](
+                        scores,
+                        probs,
+                        lse_bkg,
+                        scores.stride(0),
+                        scores.stride(1),
+                        probs.stride(0),
+                        probs.stride(1),
+                        seq * group,
+                        n_rows,
+                        q1,
+                        q0 * group,
+                        qk_scale,
+                        G=group,
+                        ROWS=_GLOBAL_SOFTMAX_ROWS,
+                        BLOCK_K=_GLOBAL_SOFTMAX_BLOCK_K,
+                        num_warps=4,
+                    )
+                else:
+                    if scale != 1.0:
+                        scores = scores * scale
+                    s4 = scores.view(bk, ql, group, q1)
+                    q_pos = torch.arange(q0, q1, device=q.device)[:, None]
+                    k_pos = torch.arange(q1, device=q.device)[None, :]
+                    s4 = s4.masked_fill((k_pos > q_pos)[None, :, None, :], float("-inf"))
+                    lse_c = torch.logsumexp(s4, dim=-1)
+                    lse_bkg[:, q0:q1, :] = lse_c
+                    probs = torch.exp(s4 - lse_c.unsqueeze(-1)).to(q.dtype).view(bk, n_rows, q1)
+                del scores
+                torch.bmm(probs, v_s, out=out_bk[:, q0:q1].view(bk, n_rows, head_dim))
+                del probs
+
+            out = (
+                out_bk.view(batch, h_kv, seq, group, head_dim)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(batch, seq, h_q, head_dim)
+            )
+            lse_bhs = lse_bkg.view(batch, h_kv, seq, group).permute(0, 1, 3, 2).reshape(batch, h_q, seq).contiguous()
+
+        if any(ctx.needs_input_grad[:3]):
+            ctx.save_for_backward(q, k, v, out, lse_bhs)
+            ctx.meta = (batch, seq, h_q, h_kv, group, head_dim, bq, float(scale))
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, out, lse_bhs = ctx.saved_tensors
+        batch, seq, h_q, h_kv, group, head_dim, bq, scale = ctx.meta
+        bk = batch * h_kv
+        needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
+        use_triton = _use_triton(q)
+
+        delta = _compute_global_bwd_delta(grad_out, out, h_kv=h_kv, group=group)  # [BK, S, G] fp32
+        lse_bkg = (
+            lse_bhs.view(batch, h_kv, group, seq).permute(0, 1, 3, 2).contiguous().view(bk, seq, group)
+        )  # [BK, S, G] fp32
+
         q_bk = (
-            q.view(batch, seq, h_kv, group, head_dim)
+            q.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
             .permute(0, 2, 1, 3, 4)
             .contiguous()
             .view(bk, seq, group, head_dim)
         )
         k_bk = k.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
         v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
-
-        out_bk = torch.empty_like(q_bk)
-        lse = torch.empty((bk, seq, group), device=q.device, dtype=torch.float32)
-
-        for q0 in range(0, seq, bq):
-            q1 = min(q0 + bq, seq)
-            ql = q1 - q0
-            q_c = q_bk[:, q0:q1].view(bk, ql * group, head_dim)
-            k_s = k_bk[:, :q1, :]
-            v_s = v_bk[:, :q1, :]
-
-            scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
-            if use_triton:
-                probs = torch.empty(scores.shape, device=q.device, dtype=q.dtype)
-                lse_c = torch.empty((bk, ql, group), device=q.device, dtype=torch.float32)
-                n_rows = bk * ql * group
-                _global_attn_fwd_softmax_kernel[(n_rows,)](
-                    scores,
-                    probs,
-                    lse_c,
-                    q1,
-                    q0,
-                    ql,
-                    float(scale),
-                    G=group,
-                    BLOCK_K=_GLOBAL_SOFTMAX_BLOCK_K,
-                    num_warps=8,
-                )
-                lse[:, q0:q1, :] = lse_c
-            else:
-                if scale != 1.0:
-                    scores = scores * scale
-                s4 = scores.view(bk, ql, group, q1)
-                q_pos = torch.arange(q0, q1, device=q.device)[:, None]
-                k_pos = torch.arange(q1, device=q.device)[None, :]
-                s4 = s4.masked_fill((k_pos > q_pos)[None, :, None, :], float("-inf"))
-                lse_c = torch.logsumexp(s4, dim=-1)
-                lse[:, q0:q1, :] = lse_c
-                probs = torch.exp(s4 - lse_c.unsqueeze(-1)).to(q.dtype).view(bk, ql * group, q1)
-
-            torch.bmm(probs, v_s, out=out_bk[:, q0:q1].view(bk, ql * group, head_dim))
-
-        ctx.save_for_backward(q_bk, k_bk, v_bk, out_bk, lse)
-        ctx.meta = (batch, seq, h_q, h_kv, group, head_dim, bq, float(scale))
-        return out_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        q_bk, k_bk, v_bk, out_bk, lse = ctx.saved_tensors
-        batch, seq, h_q, h_kv, group, head_dim, bq, scale = ctx.meta
-        bk = batch * h_kv
-        needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
-        use_triton = q_bk.is_cuda and triton is not None
-
         do_bk = (
             grad_out.contiguous()
             .view(batch, seq, h_kv, group, head_dim)
@@ -1347,17 +2000,19 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             .contiguous()
             .view(bk, seq, group, head_dim)
         )
-        delta = (do_bk.float() * out_bk.float()).sum(dim=-1)  # [BK, S, G] fp32
 
         dq_bk = torch.empty_like(q_bk) if needs_q else None
         dk_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None
         dv_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_v else None
+        qk_scale = scale * _LOG2_E
+        stride_ln = seq * group
 
         for q0 in range(0, seq, bq):
             q1 = min(q0 + bq, seq)
             ql = q1 - q0
-            q_c = q_bk[:, q0:q1].view(bk, ql * group, head_dim)
-            do_c = do_bk[:, q0:q1].view(bk, ql * group, head_dim)
+            n_rows = ql * group
+            q_c = q_bk[:, q0:q1].view(bk, n_rows, head_dim)
+            do_c = do_bk[:, q0:q1].view(bk, n_rows, head_dim)
             k_s = k_bk[:, :q1, :]
             v_s = v_bk[:, :q1, :]
 
@@ -1367,22 +2022,26 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             if use_triton:
                 p_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
                 ds_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
-                lse_c = lse[:, q0:q1, :].contiguous()
-                delta_c = delta[:, q0:q1, :].contiguous()
-                n_rows = bk * ql * group
-                _global_attn_bwd_p_ds_kernel[(n_rows, triton.cdiv(q1, _GLOBAL_BWD_BLOCK_K))](
+                _global_attn_bwd_p_ds_kernel[
+                    (triton.cdiv(n_rows, _GLOBAL_BWD_ROWS), triton.cdiv(q1, _GLOBAL_BWD_BLOCK_K), bk)
+                ](
                     scores,
                     dp,
-                    lse_c,
-                    delta_c,
+                    lse_bkg,
+                    delta,
                     p_bf16,
                     ds_bf16,
+                    scores.stride(0),
+                    scores.stride(1),
+                    stride_ln,
+                    n_rows,
                     q1,
-                    q0,
-                    ql,
+                    q0 * group,
+                    qk_scale,
                     scale,
                     G=group,
-                    BLOCK_K=_GLOBAL_BWD_BLOCK_K,
+                    ROWS=_GLOBAL_BWD_ROWS,
+                    COLS=_GLOBAL_BWD_BLOCK_K,
                     num_warps=4,
                 )
             else:
@@ -1391,17 +2050,20 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
                 q_pos = torch.arange(q0, q1, device=q_bk.device)[:, None]
                 k_pos = torch.arange(q1, device=q_bk.device)[None, :]
                 valid = (k_pos <= q_pos)[None, :, None, :]
-                p4 = torch.where(valid, torch.exp(s4 * scale - lse[:, q0:q1, :].unsqueeze(-1)), 0.0)
+                p4 = torch.where(valid, torch.exp(s4 * scale - lse_bkg[:, q0:q1, :].unsqueeze(-1)), 0.0)
                 ds4 = p4 * (dp4 - delta[:, q0:q1, :].unsqueeze(-1)) * scale
-                p_bf16 = p4.to(q_bk.dtype).view(bk, ql * group, q1)
-                ds_bf16 = ds4.to(q_bk.dtype).view(bk, ql * group, q1)
+                p_bf16 = p4.to(q_bk.dtype).view(bk, n_rows, q1)
+                ds_bf16 = ds4.to(q_bk.dtype).view(bk, n_rows, q1)
+            del scores, dp
 
-            if dq_bk is not None:
-                torch.bmm(ds_bf16, k_s, out=dq_bk[:, q0:q1].view(bk, ql * group, head_dim))
-            if dk_f32 is not None:
-                bmm_fp32(ds_bf16.transpose(1, 2), q_c, out=dk_f32[:, :q1, :])
             if dv_f32 is not None:
                 bmm_fp32(p_bf16.transpose(1, 2), do_c, out=dv_f32[:, :q1, :])
+            del p_bf16
+            if dq_bk is not None:
+                torch.bmm(ds_bf16, k_s, out=dq_bk[:, q0:q1].view(bk, n_rows, head_dim))
+            if dk_f32 is not None:
+                bmm_fp32(ds_bf16.transpose(1, 2), q_c, out=dk_f32[:, :q1, :])
+            del ds_bf16
 
         dq = (
             dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
@@ -1421,17 +2083,6 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         return dq, dk, dv, None
 
 
-def _log_global_active_once(q: torch.Tensor, k: torch.Tensor, bq: int) -> None:
-    """Emit a single per-rank INFO line the first time Gemma 4's causal-block global attention runs."""
-    global _global_active_logged
-    if not _global_active_logged:
-        _global_active_logged = True
-        logger.info(
-            f"[gemma4] global fast path active: backend=block_mm "
-            f"q={tuple(q.shape)} kv={tuple(k.shape)} bq={bq} dtype={q.dtype}"
-        )
-
-
 def gemma4_global_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1440,12 +2091,11 @@ def gemma4_global_attention(
     scale: float,
     force: bool = False,
 ) -> torch.Tensor | None:
-    """Pure-causal query-blocked Tensor-Core attention on ``[B, S, H, D]`` for Gemma 4 ``D=512`` global layers.
+    """Pure-causal ``cudnn_causal_forward`` + single-pass query-blocked backward for Gemma 4 ``D=512`` global layers.
 
-    With ``HALO_GEMMA4_GLOBAL_BACKEND=block_mm`` (default), activates when the layer exceeds ``sdpa_flex_sliding``'s
-    2 GiB full-square matmul budget and ``seq <= 4096`` (``2048x8``, ``4096x5``, where Tensor-Core matmul beats
-    mem-efficient SDPA by 2.9-3.5x without ``S >= 8192`` score-HBM overhead). ``block_mm_all`` extends to all ``seq``;
-    ``stock`` disables. Returns ``None`` to fall through to ``sdpa_flex_sliding``.
+    With ``HALO_GEMMA4_GLOBAL_BACKEND=block_mm`` (default), activates across all sequence lengths whenever the layer
+    exceeds ``sdpa_flex_sliding``'s 2 GiB full-square matmul budget (``2048x8``, ``4096x5``, ``8192x1``, ``8192x2``,
+    ``16384x1``). ``stock`` disables. Returns ``None`` to fall through to ``sdpa_flex_sliding``.
     """
     backend = gemma4_global_backend()
     if backend == "stock":
@@ -1454,13 +2104,8 @@ def gemma4_global_attention(
     h_kv = k.shape[2]
     if h_q % h_kv != 0 or seq == 0:
         return None
-    if not force:
-        if not _global_attn_exceeds_matmul_budget(batch, h_q, seq):
-            return None
-        if backend == "block_mm" and seq > _GLOBAL_BLOCK_MM_MAX_SEQ:
-            return None
-    bq = _global_block_q(batch * h_kv, h_q // h_kv, seq)
-    _log_global_active_once(q, k, bq)
+    if not force and not _global_attn_exceeds_matmul_budget(batch, h_q, seq):
+        return None
     return _CausalBlockGlobalAttn.apply(q, k, v, float(scale))
 
 

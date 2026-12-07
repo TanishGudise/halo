@@ -1488,8 +1488,18 @@ def test_gemma4_global_attn_and_qkv_bwd_rows4_ptx(sm_arch):
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
 
     from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _GLOBAL_BWD_BLOCK_K,
+        _GLOBAL_BWD_ROWS,
+        _GLOBAL_DELTA_BLOCK_D,
+        _GLOBAL_DELTA_ROWS,
+        _GLOBAL_SOFTMAX_BLOCK_K,
+        _GLOBAL_SOFTMAX_ROWS,
+        _TWO_TRI_PACK_ROWS,
+        _add_cross_tri_grads_kernel,
+        _global_attn_bwd_delta_kernel,
         _global_attn_bwd_p_ds_kernel,
         _global_attn_fwd_softmax_kernel,
+        _pack_cross_tri_bwd_kernel,
         _qkv_rms_norm_bwd_persistent_kernel,
     )
 
@@ -1541,13 +1551,37 @@ def test_gemma4_global_attn_and_qkv_bwd_rows4_ptx(sm_arch):
                 "scores_ptr": "*fp32",
                 "probs_ptr": "*bf16",
                 "lse_ptr": "*fp32",
+                "stride_sn": "i64",
+                "stride_sm": "i64",
+                "stride_pn": "i64",
+                "stride_pm": "i64",
+                "stride_ln": "i64",
+                "n_rows": "i32",
                 "kv_len": "i32",
-                "q_start": "i32",
-                "ql": "i32",
-                "scale": "fp32",
+                "row0": "i32",
+                "qk_scale": "fp32",
             },
-            {"G": 8, "BLOCK_K": 1024},
-            8,
+            {"G": 8, "ROWS": _GLOBAL_SOFTMAX_ROWS, "BLOCK_K": _GLOBAL_SOFTMAX_BLOCK_K},
+            4,
+        ),
+        (
+            "global_bwd_delta",
+            _global_attn_bwd_delta_kernel,
+            {
+                "do_ptr": "*bf16",
+                "o_ptr": "*bf16",
+                "delta_ptr": "*fp32",
+                "do_sb": "i64",
+                "do_ss": "i64",
+                "do_sh": "i64",
+                "o_sb": "i64",
+                "o_ss": "i64",
+                "o_sh": "i64",
+                "n_tok": "i32",
+                "seq_len": "i32",
+            },
+            {"H_KV": 2, "G": 8, "D": 512, "ROWS": _GLOBAL_DELTA_ROWS, "BLOCK_D": _GLOBAL_DELTA_BLOCK_D},
+            4,
         ),
         (
             "global_bwd_p_ds",
@@ -1559,12 +1593,58 @@ def test_gemma4_global_attn_and_qkv_bwd_rows4_ptx(sm_arch):
                 "delta_ptr": "*fp32",
                 "p_ptr": "*bf16",
                 "ds_ptr": "*bf16",
+                "stride_sn": "i64",
+                "stride_sm": "i64",
+                "stride_ln": "i64",
+                "n_rows": "i32",
                 "kv_len": "i32",
-                "q_start": "i32",
-                "ql": "i32",
+                "row0": "i32",
+                "qk_scale": "fp32",
                 "scale": "fp32",
             },
-            {"G": 8, "BLOCK_K": 512},
+            {"G": 8, "ROWS": _GLOBAL_BWD_ROWS, "COLS": _GLOBAL_BWD_BLOCK_K},
+            4,
+        ),
+        (
+            "two_tri_pack",
+            _pack_cross_tri_bwd_kernel,
+            {
+                "q_ptr": "*bf16",
+                "k_ptr": "*bf16",
+                "v_ptr": "*bf16",
+                "o_ptr": "*bf16",
+                "do_ptr": "*bf16",
+                "lse_ptr": "*fp32",
+                "q_cross_ptr": "*bf16",
+                "k_cross_ptr": "*bf16",
+                "v_cross_ptr": "*bf16",
+                "o_cross_ptr": "*bf16",
+                "do_cross_ptr": "*bf16",
+                "lse_cross_ptr": "*fp32",
+                "seq_pad": "i32",
+                "n_pairs": "i32",
+                "n_tiles_w": "i32",
+                "W": "i32",
+            },
+            {"H_Q": 16, "H_KV": 8, "D": 256, "ROWS": _TWO_TRI_PACK_ROWS, "BLOCK_D": 256},
+            4,
+        ),
+        (
+            "two_tri_add",
+            _add_cross_tri_grads_kernel,
+            {
+                "dq_cross_ptr": "*bf16",
+                "dk_cross_ptr": "*bf16",
+                "dv_cross_ptr": "*bf16",
+                "dq_ptr": "*bf16",
+                "dk_ptr": "*bf16",
+                "dv_ptr": "*bf16",
+                "seq_pad": "i32",
+                "n_pairs": "i32",
+                "n_tiles_r": "i32",
+                "W": "i32",
+            },
+            {"H_Q": 16, "H_KV": 8, "D": 256, "ROWS": _TWO_TRI_PACK_ROWS, "BLOCK_D": 256},
             4,
         ),
     ]
@@ -1724,6 +1804,147 @@ def test_causal_block_global_attn_fwd_bwd_parity_and_budget(monkeypatch):
     torch.testing.assert_close(dk_got, dk_ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(dv_got, dv_ref, rtol=1e-4, atol=1e-4)
 
+    # Also verify cuDNN forward + single-pass query-blocked backward parity (mirrors B300 D=512 global path).
+    cudnn_called: list[tuple[int, ...]] = []
+
+    def fake_cudnn_fwd(qf, kf, vf, sc):
+        cudnn_called.append(tuple(qf.shape))
+        k_rep = kf.repeat_interleave(qf.shape[2] // kf.shape[2], dim=2)
+        v_rep = vf.repeat_interleave(qf.shape[2] // vf.shape[2], dim=2)
+        sc_mat = torch.einsum("bshd,bthd->bhst", qf.float(), k_rep.float()) * sc
+        sc_mat = sc_mat.masked_fill(
+            torch.triu(torch.ones(qf.shape[1], qf.shape[1], dtype=torch.bool), diagonal=1)[None, None],
+            float("-inf"),
+        )
+        lse_bhs = torch.logsumexp(sc_mat, dim=-1)
+        out_c = torch.einsum("bhst,bthd->bshd", torch.exp(sc_mat - lse_bhs.unsqueeze(-1)), v_rep.float()).to(qf.dtype)
+        return out_c, lse_bhs
+
+    monkeypatch.setattr(gemma4_fused_ops, "_try_cudnn_causal_forward", fake_cudnn_fwd)
+    q_c = q.detach().clone().requires_grad_(True)
+    k_c = k.detach().clone().requires_grad_(True)
+    v_c = v.detach().clone().requires_grad_(True)
+    out_c = gemma4_fused_ops.gemma4_global_attention(q_c, k_c, v_c, scale=scale, force=True)
+    dq_c, dk_c, dv_c = torch.autograd.grad(out_c, (q_c, k_c, v_c), grad_out)
+    assert cudnn_called == [(batch, seq, h_q, head_dim)]
+    torch.testing.assert_close(out_c, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dq_c, dq_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dk_c, dk_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dv_c, dv_ref, rtol=1e-4, atol=1e-4)
+
+    # Default block_mm has no <=4096 seq cap: S=8192 and S=16384 dispatch directly when past the 2 GiB budget.
+    monkeypatch.delenv("HALO_GEMMA4_GLOBAL_BACKEND", raising=False)
+    monkeypatch.setattr(gemma4_fused_ops._CausalBlockGlobalAttn, "apply", staticmethod(lambda *a: "dispatched"))
+    assert (
+        gemma4_fused_ops.gemma4_global_attention(
+            torch.empty(1, 8192, 16, 1), torch.empty(1, 8192, 2, 1), torch.empty(1, 8192, 2, 1), scale=1.0
+        )
+        == "dispatched"
+    )
+    assert (
+        gemma4_fused_ops.gemma4_global_attention(
+            torch.empty(1, 16384, 16, 1), torch.empty(1, 16384, 2, 1), torch.empty(1, 16384, 2, 1), scale=1.0
+        )
+        == "dispatched"
+    )
+
+
+def test_fa4_two_tri_zero_copy_sliding_bwd_parity_and_env(monkeypatch):
+    """Zero-copy diagonal + fused cross two-triangle backward matches exact sliding attention (incl. odd B=15)."""
+    from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    # Default OFF, opt-in via HALO_GEMMA4_SLIDING_TWO_TRI=1, and tracked in rank_uniform_settings.
+    monkeypatch.delenv("HALO_GEMMA4_SLIDING_TWO_TRI", raising=False)
+    assert gemma4_fused_ops.gemma4_sliding_two_tri_enabled() is False
+    assert rank_uniform_settings()["HALO_GEMMA4_SLIDING_TWO_TRI"] is False
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa4_bwd", lambda: True)
+    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=False) is False
+
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_TWO_TRI", "1")
+    assert gemma4_fused_ops.gemma4_sliding_two_tri_enabled() is True
+    assert rank_uniform_settings()["HALO_GEMMA4_SLIDING_TWO_TRI"] is True
+    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=False) is True
+    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 1024, 1024, deterministic=False) is False
+    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=True) is False
+
+    def _ref_causal_bwd(dout, q, k, v, out, lse_bhs, *, scale, dq=None, dk=None, dv=None):
+        bsz, slen, h_q, hdim = q.shape
+        h_kv = k.shape[2]
+        grp = h_q // h_kv
+        qf, kf, vf = q.float(), k.float().repeat_interleave(grp, dim=2), v.float().repeat_interleave(grp, dim=2)
+        dof, of = dout.float(), out.float()
+        s_mat = torch.einsum("bshd,bthd->bhst", qf, kf) * scale
+        causal_mask = torch.tril(torch.ones(slen, slen, dtype=torch.bool))[None, None]
+        p = torch.where(causal_mask, torch.exp(s_mat - lse_bhs.unsqueeze(-1)), 0.0)
+        delta = (dof * of).sum(dim=-1).transpose(1, 2).unsqueeze(-1)
+        dp = torch.einsum("bshd,bthd->bhst", dof, vf)
+        ds = p * (dp - delta) * scale
+        dq_r = torch.einsum("bhst,bthd->bshd", ds, kf).to(q.dtype)
+        dk_r = torch.einsum("bhst,bshd->bthd", ds, qf).view(bsz, slen, h_kv, grp, hdim).sum(dim=3).to(k.dtype)
+        dv_r = torch.einsum("bhst,bshd->bthd", p, dof).view(bsz, slen, h_kv, grp, hdim).sum(dim=3).to(v.dtype)
+        if dq is not None:
+            dq.copy_(dq_r)
+            dq_r = dq
+        if dk is not None:
+            dk.copy_(dk_r)
+            dk_r = dk
+        if dv is not None:
+            dv.copy_(dv_r)
+            dv_r = dv
+        return dq_r, dk_r, dv_r
+
+    torch.manual_seed(71)
+    # Test divisible (2, 24, W=8), odd cross batch n_cross=15 (1, 64, W=4 -> mirrors 16384x1), and non-divisible (1, 19, W=8).
+    cases = [
+        (2, 24, 4, 2, 16, 8, False),
+        (1, 64, 4, 2, 16, 4, False),
+        (1, 64, 4, 2, 16, 4, True),
+        (1, 19, 4, 2, 16, 8, False),
+    ]
+    for batch, seq, h_q, h_kv, hdim, win, pad_even in cases:
+        scale = hdim**-0.5
+        q = torch.randn(batch, seq, h_q, hdim, dtype=torch.float32, requires_grad=True)
+        k = torch.randn(batch, seq, h_kv, hdim, dtype=torch.float32, requires_grad=True)
+        v = torch.randn(batch, seq, h_kv, hdim, dtype=torch.float32, requires_grad=True)
+        grad_out = torch.randn_like(q)
+
+        kk = k.repeat_interleave(h_q // h_kv, dim=2)
+        vv = v.repeat_interleave(h_q // h_kv, dim=2)
+        pos = torch.arange(seq)
+        allowed = (pos[None, :] <= pos[:, None]) & ((pos[:, None] - pos[None, :]) < win)
+        scores = (torch.einsum("bshd,bthd->bhst", q, kk) * scale).masked_fill(~allowed[None, None], float("-inf"))
+        lse_bhs = torch.logsumexp(scores, dim=-1).detach()
+        out_ref = torch.einsum("bhst,bthd->bshd", torch.softmax(scores, dim=-1), vv)
+        dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q, k, v), grad_out)
+
+        recorded_calls: list[tuple[int, bool]] = []
+
+        def _hook(do_t, q_t, k_t, v_t, o_t, l_t, *, dq=None, dk=None, dv=None, _sc=scale):
+            recorded_calls.append((q_t.shape[0], dq is not None))
+            return _ref_causal_bwd(do_t, q_t, k_t, v_t, o_t, l_t, scale=_sc, dq=dq, dk=dk, dv=dv)
+
+        dq_g, dk_g, dv_g = gemma4_fused_ops._fa4_two_tri_sliding_bwd_with_fn(
+            grad_out,
+            q.detach(),
+            k.detach(),
+            v.detach(),
+            out_ref.detach(),
+            lse_bhs,
+            window=win,
+            scale=scale,
+            causal_bwd_fn=_hook,
+            pad_cross_even=pad_even,
+        )
+        # Call 1 is zero-copy diagonal (pre-allocated dq passed in); Call 2 is cross blocks.
+        assert recorded_calls[0][1] is True
+        if batch == 1 and seq == 64 and win == 4:
+            assert recorded_calls[0][0] == 16
+            assert recorded_calls[1][0] == (16 if pad_even else 15)
+        torch.testing.assert_close(dq_g, dq_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dk_g, dk_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dv_g, dv_ref, rtol=1e-4, atol=1e-4)
+
 
 def test_fused_gemma4_lm_head_ce_compaction_and_chunk_mem_const(monkeypatch):
     """``fused_gemma4_lm_head_ce`` compacts ignored tokens, tunes ``chunk_mem_const`` to <=2048, and matches eager."""
@@ -1856,7 +2077,7 @@ def test_fused_gemma4_lm_head_ce_compaction_and_chunk_mem_const(monkeypatch):
 
 
 def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
-    """Verify global-attention Triton kernels and vectorized ``ROWS=4`` QKV-RMSNorm backward under ``TRITON_INTERPRET=1``."""
+    """Verify global-attention, two-tri pack/unpack, and ``ROWS=4`` QKV-RMSNorm Triton kernels under ``TRITON_INTERPRET=1``."""
     import os  # noqa: PLC0415
 
     if os.environ.get("TRITON_INTERPRET") != "1":
@@ -1864,8 +2085,12 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
     triton = pytest.importorskip("triton")
 
     from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _LOG2_E,
+        _add_cross_tri_grads_kernel,
+        _compute_global_bwd_delta,
         _global_attn_bwd_p_ds_kernel,
         _global_attn_fwd_softmax_kernel,
+        _pack_cross_tri_bwd_kernel,
         _qkv_rms_norm_bwd_persistent_kernel,
         _qkv_rms_norm_eager,
         _qkv_rms_norm_fwd_kernel,
@@ -1874,9 +2099,20 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
 
     torch.manual_seed(29)
     bk, ql, group, q0, kv_len, scale = 2, 6, 4, 10, 16, 1.0
-    scores = torch.randn(bk, ql * group, kv_len, dtype=torch.float32)
-    dp = torch.randn(bk, ql * group, kv_len, dtype=torch.float32)
-    delta = torch.randn(bk, ql, group, dtype=torch.float32)
+    seq_full = q0 + ql
+    n_rows = ql * group
+    scores = torch.randn(bk, n_rows, kv_len, dtype=torch.float32)
+    dp = torch.randn(bk, n_rows, kv_len, dtype=torch.float32)
+
+    # Verify fused delta kernel directly against eager fp32 dot product.
+    batch, h_kv, h_q, head_dim = 1, bk, bk * group, 32
+    do_4d = torch.randn(batch, seq_full, h_q, head_dim, dtype=torch.float32)
+    o_4d = torch.randn(batch, seq_full, h_q, head_dim, dtype=torch.float32)
+    delta_full = _compute_global_bwd_delta(do_4d, o_4d, h_kv=h_kv, group=group)
+    delta_ref_full = (
+        (do_4d * o_4d).sum(dim=-1).view(batch, seq_full, h_kv, group).permute(0, 2, 1, 3).reshape(bk, seq_full, group)
+    )
+    torch.testing.assert_close(delta_full, delta_ref_full, rtol=1e-5, atol=1e-5)
 
     s4 = scores.view(bk, ql, group, kv_len) * scale
     q_pos = torch.arange(q0, q0 + ql)[:, None]
@@ -1884,23 +2120,146 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
     valid = (k_pos <= q_pos)[None, :, None, :]
     lse_ref = torch.logsumexp(s4.masked_fill(~valid, float("-inf")), dim=-1)
     p_ref = torch.where(valid, torch.exp(s4 - lse_ref.unsqueeze(-1)), 0.0)
-    ds_ref = p_ref * (dp.view(bk, ql, group, kv_len) - delta.unsqueeze(-1)) * scale
+    ds_ref = p_ref * (dp.view(bk, ql, group, kv_len) - delta_full[:, q0 : q0 + ql, :].unsqueeze(-1)) * scale
 
     probs_tri = torch.empty_like(scores)
-    lse_tri = torch.empty((bk, ql, group), dtype=torch.float32)
-    _global_attn_fwd_softmax_kernel[(bk * ql * group,)](
-        scores, probs_tri, lse_tri, kv_len, q0, ql, scale, G=group, BLOCK_K=16
+    lse_full_tri = torch.zeros((bk, seq_full, group), dtype=torch.float32)
+    _global_attn_fwd_softmax_kernel[(triton.cdiv(n_rows, 8), bk)](
+        scores,
+        probs_tri,
+        lse_full_tri,
+        scores.stride(0),
+        scores.stride(1),
+        probs_tri.stride(0),
+        probs_tri.stride(1),
+        seq_full * group,
+        n_rows,
+        kv_len,
+        q0 * group,
+        scale * _LOG2_E,
+        G=group,
+        ROWS=8,
+        BLOCK_K=16,
     )
-    torch.testing.assert_close(lse_tri, lse_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(lse_full_tri[:, q0 : q0 + ql, :], lse_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(probs_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
 
     p_bwd_tri = torch.empty_like(scores)
     ds_bwd_tri = torch.empty_like(scores)
-    _global_attn_bwd_p_ds_kernel[(bk * ql * group, triton.cdiv(kv_len, 16))](
-        scores, dp, lse_tri, delta, p_bwd_tri, ds_bwd_tri, kv_len, q0, ql, scale, G=group, BLOCK_K=16
+    _global_attn_bwd_p_ds_kernel[(triton.cdiv(n_rows, 8), triton.cdiv(kv_len, 16), bk)](
+        scores,
+        dp,
+        lse_full_tri,
+        delta_full,
+        p_bwd_tri,
+        ds_bwd_tri,
+        scores.stride(0),
+        scores.stride(1),
+        seq_full * group,
+        n_rows,
+        kv_len,
+        q0 * group,
+        scale * _LOG2_E,
+        scale,
+        G=group,
+        ROWS=8,
+        COLS=16,
     )
     torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
+
+    # Verify two-tri fused pack and flip-add kernels directly under TRITON_INTERPRET=1 (incl. odd n_cross=3).
+    b2, w2, n_blk2, hq2, hkv2, d2 = 1, 8, 4, 4, 2, 16
+    s2 = w2 * n_blk2
+    n_pairs2 = n_blk2 - 1
+    n_cross2 = b2 * n_pairs2
+    q2 = torch.randn(b2, s2, hq2, d2, dtype=torch.bfloat16)
+    k2 = torch.randn(b2, s2, hkv2, d2, dtype=torch.bfloat16)
+    v2 = torch.randn(b2, s2, hkv2, d2, dtype=torch.bfloat16)
+    o2 = torch.randn(b2, s2, hq2, d2, dtype=torch.bfloat16)
+    do2 = torch.randn(b2, s2, hq2, d2, dtype=torch.bfloat16)
+    l2 = torch.randn(b2, hq2, s2, dtype=torch.float32)
+
+    qc = torch.empty((n_cross2, w2, hq2, d2), dtype=torch.bfloat16)
+    kc = torch.empty((n_cross2, w2, hkv2, d2), dtype=torch.bfloat16)
+    vc = torch.empty((n_cross2, w2, hkv2, d2), dtype=torch.bfloat16)
+    oc = torch.empty((n_cross2, w2, hq2, d2), dtype=torch.bfloat16)
+    doc = torch.empty((n_cross2, w2, hq2, d2), dtype=torch.bfloat16)
+    lc = torch.empty((n_cross2, hq2, w2), dtype=torch.float32)
+    n_tiles_w = triton.cdiv(w2, 4)
+    _pack_cross_tri_bwd_kernel[(n_cross2 * n_tiles_w, hq2)](
+        q2,
+        k2,
+        v2,
+        o2,
+        do2,
+        l2,
+        qc,
+        kc,
+        vc,
+        oc,
+        doc,
+        lc,
+        s2,
+        n_pairs2,
+        n_tiles_w,
+        w2,
+        H_Q=hq2,
+        H_KV=hkv2,
+        D=d2,
+        ROWS=4,
+        BLOCK_D=16,
+    )
+    q_blk = q2.view(b2, n_blk2, w2, hq2, d2)
+    k_blk = k2.view(b2, n_blk2, w2, hkv2, d2)
+    l_blk = l2.view(b2, hq2, n_blk2, w2).transpose(1, 2)
+    torch.testing.assert_close(qc[:, :-1], q_blk[:, 1:, :-1].flip(2).reshape(n_cross2, w2 - 1, hq2, d2))
+    assert float(qc[:, -1].abs().max()) == 0.0
+    torch.testing.assert_close(kc[:, :-1], k_blk[:, :-1, 1:].flip(2).reshape(n_cross2, w2 - 1, hkv2, d2))
+    assert float(kc[:, -1].abs().max()) == 0.0
+    torch.testing.assert_close(lc[:, :, :-1], l_blk[:, 1:, :, :-1].flip(3).reshape(n_cross2, hq2, w2 - 1))
+    assert torch.all(lc[:, :, -1] == 64.0)
+
+    dq_base = torch.randn_like(q2)
+    dk_base = torch.randn_like(k2)
+    dv_base = torch.randn_like(v2)
+    dq_got, dk_got, dv_got = dq_base.clone(), dk_base.clone(), dv_base.clone()
+    dq_c = torch.randn_like(qc)
+    dk_c = torch.randn_like(kc)
+    dv_c = torch.randn_like(vc)
+    n_tiles_r = triton.cdiv(w2 - 1, 4)
+    _add_cross_tri_grads_kernel[(n_cross2 * n_tiles_r, hq2)](
+        dq_c,
+        dk_c,
+        dv_c,
+        dq_got,
+        dk_got,
+        dv_got,
+        s2,
+        n_pairs2,
+        n_tiles_r,
+        w2,
+        H_Q=hq2,
+        H_KV=hkv2,
+        D=d2,
+        ROWS=4,
+        BLOCK_D=16,
+    )
+    dq_ref = dq_base.clone().view(b2, n_blk2, w2, hq2, d2)
+    dk_ref = dk_base.clone().view(b2, n_blk2, w2, hkv2, d2)
+    dv_ref = dv_base.clone().view(b2, n_blk2, w2, hkv2, d2)
+    dq_ref[:, 1:, :-1] = (
+        dq_ref[:, 1:, :-1].float() + dq_c.view(b2, n_pairs2, w2, hq2, d2)[:, :, :-1].flip(2).float()
+    ).to(torch.bfloat16)
+    dk_ref[:, :-1, 1:] = (
+        dk_ref[:, :-1, 1:].float() + dk_c.view(b2, n_pairs2, w2, hkv2, d2)[:, :, :-1].flip(2).float()
+    ).to(torch.bfloat16)
+    dv_ref[:, :-1, 1:] = (
+        dv_ref[:, :-1, 1:].float() + dv_c.view(b2, n_pairs2, w2, hkv2, d2)[:, :, :-1].flip(2).float()
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(dq_got, dq_ref.view_as(q2))
+    torch.testing.assert_close(dk_got, dk_ref.view_as(k2))
+    torch.testing.assert_close(dv_got, dv_ref.view_as(v2))
 
     for k_eq_v, seq in ((False, 7), (True, 9)):
         h_q, h_kv, head_dim = 4, 2, 64

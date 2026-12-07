@@ -29,8 +29,10 @@ from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_
 from halo.kernels.gemma4_fused_ops import (
     GEMMA4_GLOBAL_BACKEND_ENV,
     GEMMA4_SLIDING_BACKEND_ENV,
+    GEMMA4_SLIDING_TWO_TRI_ENV,
     gemma4_global_backend,
     gemma4_sliding_backend,
+    gemma4_sliding_two_tri_enabled,
 )
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
@@ -71,6 +73,7 @@ def rank_uniform_settings() -> dict[str, object]:
         EP2_SYNC_FREE_ENV: ep2_sync_free_enabled(),
         EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
         GEMMA4_SLIDING_BACKEND_ENV: gemma4_sliding_backend(),
+        GEMMA4_SLIDING_TWO_TRI_ENV: gemma4_sliding_two_tri_enabled(),
         GEMMA4_GLOBAL_BACKEND_ENV: gemma4_global_backend(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
@@ -99,6 +102,7 @@ def agree_rank_uniform_env() -> None:
         "FLASH_ATTENTION_DETERMINISTIC which attention backend a head_dim-256 model loads (FA4 or its "
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_GEMMA4_SLIDING_BACKEND which fast kernel Gemma 4's D=256 sliding layers run (fa4_fa2, fa2 or stock), "
+        "HALO_GEMMA4_SLIDING_TWO_TRI whether Gemma 4's D=256 sliding backward uses zero-copy diagonal + fused cross FA4, "
         "HALO_GEMMA4_GLOBAL_BACKEND which fast kernel Gemma 4's D=512 global layers run (block_mm or stock), "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
