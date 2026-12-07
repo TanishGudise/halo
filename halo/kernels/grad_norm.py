@@ -1,11 +1,7 @@
 """The sum of squares of many gradient shards, fp32-accumulated, in one Triton launch per dtype for up to
-:data:`_MAX_TENSORS_PER_LAUNCH` shards, for the clip's global L2 norm. ``torch._foreach_norm`` launches about a kernel
-per shard (604 a step on Gemma 4 26B-A4B under EP2) and reads them at well under the bandwidth one launch over all of
-them reaches.
-
-Not bit for bit ``_foreach_norm``: the squares sum in another order, and without its per-shard root and re-square, so
-the norm (and the clip coefficient) can move in its last bits. The partition is fixed by the shapes, so the result is
-the same from run to run."""
+:data:`_MAX_TENSORS_PER_LAUNCH` shards, for the clip's global L2 norm, where ``torch._foreach_norm`` launches about a
+kernel per shard. Not bit for bit ``_foreach_norm`` (another summation order, no per-shard root), so the norm can move
+in its last bits; the partition follows the shapes, so it repeats run to run."""
 
 from __future__ import annotations
 

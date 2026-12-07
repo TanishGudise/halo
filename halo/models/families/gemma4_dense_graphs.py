@@ -1,18 +1,8 @@
-"""CUDA graphs for Gemma 4's dense decoder segments on small static batches (``HALO_GEMMA4_DENSE_GRAPHS``, off by
-default).
-
-A host-bound small batch spends its step launching the dense half of every decoder layer: the attention block, the
-post-attention norm chain, the dense MLP and the router (segment ``a``), and the post-FFN norm chain (segment
-``b``). The MoE between them stays eager: DeepEP's dispatch reads per-expert counts on the host and sizes its buffers
-from them. Each segment is captured once per layer and per input geometry with ``torch.cuda.make_graphed_callables``
-after a few eager calls, then replayed forward and backward. A replay launches the kernels the eager call launched,
-with the arguments it launched them with.
-
-A graph bakes its tensors' addresses, so a layer's parameters must keep theirs: under FSDP2 the decoder groups keep
-their unsharded storage across reshards (``keep_unsharded_storage``, ``halo/distributed/fsdp.py``). A call whose
-parameters moved anyway drops its layer to eager for the rest of the run. A call that needs Python inside the
-segment runs eager: a module hook, KV sharing, a cache, gradient checkpointing, the MLP-overlap streams, or extra
-attention keyword arguments."""
+"""CUDA graphs over Gemma 4's dense decoder segments, or whole layers over the sync-free EP2 exchange, on small
+static batches (``HALO_GEMMA4_DENSE_GRAPHS``, off by default): each segment captured once per layer and geometry with
+``torch.cuda.make_graphed_callables`` after a few eager calls and replayed, bit for bit the eager call; tensor keyword
+arguments are graph inputs, scalar ones key the graph, and every reason a call runs eager is logged once. Why, and
+when a layer stays eager: agent-docs/models/gemma4.md#dense-graphs."""
 
 from __future__ import annotations
 
@@ -39,6 +29,7 @@ _EXPERT_PREFIX = "experts."
 # Tensor attributes a dispatch inside a segment reads (Gemma 4's pure-causal sliding-mask tag).
 _TAG_PREFIX = "_halo"
 _STATE_ATTR = "_halo_dense_graphs"
+_SCALARS = (bool, int, float, str, type(None))
 _logged: set[str] = set()
 
 
@@ -50,6 +41,42 @@ def _log_once(key: str, message: str) -> None:
     if key not in _logged:
         _logged.add(key)
         logger.info(message)
+
+
+def log_eager(reason: str) -> None:
+    """Say once why Gemma 4's layers run eager, so a run whose dense graphs capture nothing says why."""
+    _log_once(f"eager:{reason}", f"Gemma 4 dense graphs: a layer runs eager for {reason}")
+
+
+def flatten_kwargs(kwargs: dict) -> tuple[tuple, list[torch.Tensor]] | None:
+    """``(spec, tensors)``: each keyword argument in name order as a scalar, a tensor or a tuple of tensors; ``None``
+    for any other value, which a graph cannot take."""
+    spec, tensors = [], []
+    for name in sorted(kwargs):
+        value = kwargs[name]
+        if isinstance(value, torch.Tensor):
+            spec.append((name, "tensor", None))
+            tensors.append(value)
+        elif isinstance(value, (tuple, list)) and value and all(isinstance(v, torch.Tensor) for v in value):
+            spec.append((name, "tensors", len(value)))
+            tensors.extend(value)
+        elif isinstance(value, _SCALARS):
+            spec.append((name, "scalar", value))
+        else:
+            return None
+    return tuple(spec), tensors
+
+
+def unflatten_kwargs(spec: tuple, tensors) -> dict:
+    kwargs, it = {}, iter(tensors)
+    for name, kind, value in spec:
+        if kind == "tensor":
+            kwargs[name] = next(it)
+        elif kind == "tensors":
+            kwargs[name] = tuple(next(it) for _ in range(value))
+        else:
+            kwargs[name] = value
+    return kwargs
 
 
 class _LayerGraphs:
@@ -126,10 +153,18 @@ def _static_refusal(layer: nn.Module) -> str | None:
 
 
 def layer_refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: dict) -> str | None:
-    """Why this call of ``layer`` must run eager, else ``None``. The layer's own hooks (FSDP2's, the unit hooks)
-    run around the segments and do not count; a hook on a module inside them would be skipped by a replay."""
+    """Why this call of ``layer`` must run eager, else ``None``, logged once per reason. The layer's own hooks (FSDP2's,
+    the unit hooks) run around the segments and do not count; a hook on a module inside them would be skipped by a
+    replay."""
     if not dense_graphs_enabled():
         return "disabled"
+    reason = _refusal(layer, hidden_states, cache, kwargs)
+    if reason is not None:
+        log_eager(reason)
+    return reason
+
+
+def _refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: dict) -> str | None:
     if not (hidden_states.is_cuda and layer.training and torch.is_grad_enabled()):
         return "not a CUDA training call"
     if hidden_states.shape[:-1].numel() > MAX_TOKENS:
@@ -138,15 +173,13 @@ def layer_refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: 
         return "already capturing"
     if cache is not None:
         return "a cache"
-    if any(value is not None and value is not False for value in kwargs.values()):
-        return f"attention keyword arguments {sorted(kwargs)}"
+    if flatten_kwargs(kwargs) is None:
+        return f"keyword arguments a graph cannot take ({sorted(kwargs)})"
     if _global_hooks():
         return "a global module hook"
     state = _state(layer)
     if not hasattr(state, "static_refusal"):
         state.static_refusal = _static_refusal(layer)
-        if state.static_refusal is not None:
-            _log_once(f"static:{state.static_refusal}", f"Gemma 4 dense graphs: eager for {state.static_refusal}")
     return state.static_refusal
 
 
@@ -172,8 +205,8 @@ class _Segment(nn.Module):
         return self._fn(self._layer, *(next(it) if present else None for present in self._present))
 
 
-def _key(name: str, inputs: Sequence[torch.Tensor | None]) -> tuple:
-    return (name,) + tuple(
+def _key(name: str, inputs: Sequence[torch.Tensor | None], extra: tuple = ()) -> tuple:
+    return (name, extra) + tuple(
         None
         if t is None
         else (
@@ -206,15 +239,20 @@ def run_segment(
     *,
     graphable: bool,
     with_experts: bool = False,
+    key_extra: tuple = (),
 ):
     """``fn(layer, *inputs)``, replayed from a graph once this layer has run this segment and geometry
-    ``WARMUP_CALLS`` times eagerly and ``graphable`` (``layer_refusal`` found nothing). Bit for bit the eager call."""
-    if not graphable or any(t is not None and not isinstance(t, torch.Tensor) for t in inputs):
+    ``WARMUP_CALLS`` times eagerly and ``graphable`` (``layer_refusal`` found nothing). Bit for bit the eager call.
+    ``key_extra`` holds what else ``fn`` bakes in (the scalar keyword arguments), so another value captures anew."""
+    if not graphable:
+        return fn(layer, *inputs)
+    if any(t is not None and not isinstance(t, torch.Tensor) for t in inputs):
+        log_eager(f"a non-tensor input to segment {name}")
         return fn(layer, *inputs)
     state = _state(layer)
     if state.refused is not None:
         return fn(layer, *inputs)
-    key = _key(name, inputs)
+    key = _key(name, inputs, key_extra)
     params = segment_parameters(layer, with_experts=with_experts)
     entry = state.graphed.get(key)
     if entry is not None:

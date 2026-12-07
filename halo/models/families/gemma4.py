@@ -40,7 +40,15 @@ from halo.kernels.gemma4_norms import (
 )
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
 from halo.models.attention.selection import flash_attention_deterministic
-from halo.models.families.gemma4_dense_graphs import layer_refusal, run_segment, whole_layer_graphable
+from halo.models.families.gemma4_dense_graphs import (
+    dense_graphs_enabled,
+    flatten_kwargs,
+    layer_refusal,
+    log_eager,
+    run_segment,
+    unflatten_kwargs,
+    whole_layer_graphable,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -347,16 +355,17 @@ def _segment_a(
     return residual, mlp_out, h_moe_flat, top_k_weights, top_k_index
 
 
-def _graphed_segment_a(layer, hidden_states, cos, sin, attention_mask, position_ids):
-    """Segment ``a`` over tensors only, as a graph captures it: ``layer_refusal`` admitted no cache, KV sharing or
-    attention keyword argument, so none is passed."""
-    return _segment_a(layer, hidden_states, (cos, sin), attention_mask, position_ids, {}, None, {})
+def _graphed_segment_a(layer, hidden_states, cos, sin, attention_mask, position_ids, *kwarg_tensors, spec=()):
+    """Segment ``a`` over tensors only, as a graph captures it: ``layer_refusal`` admitted no cache or KV sharing, and
+    the keyword arguments come back from ``spec`` (their names and scalars) and ``kwarg_tensors``."""
+    kwargs = unflatten_kwargs(spec, kwarg_tensors)
+    return _segment_a(layer, hidden_states, (cos, sin), attention_mask, position_ids, {}, None, kwargs)
 
 
-def _graphed_layer(layer, hidden_states, cos, sin, attention_mask, position_ids):
+def _graphed_layer(layer, hidden_states, cos, sin, attention_mask, position_ids, *kwarg_tensors, spec=()):
     """The whole decoder layer over tensors only, when its experts exchange tokens with no host decision."""
     residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _graphed_segment_a(
-        layer, hidden_states, cos, sin, attention_mask, position_ids
+        layer, hidden_states, cos, sin, attention_mask, position_ids, *kwarg_tensors, spec=spec
     )
     experts_out = layer.experts(h_moe_flat, top_k_index, top_k_weights)
     return _segment_b(layer, mlp_out, experts_out, residual)
@@ -394,6 +403,8 @@ def _decoder_layer_forward(upstream):
         **kwargs,
     ) -> torch.Tensor:
         if not _can_use_fused_moe_chain(self, hidden_states):
+            if dense_graphs_enabled() and hidden_states.is_cuda:
+                log_eager("the upstream layer forward (the fused MoE chain does not apply)")
             return upstream(
                 self,
                 hidden_states,
@@ -409,24 +420,28 @@ def _decoder_layer_forward(upstream):
         if not (_MLP_OVERLAP_ENABLED or _MLP_OVERLAP_FWD_ENABLED):
             graphable = layer_refusal(self, hidden_states, cache, kwargs) is None
             has_ple = bool(self.hidden_size_per_layer_input)
-            if graphable and not has_ple and whole_layer_graphable(self):
+            if graphable:
                 cos, sin = position_embeddings
+                spec, kwarg_tensors = flatten_kwargs(kwargs)
+                inputs = (hidden_states, cos, sin, attention_mask, position_ids, *kwarg_tensors)
+            if graphable and not has_ple and whole_layer_graphable(self):
                 return run_segment(
                     self,
                     "layer",
-                    _graphed_layer,
-                    (hidden_states, cos, sin, attention_mask, position_ids),
+                    functools.partial(_graphed_layer, spec=spec),
+                    inputs,
                     graphable=True,
                     with_experts=True,
+                    key_extra=spec,
                 )
             if graphable:
-                cos, sin = position_embeddings
                 residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = run_segment(
                     self,
                     "a",
-                    _graphed_segment_a,
-                    (hidden_states, cos, sin, attention_mask, position_ids),
+                    functools.partial(_graphed_segment_a, spec=spec),
+                    inputs,
                     graphable=True,
+                    key_extra=spec,
                 )
             else:
                 residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _segment_a(
@@ -444,6 +459,8 @@ def _decoder_layer_forward(upstream):
                 self, "b", _segment_b, (mlp_out, experts_out, residual), graphable=graphable and not has_ple
             )
         else:
+            if dense_graphs_enabled():
+                log_eager("the MLP-overlap streams (HALO_GEMMA4_MLP_OVERLAP / _FWD)")
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
             hidden_states, _ = self.self_attn(

@@ -1,21 +1,8 @@
-"""A sync-free expert exchange for two-rank EP on small batches (``HALO_EP2_SYNC_FREE``, off by default).
-
-DeepEP's dispatch reads per-expert receive counts on the host and sizes its buffers from them, so every MoE layer
-stalls the host once per forward and splits the layer around a host decision. At two EP ranks and a few thousand
-tokens a static exchange moves little: each rank all-gathers both ranks' tokens, routing ids and gate weights; sorts
-the slots its own experts hold, sending every other slot to a sentinel group past them; runs the grouped expert FFN
-over its experts' groups; gathers each token's weighted sum over those slots; and reduce-scatters, so each rank gets
-its own tokens' sum over both ranks' experts. Every shape is fixed by the token count and ``top_k``, nothing is read
-back, and the backward is the same exchange reversed (a reduce-scatter's gradient is an all-gather).
-
-The per-rank partial is the sum DeepEP's receiving rank forms over its local slots (``MoEWeightedUnpermute``, slot
-order), rounded to the activation dtype; the reduce-scatter then adds the two ranks' partials, as DeepEP's combine
-does. Whether each expert row matches DeepEP's bit for bit depends on the grouped GEMM taking the same tile path for
-the same group sizes, so the path is validated against DeepEP on GPU and documented as fp32-close until then.
-
-Both ranks must hold the same token count (fixed-length rows do), checked once on the first call, and the count must
-fit ``HALO_EP2_SYNC_FREE_TOKENS`` (default 4096): a larger micro-batch raises on every rank rather than splitting the
-ranks across two exchanges."""
+"""A sync-free expert exchange for two-rank EP on small batches (``HALO_EP2_SYNC_FREE``, off by default): each rank
+all-gathers both ranks' tokens and routing, runs its own experts' slots through the grouped FFN with every shape fixed
+and nothing read back to the host, and reduce-scatters the weighted sums, so an EP layer can sit inside a CUDA graph.
+Both ranks hold the same token count, at most ``HALO_EP2_SYNC_FREE_TOKENS``. Design and numerics:
+agent-docs/parallelism/expert-parallelism.md#sync-free-ep2-exchange."""
 
 from __future__ import annotations
 

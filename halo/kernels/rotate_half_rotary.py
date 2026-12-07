@@ -1,14 +1,8 @@
-"""Rotate-half rotary on one tensor, ``x * cos + rotate_half(x) * sin`` with ``cos``/``sin`` broadcast over the heads,
-as one Triton launch forward and one backward. Each product and the sum round to the input dtype where transformers'
-eager expression rounds them, so a bf16 or fp16 call is bit for bit the eager one, forward and backward. That holds
-only with FMA contraction off (:data:`COMPILE_OPTIONS`): LLVM narrows each fp32 product rounded to bf16 into a native
-bf16 multiply, and with fusion on the backend contracts it into the sum as ``fma.rn.bf16``, dropping the product's
-rounding (on B300 that moved 11-23% of the elements off eager).
-
-It serves Gemma 4's single-tensor ``apply_rotary_pos_emb``, which Liger's ``(q, k, cos, sin)`` kernel cannot take
-(upstream Liger leaves Gemma 4's rotary eager for that reason). Proportional rotary needs nothing of its own: its
-``cos``/``sin`` span the whole head with ``cos = 1`` and ``sin = 0`` on the unrotated tail, which the same arithmetic
-passes through exactly."""
+"""Rotate-half rotary on one tensor, ``x * cos + rotate_half(x) * sin``, as one Triton launch forward and one backward,
+bit for bit transformers' eager expression in bf16/fp16: each product and the sum round where eager rounds them, which
+holds only with FMA contraction off (:data:`COMPILE_OPTIONS`). It serves Gemma 4's single-tensor
+``apply_rotary_pos_emb``, which Liger's ``(q, k, cos, sin)`` kernel cannot take; proportional rotary passes through
+exactly (``cos = 1``, ``sin = 0`` on the unrotated tail)."""
 
 from __future__ import annotations
 
@@ -29,7 +23,9 @@ _FUSED_ROTARY_ENABLED = env_flag("HALO_FUSED_ROTARY", True)
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
 # Elements of one half-head tile a program holds per operand.
 _TILE_ELEMENTS = 2048
-# Compile options of every launch: no product contracted into the sum, as eager rounds it before adding.
+# Compile options of every launch: no product contracted into the sum, as eager rounds it before adding. With fusion on,
+# LLVM narrows each fp32 product rounded to bf16 into a native bf16 multiply and the backend contracts it into the sum
+# as ``fma.rn.bf16``, dropping the product's rounding (on B300 that moved 11-23% of the elements off eager).
 COMPILE_OPTIONS = {"enable_fp_fusion": False}
 
 

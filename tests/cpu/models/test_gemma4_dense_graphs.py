@@ -184,8 +184,10 @@ def test_the_refusals(monkeypatch):
     assert graphs.layer_refusal(layer, torch.zeros(1, 6, 64), None, {}) == "not a CUDA training call"
     assert "tokens" in graphs.layer_refusal(layer, _cuda_like(1, graphs.MAX_TOKENS + 1, 64), None, {})
     assert graphs.layer_refusal(layer, hidden, object(), {}) == "a cache"
-    assert "keyword" in graphs.layer_refusal(layer, hidden, None, {"cu_seq_lens_q": torch.zeros(2)})
-    assert graphs.layer_refusal(layer, hidden, None, {"output_attentions": False}) is None
+    # The single-document varlen set the collator adds is graph input and key, not a refusal.
+    varlen = {"cu_seq_lens_q": torch.zeros(2), "max_length_q": 6, "output_attentions": False}
+    assert graphs.layer_refusal(layer, hidden, None, varlen) is None
+    assert "keyword" in graphs.layer_refusal(layer, hidden, None, {"extra": {"a": 1}})
     hooked, _ = _layer()
     hooked.mlp.register_forward_hook(lambda *args: None)
     assert graphs.layer_refusal(hooked, hidden, None, {}) == "a hook on mlp"
@@ -215,6 +217,71 @@ class _StaticExperts(nn.Module):
 
     def takes_sync_free_exchange(self) -> bool:
         return self.takes
+
+
+def _forward_with_varlen(layer, cfg, *, seq: int = 6, max_length: int = 6):
+    """The patched forward on one row with the single-document varlen set Halo's collator adds, graphed if the
+    manager admits it (refusals patched away: CPU tensors stand in for the CUDA call)."""
+    torch.manual_seed(3)
+    x = torch.randn(1, seq, 64, requires_grad=True)
+    pos_emb = Gemma4TextRotaryEmbedding(cfg)(x, torch.arange(seq).unsqueeze(0), "sliding_attention")
+    cu = torch.tensor([0, seq], dtype=torch.int32)
+    varlen = {"cu_seq_lens_q": cu, "cu_seq_lens_k": cu, "max_length_q": max_length, "max_length_k": max_length}
+    forward = gemma4_family._decoder_layer_forward(gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
+    with patch.object(gemma4_family, "_can_use_fused_moe_chain", return_value=True):
+        out = forward(layer, x, shared_kv_states={}, position_embeddings=pos_emb, **varlen)
+    out.backward(torch.ones_like(out))
+    return out.detach(), x.grad
+
+
+def test_the_varlen_keyword_arguments_ride_into_the_graph_and_replay_bit_for_bit(monkeypatch, fake_capture):
+    """Gate A captured nothing: the trainer's varlen set was refused as attention keyword arguments, silently. They
+    are graph inputs now, reach the attention on every replay, and the replayed layer trains as eager does."""
+    layer, cfg = _layer()
+    eager_out, eager_dx = _forward_with_varlen(layer, cfg)
+    layer.zero_grad(set_to_none=True)
+    seen = []
+    layer.self_attn.register_forward_pre_hook(lambda m, args, kwargs: seen.append(sorted(kwargs)), with_kwargs=True)
+    monkeypatch.setattr(gemma4_family, "layer_refusal", lambda *args: None)
+    for call in range(graphs.WARMUP_CALLS + 3):
+        out, dx = _forward_with_varlen(layer, cfg)
+        assert torch.equal(out, eager_out) and torch.equal(dx, eager_dx), call
+        layer.zero_grad(set_to_none=True)
+    # Segments a and b, each captured once.
+    assert len(fake_capture.calls) == 2 and graphs.captured_segments(layer) == 2
+    module, samples, _ = fake_capture.calls[0]
+    # hidden_states, cos, sin (no mask, no position_ids here), then the two cu_seq_lens tensors.
+    assert len(samples) == 5 and [s.dtype for s in samples[-2:]] == [torch.int32, torch.int32]
+    assert all({"cu_seq_lens_q", "max_length_q"} <= set(keys) for keys in seen)
+    # Another scalar value keys a graph of its own.
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        _forward_with_varlen(layer, cfg, max_length=7)
+    assert graphs.captured_segments(layer) == 3
+
+
+def test_every_refusal_is_logged_once(monkeypatch, caplog):
+    layer, _ = _layer()
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    graphs._logged.clear()
+    with caplog.at_level("INFO", logger=graphs.__name__):
+        for _ in range(3):
+            assert graphs.layer_refusal(layer, _cuda_like(1, 6, 64), object(), {}) == "a cache"
+    assert sum("runs eager for a cache" in record.message for record in caplog.records) == 1
+
+
+def test_the_upstream_exits_say_why_they_skip_the_graphs(monkeypatch, caplog):
+    """A layer the fused chain does not cover runs the upstream forward, which no graph reaches."""
+    layer, cfg = _layer()
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    graphs._logged.clear()
+    x = _cuda_like(1, 6, 64)
+    forward = gemma4_family._decoder_layer_forward(lambda *args, **kwargs: "upstream")
+    with (
+        caplog.at_level("INFO", logger=graphs.__name__),
+        patch.object(gemma4_family, "_can_use_fused_moe_chain", return_value=False),
+    ):
+        assert forward(layer, x) == "upstream"
+    assert any("fused MoE chain does not apply" in record.message for record in caplog.records)
 
 
 def test_the_whole_layer_graphs_only_over_a_static_exchange():
