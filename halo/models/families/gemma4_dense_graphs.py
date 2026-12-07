@@ -16,14 +16,15 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.nn as nn
 
-from halo.env import env_flag
+from halo.env import env_flag, env_positive_int
 
 logger = logging.getLogger(__name__)
 
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
-# Tokens per rank above which a step is no longer launch-bound enough to repay a graph's memory (Gate A3: 1024x1
-# 1.82x over base, 2048x1 and 4096x1 slower than at b42 with the graphs on).
-MAX_TOKENS = 1024
+MAX_TOKENS_ENV = "HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS"
+# Tokens per rank above which segment a stays eager. The whole-layer graph stops lower, at the sync-free exchange's own
+# cap (HALO_EP2_SYNC_FREE_TOKENS, 1024), past which the experts take DeepEP and the MoE runs eager after segment a.
+MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2

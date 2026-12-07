@@ -81,3 +81,13 @@ def _reset_shared_filesystem_consensus():
     filesystem = sys.modules.get("halo.runtime.filesystem")
     if filesystem is not None:
         filesystem._shared_filesystem_consensus = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_fsdp_batch_tokens():
+    """Drop the per-run token count a trainer's wrap leaves in ``halo.distributed.fsdp``, which picks the ZeRO-2 unit
+    size, so a later test sees the plain default. Reset only when the module was imported."""
+    yield
+    fsdp = sys.modules.get("halo.distributed.fsdp")
+    if fsdp is not None:
+        fsdp._batch_tokens = None

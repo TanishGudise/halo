@@ -7,6 +7,9 @@ address across steps (``keep_unsharded_storage``) and train bit for bit as witho
 
 import gc
 import json
+import os
+import subprocess
+import sys
 import warnings
 import weakref
 from pathlib import Path
@@ -26,6 +29,7 @@ from halo.distributed import fsdp
 from halo.models.families import gemma4 as gemma4_family
 from halo.models.families import gemma4_dense_graphs as graphs
 from tests.common.gloo import run_gloo_ranks
+from tests.common.repo import REPO_ROOT
 
 
 def _layer(seed: int = 11) -> tuple[Gemma4TextDecoderLayer, Gemma4TextConfig]:
@@ -401,13 +405,27 @@ def test_the_whole_layer_graphs_only_over_a_static_exchange():
     assert not graphs.whole_layer_graphable(capped, 2048)
 
 
-def test_the_graphs_stop_at_1024_tokens(monkeypatch):
-    """Gate A3: 1024x1 ran 1.82x over base with the graphs; 2048x1 and 4096x1 ran slower than without them."""
-    assert graphs.MAX_TOKENS == 1024
+def test_segment_a_graphs_up_to_4096_tokens_and_the_whole_layer_up_to_the_exchange_cap(monkeypatch):
+    """Segment a, which holds no collective, captures at 2048x1 and 4096x1 too; the whole layer stops where the
+    sync-free exchange does (1024 tokens), past which DeepEP runs eager after segment a."""
+    assert graphs.MAX_TOKENS == 4096
     monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
     layer, _ = _layer()
-    assert graphs.layer_refusal(layer, _cuda_like(1, 1024, 64), None, {}) is None
-    assert "tokens" in graphs.layer_refusal(layer, _cuda_like(1, 1025, 64), None, {})
+    for tokens in (1024, 2048, 4096):
+        assert graphs.layer_refusal(layer, _cuda_like(1, tokens, 64), None, {}) is None, tokens
+    assert "tokens" in graphs.layer_refusal(layer, _cuda_like(1, 4097, 64), None, {})
+    capped = _Toy()
+    capped.experts = _StaticExperts()
+    assert graphs.whole_layer_graphable(capped, 1024)
+    assert not graphs.whole_layer_graphable(capped, 2048) and not graphs.whole_layer_graphable(capped, 4096)
+
+
+def test_the_segment_a_cap_is_set_by_its_env():
+    probe = "from halo.models.families import gemma4_dense_graphs as g; print(g.MAX_TOKENS)"
+    env = {**os.environ, graphs.MAX_TOKENS_ENV: "1024"}
+    done = subprocess.run([sys.executable, "-c", probe], env=env, cwd=REPO_ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == "1024"
 
 
 def test_the_whole_layer_segment_captures_the_expert_banks_too(fake_capture):

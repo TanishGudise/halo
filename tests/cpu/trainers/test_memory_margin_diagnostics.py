@@ -104,7 +104,10 @@ def test_the_released_buffers_line_logs_on_the_main_process_only(monkeypatch, ma
     monkeypatch.setattr("halo.trainers.distributed_trainer.free_unclaimed_ep_buffers", lambda: 2)
     monkeypatch.setattr("halo.trainers.distributed_trainer.barrier", lambda: None)
 
-    DistributedTrainerMixin.cleanup_ep(types.SimpleNamespace(_ep_layers=lambda: []))
+    # cleanup_ep releases the model's Gemma 4 dense graphs first; a plain module holds none.
+    DistributedTrainerMixin.cleanup_ep(
+        types.SimpleNamespace(_ep_layers=lambda: [], _top_level_model=torch.nn.Identity)
+    )
 
     assert recorder.info.called is main
 

@@ -7,9 +7,11 @@ import dataclasses
 import datetime
 import functools
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -35,6 +37,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, fsdp2_modules, mixed_precision_policy
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.trainers.parallelism import mode_setup
 from tests.common.checkpoint_io import load_context, safetensors_state_dict, save_context, shard_store_context
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import make_parallelism_config
@@ -618,6 +621,43 @@ def test_the_layers_per_unit_override_widens_zero2_units_only(single_rank_mesh, 
     states = [layer._get_fsdp_state() for layer in model.model.layers]
     units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
     assert units == expected and groups == len(expected) + 2, (units, groups)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "env", "expected"),
+    [
+        (None, None, 2),
+        (1024, None, 10),
+        (4096, None, 10),
+        (4097, None, 2),
+        (16384, None, 2),
+        (1024, "3", 3),
+        (16384, "6", 6),
+    ],
+)
+def test_the_unit_size_follows_the_batch_tokens_unless_set(monkeypatch, tokens, env, expected):
+    """Gate B4: a micro-batch of at most 4,096 tokens per rank groups ten layers, a larger one two; the env var wins."""
+    if env is None:
+        monkeypatch.delenv(fsdp.LAYERS_PER_UNIT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(fsdp.LAYERS_PER_UNIT_ENV, env)
+    fsdp.set_batch_tokens(tokens)
+    assert fsdp.zero2_layers_per_unit() == expected
+    assert fsdp.layers_per_shard_group(reshard_after_forward=True) == 1, "ZeRO-3 always keeps one layer per group"
+
+
+def test_the_batch_tokens_come_from_the_config():
+    assert fsdp.config_batch_tokens(SimpleNamespace(max_length=2048, per_device_train_batch_size=1)) == 2048
+    assert fsdp.config_batch_tokens(SimpleNamespace(max_length=1024, per_device_train_batch_size=16)) == 16384
+    assert fsdp.config_batch_tokens(SimpleNamespace(per_device_train_batch_size=4)) is None, "no max_length: no hint"
+    assert fsdp.config_batch_tokens(SimpleNamespace(max_length=None, per_device_train_batch_size=4)) is None
+
+
+def test_the_trainer_sets_the_batch_tokens_before_it_wraps():
+    """Read where the wrap starts, before any branch shards a layer, so every mode groups by the same count."""
+    source = inspect.getsource(mode_setup.ModeSetupMixin._wrap_for_parallel_mode)
+    body = source.split('"""', 2)[2]
+    assert body.lstrip().startswith("set_batch_tokens(config_batch_tokens(self.args))"), body[:200]
 
 
 def test_the_unit_hooks_internals_exist(single_rank_mesh):
