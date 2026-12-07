@@ -610,10 +610,22 @@ def _can_use_fused_gemma4_head(
     logits_to_keep: int | torch.Tensor,
     kwargs: dict,
 ) -> bool:
-    """Whether ``Gemma4ForConditionalGeneration.forward`` can run fused LM-head + softcap + CE without logits."""
-    if not (_FUSED_HEAD_ENABLED and skip_logits is True and _has_liger_flce()):
+    """Whether ``Gemma4ForConditionalGeneration.forward`` can run fused LM-head + softcap + CE without logits.
+
+    Matches ``halo/model_loading/liger/cross_entropy.py:_resolve_fused_scoring``: when ``skip_logits`` is omitted
+    (which happens under ``Gemma4ForConditionalGeneration`` because ``finalize_liger_after_direct_load`` clears
+    ``training_config.use_liger_kernel``), a training forward with labels takes the fused head automatically while
+    ``skip_logits=False`` or eval calls stay on upstream's logits path.
+    """
+    if not (_FUSED_HEAD_ENABLED and _has_liger_flce()):
         return False
-    if labels is None and shift_labels is None:
+    has_labels = labels is not None or shift_labels is not None
+    if not has_labels:
+        return False
+    effective_skip = (model.training and has_labels) if skip_logits is None else bool(skip_logits)
+    if not effective_skip:
+        return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return False
     if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
         return False
@@ -890,7 +902,8 @@ def _conditional_gen_forward(upstream):
         model_kwargs.pop("skip_logits", None)
         model_kwargs.pop("shift_labels", None)
         model_kwargs.pop("use_token_scaling", None)
-        return_token_accuracy = bool(model_kwargs.pop("return_token_accuracy", False))
+        # Default True so DistributedSFTTrainer._record_loss_metrics logs mean_token_accuracy without logits.
+        return_token_accuracy = bool(model_kwargs.pop("return_token_accuracy", True))
         num_items_in_batch = model_kwargs.pop("num_items_in_batch", None)
         ignore_index = int(model_kwargs.pop("ignore_index", -100))
 
