@@ -874,7 +874,7 @@ if triton is not None:
         if NEEDS_KW:
             tl.store(partial_dkw_ptr + pid_off, dkw_acc, mask=col_mask)
 
-    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb", "stride_cs", "eps"])
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb_vec", "stride_cs_vec", "eps"])
     def _qkv_rms_norm_rope_fwd_kernel(
         qkv_ptr,
         qw_ptr,
@@ -887,8 +887,8 @@ if triton is not None:
         rstd_ptr,
         n_tok,
         seq_len,
-        stride_cb,
-        stride_cs,
+        stride_cb_vec,
+        stride_cs_vec,
         eps,
         H_Q: tl.constexpr,
         H_KV: tl.constexpr,
@@ -897,6 +897,7 @@ if triton is not None:
         K_EQ_V: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
         ROWS: tl.constexpr,
+        COS_STRIDE_SCALE: tl.constexpr,
     ):
         """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE on Q/K (V unrotated, zero intermediate HBM)."""
         toks = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
@@ -924,7 +925,7 @@ if triton is not None:
             b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
             b_idx = toks // seq_len
             pos = toks - b_idx * seq_len
-            c_off = b_idx[:, None] * stride_cb + pos[:, None] * stride_cs + d[None, :]
+            c_off = (b_idx[:, None] * stride_cb_vec + pos[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
             c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
             c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
             s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
@@ -942,7 +943,7 @@ if triton is not None:
             b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
             b_idx = toks // seq_len
             pos = toks - b_idx * seq_len
-            c_off = b_idx[:, None] * stride_cb + pos[:, None] * stride_cs + d[None, :]
+            c_off = (b_idx[:, None] * stride_cb_vec + pos[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
             c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
             c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
             s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
@@ -961,7 +962,7 @@ if triton is not None:
             tl.store(v_out_ptr + out_off, norm_lo.to(io_dtype), mask=mask)
             tl.store(v_out_ptr + out_off + HALF, norm_hi.to(io_dtype), mask=mask)
 
-    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb", "stride_cs", "num_ctas"])
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb_vec", "stride_cs_vec", "num_ctas"])
     def _qkv_rms_norm_rope_bwd_persistent_kernel(
         qkv_ptr,
         qw_ptr,
@@ -977,8 +978,8 @@ if triton is not None:
         partial_dkw_ptr,
         n_tok,
         seq_len,
-        stride_cb,
-        stride_cs,
+        stride_cb_vec,
+        stride_cs_vec,
         dq_sb,
         dq_ss,
         dq_sh,
@@ -999,6 +1000,7 @@ if triton is not None:
         NEEDS_KW: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
         ROWS: tl.constexpr,
+        COS_STRIDE_SCALE: tl.constexpr,
     ):
         """Persistent fused backward: in-register inverse rotate-half RoPE + QKV RMSNorm bwd into packed ``dqkv``."""
         pid = tl.program_id(0).to(tl.int64)
@@ -1047,7 +1049,7 @@ if triton is not None:
                 g_hi = tl.load(dq_out_ptr + dy_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
                     tl.float32
                 )
-                c_off = b[:, None] * stride_cb + s[:, None] * stride_cs + d[None, :]
+                c_off = (b[:, None] * stride_cb_vec + s[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
                 c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
                 c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
                 s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
@@ -1076,7 +1078,7 @@ if triton is not None:
                 gk_hi = tl.load(dk_out_ptr + dk_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
                     tl.float32
                 )
-                c_off = b[:, None] * stride_cb + s[:, None] * stride_cs + d[None, :]
+                c_off = (b[:, None] * stride_cb_vec + s[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
                 c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
                 c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
                 s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
@@ -1795,12 +1797,16 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
         block_half = _next_pow2(half)
         stride_cb = cos.stride(0) if cos.shape[0] > 1 else 0
         stride_cs = cos.stride(1)
+        cos_scale = 8 if (stride_cb % 8 == 0 and stride_cs % 8 == 0) else 1
+        stride_cb_vec = stride_cb // cos_scale
+        stride_cs_vec = stride_cs // cos_scale
 
         q_out = torch.empty((batch, seq, h_q, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
         k_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
         v_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
         rstd = torch.empty((n_tok, total_h), device=qkv_c.device, dtype=torch.float32)
 
+        fwd_warps = 2 if block_half <= 128 else 4
         _qkv_rms_norm_rope_fwd_kernel[(triton.cdiv(n_tok, _QKV_FWD_ROWS), total_h)](
             qkv_c,
             q_w_c,
@@ -1813,8 +1819,8 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
             rstd,
             n_tok,
             seq,
-            stride_cb,
-            stride_cs,
+            stride_cb_vec,
+            stride_cs_vec,
             eps,
             H_Q=h_q,
             H_KV=h_kv,
@@ -1823,17 +1829,30 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
             K_EQ_V=k_eq_v,
             BLOCK_HALF=block_half,
             ROWS=_QKV_FWD_ROWS,
-            num_warps=_num_warps_for_head_dim(_next_pow2(head_dim)),
+            COS_STRIDE_SCALE=cos_scale,
+            num_warps=fwd_warps,
             enable_fp_fusion=False,
         )
         ctx.save_for_backward(qkv_c, q_w_c, k_w_c, cos, sin, rstd)
-        ctx.meta = (batch, seq, h_q, h_kv, head_dim, k_eq_v, q_w.dtype, k_w.dtype, stride_cb, stride_cs)
+        ctx.meta = (
+            batch,
+            seq,
+            h_q,
+            h_kv,
+            head_dim,
+            k_eq_v,
+            q_w.dtype,
+            k_w.dtype,
+            stride_cb_vec,
+            stride_cs_vec,
+            cos_scale,
+        )
         return q_out, k_out, v_out
 
     @staticmethod
     def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor, dv_out: torch.Tensor):
         qkv_c, q_w_c, k_w_c, cos, sin, rstd = ctx.saved_tensors
-        batch, seq, h_q, h_kv, head_dim, k_eq_v, qw_dtype, kw_dtype, stride_cb, stride_cs = ctx.meta
+        batch, seq, h_q, h_kv, head_dim, k_eq_v, qw_dtype, kw_dtype, stride_cb_vec, stride_cs_vec, cos_scale = ctx.meta
         n_tok = batch * seq
         total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
         half = head_dim // 2
@@ -1848,7 +1867,8 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
 
         dqkv = torch.empty_like(qkv_c)
         total_rows = n_tok * total_h
-        bwd_rows, bwd_warps = _qkv_bwd_rows_and_warps(_next_pow2(head_dim))
+        bwd_rows = _QKV_BWD_ROWS if block_half <= 256 else 2
+        bwd_warps = 2 if block_half <= 128 else 4
         total_tiles = triton.cdiv(n_tok, bwd_rows) * total_h
         num_ctas = max(1, min(_qkv_persistent_ctas(total_rows), total_tiles))
 
@@ -1874,8 +1894,8 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
             partial_dkw,
             n_tok,
             seq,
-            stride_cb,
-            stride_cs,
+            stride_cb_vec,
+            stride_cs_vec,
             dq_4d.stride(0),
             dq_4d.stride(1),
             dq_4d.stride(2),
@@ -1896,6 +1916,7 @@ class _FusedQKVRMSNormRoPE(torch.autograd.Function):
             NEEDS_KW=needs_kw,
             BLOCK_HALF=block_half,
             ROWS=bwd_rows,
+            COS_STRIDE_SCALE=cos_scale,
             num_warps=bwd_warps,
             enable_fp_fusion=False,
         )

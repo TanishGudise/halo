@@ -43,11 +43,13 @@ from halo.kernels.gemma4_fused_ops import (
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
-from halo.models.families.gemma4 import (
+from halo.models.families.gemma4_sac import (
     GEMMA4_ADAPTIVE_GC_ENV,
     GEMMA4_GC_SAFETY_GIB_ENV,
+    GEMMA4_SAC_ENV,
     gemma4_adaptive_gc_enabled,
     gemma4_gc_safety_gib,
+    gemma4_sac_enabled,
 )
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
@@ -91,6 +93,7 @@ def rank_uniform_settings() -> dict[str, object]:
         GEMMA4_FUSED_QKV_ROPE_ENV: gemma4_fused_qkv_rope_enabled(),
         GEMMA4_MLP_OVERLAP_V2_ENV: gemma4_mlp_overlap_v2_enabled(),
         GEMMA4_ADAPTIVE_GC_ENV: gemma4_adaptive_gc_enabled(),
+        GEMMA4_SAC_ENV: gemma4_sac_enabled(),
         GEMMA4_GC_SAFETY_GIB_ENV: gemma4_gc_safety_gib(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),

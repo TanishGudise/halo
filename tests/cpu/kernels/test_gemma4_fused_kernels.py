@@ -1292,6 +1292,7 @@ def test_router_renorm_and_norm_kernels_triton_interpret():
             E=num_experts,
             E_PAD=_next_pow2(num_experts),
             TOP_K=top_k,
+            K_PAD=_next_pow2(top_k),
             NEED_SCALE_GRAD=True,
         )
         d_scale = partial_d_scale.sum(dim=0).to(scale.dtype)
@@ -2784,7 +2785,7 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
 
-    from halo.kernels import gemma4_fused_ops, moe_permute  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops, gemma4_router, moe_permute  # noqa: PLC0415
 
     qkv_fwd_sig = {
         "qkv_ptr": "*bf16",
@@ -2798,8 +2799,8 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
         "rstd_ptr": "*fp32",
         "n_tok": "i32",
         "seq_len": "i32",
-        "stride_cb": "i32",
-        "stride_cs": "i32",
+        "stride_cb_vec": "i32",
+        "stride_cs_vec": "i32",
         "eps": "fp32",
     }
     qkv_bwd_sig = {
@@ -2817,8 +2818,8 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
         "partial_dkw_ptr": "*fp32",
         "n_tok": "i32",
         "seq_len": "i32",
-        "stride_cb": "i32",
-        "stride_cs": "i32",
+        "stride_cb_vec": "i32",
+        "stride_cs_vec": "i32",
         "dq_sb": "i32",
         "dq_ss": "i32",
         "dq_sh": "i32",
@@ -2831,11 +2832,26 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
         "num_ctas": "i32",
     }
 
+    def _div16_attrs(fn, sig, extra=()):
+        dns = set(getattr(fn, "do_not_specialize", ()) or ())
+        out = {}
+        for idx, name in enumerate(fn.arg_names):
+            if name in sig and (sig[name].startswith("*") or name in extra) and name not in dns:
+                out[(idx,)] = [["tt.divisibility", 16]]
+        return out
+
+    qkv_fwd_attrs = _div16_attrs(gemma4_fused_ops._qkv_rms_norm_rope_fwd_kernel, qkv_fwd_sig)
+    qkv_bwd_attrs = _div16_attrs(
+        gemma4_fused_ops._qkv_rms_norm_rope_bwd_persistent_kernel,
+        qkv_bwd_sig,
+        ("dq_sb", "dq_ss", "dq_sh", "dk_sb", "dk_ss", "dk_sh", "dv_sb", "dv_ss", "dv_sh"),
+    )
+
     for arch in (100, 103):
         target = GPUTarget("cuda", arch, 32)
         for tag, h_q, h_kv, dim, k_eq_v, warps_fwd, rows_bwd, warps_bwd in (
-            ("sliding_d256", 16, 8, 256, False, 4, 4, 4),
-            ("global_d512", 16, 2, 512, True, 8, 4, 8),
+            ("sliding_d256", 16, 8, 256, False, 2, 4, 2),
+            ("global_d512", 16, 2, 512, True, 4, 4, 4),
         ):
             total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
             cf = triton.compile(
@@ -2850,7 +2866,9 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
                         "K_EQ_V": k_eq_v,
                         "BLOCK_HALF": dim // 2,
                         "ROWS": 4,
+                        "COS_STRIDE_SCALE": 8,
                     },
+                    attrs=qkv_fwd_attrs,
                 ),
                 target=target,
                 options={"num_warps": warps_fwd, "enable_fp_fusion": False},
@@ -2870,7 +2888,9 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
                         "NEEDS_KW": True,
                         "BLOCK_HALF": dim // 2,
                         "ROWS": rows_bwd,
+                        "COS_STRIDE_SCALE": 8,
                     },
+                    attrs=qkv_bwd_attrs,
                 ),
                 target=target,
                 options={"num_warps": warps_bwd, "enable_fp_fusion": False},
@@ -2883,8 +2903,39 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
                 assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
                 assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
                 assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
+                assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 loads/stores"
+                b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
+                assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
                 if "cubin" in comp.asm:
                     assert len(comp.asm["cubin"]) > 0, f"{name} sm_{arch} produced empty cubin"
+
+        # Single-pass Gemma 4 router backward (E=128, TOP_K=8): zero spills, vectorized d_logits/d_scale stores.
+        cr = triton.compile(
+            ASTSource(
+                fn=gemma4_router._gemma4_router_gate_bwd_persistent_kernel,
+                signature={
+                    "d_weights_ptr": "*fp32",
+                    "logits_ptr": "*bf16",
+                    "scale_ptr": "*bf16",
+                    "indices_ptr": "*i64",
+                    "topk_probs_ptr": "*fp32",
+                    "topk_sum_ptr": "*fp32",
+                    "d_logits_ptr": "*bf16",
+                    "partial_d_scale_ptr": "*fp32",
+                    "n_rows": "i32",
+                    "num_ctas": "i32",
+                },
+                constexprs={"E": 128, "E_PAD": 128, "TOP_K": 8, "K_PAD": 8, "NEED_SCALE_GRAD": True},
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        r_ptx = cr.asm["ptx"]
+        assert "trap" not in r_ptx and "ld.local" not in r_ptx and "st.local" not in r_ptx
+        assert not re.findall(r"st\.global[^\s;]*\.b16", r_ptx), f"router_bwd sm_{arch} emitted scalar b16 store"
+        if "cubin" in cr.asm:
+            assert len(cr.asm["cubin"]) > 0, f"router_bwd sm_{arch} produced empty cubin"
 
         # Verify moe_permute STRIDE_SCALE=8 lowers both kernels to 128-bit v4.b32 with ZERO scalar b16 loads/stores.
         cp = triton.compile(

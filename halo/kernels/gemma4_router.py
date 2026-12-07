@@ -74,11 +74,14 @@ if triton is not None:
         E: tl.constexpr,
         E_PAD: tl.constexpr,
         TOP_K: tl.constexpr,
+        K_PAD: tl.constexpr,
         NEED_SCALE_GRAD: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         e = tl.arange(0, E_PAD)
         e_mask = e < E
+        k_offs = tl.arange(0, K_PAD)
+        k_mask = k_offs < TOP_K
 
         d_scale_acc = tl.zeros((E_PAD,), dtype=tl.float32)
 
@@ -93,30 +96,23 @@ if triton is not None:
 
             inv_sum = 1.0 / tl.load(topk_sum_ptr + row).to(tl.float32)
             base_k = row * TOP_K
+            # Single coalesced read of the row's top-k metadata (eliminates redundant second HBM read pass).
+            idx = tl.load(indices_ptr + base_k + k_offs, mask=k_mask, other=-1)
+            p_k = tl.load(topk_probs_ptr + base_k + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            g_k = tl.load(d_weights_ptr + base_k + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            s_k = tl.load(scale_ptr + tl.where(k_mask, idx, 0), mask=k_mask, other=0.0).to(tl.float32)
 
-            # Pass 1: accumulate dot_renorm = sum_k (g_k * scale[idx_k]) * (p_k / topk_sum) and d_scale.
-            dot_renorm = tl.zeros((), dtype=tl.float32)
-            for k in tl.static_range(TOP_K):
-                idx = tl.load(indices_ptr + base_k + k)
-                p_k = tl.load(topk_probs_ptr + base_k + k).to(tl.float32)
-                g_k = tl.load(d_weights_ptr + base_k + k).to(tl.float32)
-                w_renorm = p_k * inv_sum
-                if NEED_SCALE_GRAD:
-                    d_scale_acc += tl.where(e == idx, g_k * w_renorm, 0.0)
-                s_k = tl.load(scale_ptr + idx).to(tl.float32)
-                dot_renorm += (g_k * s_k) * w_renorm
+            w_renorm = p_k * inv_sum
+            gs = g_k * s_k
+            dot_renorm = tl.sum(gs * w_renorm, axis=0)
+            g_p = tl.where(k_mask, (gs - dot_renorm) * inv_sum, 0.0)
+            dot_sm = tl.sum(p_k * g_p, axis=0)
 
-            # Pass 2: scatter g_p_k = (g_k * s_k - dot_renorm) * inv_sum into sparse d_p[e], then softmax bwd.
-            d_p = tl.zeros((E_PAD,), dtype=tl.float32)
-            dot_sm = tl.zeros((), dtype=tl.float32)
-            for k in tl.static_range(TOP_K):
-                idx = tl.load(indices_ptr + base_k + k)
-                p_k = tl.load(topk_probs_ptr + base_k + k).to(tl.float32)
-                g_k = tl.load(d_weights_ptr + base_k + k).to(tl.float32)
-                s_k = tl.load(scale_ptr + idx).to(tl.float32)
-                g_p_k = (g_k * s_k - dot_renorm) * inv_sum
-                d_p += tl.where(e == idx, g_p_k, 0.0)
-                dot_sm += p_k * g_p_k
+            eq = (e[:, None] == idx[None, :]) & k_mask[None, :]
+            if NEED_SCALE_GRAD:
+                gw = tl.where(k_mask, g_k * w_renorm, 0.0)
+                d_scale_acc += tl.sum(tl.where(eq, gw[None, :], 0.0), axis=1)
+            d_p = tl.sum(tl.where(eq, g_p[None, :], 0.0), axis=1)
 
             d_logits = probs * (d_p - dot_sm)
             tl.store(d_logits_ptr + row * E + e, d_logits, mask=e_mask)
@@ -202,6 +198,7 @@ class _FusedGemma4RouterGate(torch.autograd.Function):
         d_weights2d = d_weights.contiguous()
         d_logits = torch.empty_like(logits2d)
         e_pad = _next_pow2(num_experts)
+        k_pad = _next_pow2(ctx.top_k)
         num_ctas = _router_persistent_ctas(n_rows)
         partial_d_scale = (
             torch.empty((num_ctas, num_experts), device=logits2d.device, dtype=torch.float32)
@@ -223,8 +220,9 @@ class _FusedGemma4RouterGate(torch.autograd.Function):
             E=num_experts,
             E_PAD=e_pad,
             TOP_K=ctx.top_k,
+            K_PAD=k_pad,
             NEED_SCALE_GRAD=need_scale_grad,
-            num_warps=4 if e_pad >= 256 else 2,
+            num_warps=4 if e_pad >= 256 else 1,
         )
 
         d_scale = partial_d_scale.sum(dim=0).to(scale.dtype) if need_scale_grad else None
@@ -244,6 +242,7 @@ def fused_gemma4_router_gate(
         and logits.ndim == 2
         and 0 < num_experts <= _MAX_FUSED_EXPERTS
         and 0 < top_k <= num_experts
+        and _next_pow2(num_experts) * _next_pow2(int(top_k)) <= 4096
     ):
         return _FusedGemma4RouterGate.apply(logits, per_expert_scale, int(top_k))
     return _gemma4_router_gate_eager(logits, per_expert_scale, int(top_k))
