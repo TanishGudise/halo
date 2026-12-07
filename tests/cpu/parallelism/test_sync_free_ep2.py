@@ -40,18 +40,45 @@ def _ffn(x: torch.Tensor, up: torch.Tensor, down: torch.Tensor) -> torch.Tensor:
     return (F.silu(gate) * lin) @ down
 
 
+# What torch._grouped_mm leaves in rows past the last group end, forward and backward: memory it never writes.
+_UNWRITTEN = 7.0
+
+
+class _UnwrittenTailGrad(torch.autograd.Function):
+    """The identity forward; backward, the rows from ``end`` on hold :data:`_UNWRITTEN`, as a grouped GEMM's input
+    gradient does for rows outside every group."""
+
+    @staticmethod
+    def forward(ctx, tokens: torch.Tensor, end: int) -> torch.Tensor:
+        ctx.end = end
+        return tokens.view_as(tokens)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        grad = grad.clone()
+        grad[ctx.end :] = _UNWRITTEN
+        return grad, None
+
+
 def _grouped(up: torch.Tensor, down: torch.Tensor):
-    """The grouped expert FFN over rows sorted by expert, a loop over ``offs`` here; rows past the last end stay zero."""
+    """The grouped expert FFN over rows sorted by expert, a loop over ``offs`` here. As torch._grouped_mm, it writes
+    nothing in the rows past the last end: they hold :data:`_UNWRITTEN` in the output and in the input's gradient."""
 
     def ffn(tokens: torch.Tensor, offs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        end = int(offs[-1])
+        tokens = _UnwrittenTailGrad.apply(tokens, end)
         pieces, start = [], 0
-        for expert, end in enumerate(offs.tolist()):
-            pieces.append(_ffn(tokens[start:end], up[expert], down[expert]))
-            start = end
-        pieces.append(tokens.new_zeros((tokens.shape[0] - start, _HIDDEN)))
+        for expert, stop in enumerate(offs.tolist()):
+            pieces.append(_ffn(tokens[start:stop], up[expert], down[expert]))
+            start = stop
+        pieces.append(tokens.new_full((tokens.shape[0] - start, _HIDDEN), _UNWRITTEN))
         return torch.cat(pieces)
 
     return ffn
+
+
+def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float(F.cosine_similarity(a.flatten().double(), b.flatten().double(), dim=0))
 
 
 def _exchange_worker(rank: int, out_dir: str) -> None:
@@ -104,6 +131,8 @@ def _exchange_worker(rank: int, out_dir: str) -> None:
         "grad_weights": close(weights.grad, ref_w.grad),
         "grad_up": close(up.grad, ref_up.grad[sl]),
         "grad_down": close(down.grad, ref_down.grad[sl]),
+        "cos_grad_x": _cos(x.grad, ref_x.grad),
+        "cos_grad_weights": _cos(weights.grad, ref_w.grad),
     }
     Path(out_dir, f"{rank}.json").write_text(json.dumps(result))
 
@@ -112,7 +141,8 @@ def test_the_exchange_matches_every_expert_in_one_process(tmp_path):
     run_gloo_ranks(_exchange_worker, 2, str(tmp_path))
     for rank in range(2):
         result = json.loads(Path(tmp_path, f"{rank}.json").read_text())
-        assert all(result.values()), (rank, result)
+        assert result["cos_grad_x"] >= 0.9999 and result["cos_grad_weights"] >= 0.9999, (rank, result)
+        assert all(value for key, value in result.items() if not key.startswith("cos_")), (rank, result)
 
 
 def _unequal_worker(rank: int, out_dir: str) -> None:

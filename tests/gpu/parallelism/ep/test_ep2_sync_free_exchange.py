@@ -24,8 +24,8 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 SEED = 42
 BATCH, SEQ = 1, 256
 # Grads through two exchanges that add the same bf16 partials in the same order agree closely; a cosine floor
-# catches a wrong reduction, not a rounding.
-GRAD_COS_MIN = 0.999
+# catches a wrong reduction or an unmasked grouped-GEMM tail (Gate A2: -0.73), not a rounding.
+GRAD_COS_MIN = 0.9999
 
 
 class _Layer(nn.Module):

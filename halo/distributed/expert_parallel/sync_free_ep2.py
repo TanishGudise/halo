@@ -143,10 +143,14 @@ def sync_free_expert_exchange(
     )
     sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map)
     expert_offs = offs[:experts_per_rank]
+    # A grouped GEMM writes nothing for rows past the last group end (the other rank's slots), in its output and in
+    # its input's gradient alike. Both are masked: the output before the weighted sum reads it, and the input so the
+    # gradient the permute scatters back into those slots' tokens is zero, not whatever that memory held.
+    rows = torch.arange(sorted_tokens.shape[0], device=sorted_tokens.device)
+    in_group = (rows < expert_offs[-1]).unsqueeze(-1)
+    sorted_tokens = torch.where(in_group, sorted_tokens, torch.zeros_like(sorted_tokens))
     expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids.clamp(max=experts_per_rank - 1))
-    # A grouped GEMM leaves rows past the last group end unwritten; zero them before the weighted sum reads them.
-    rows = torch.arange(expert_out.shape[0], device=expert_out.device)
-    expert_out = torch.where((rows < expert_offs[-1]).unsqueeze(-1), expert_out, torch.zeros_like(expert_out))
+    expert_out = torch.where(in_group, expert_out, torch.zeros_like(expert_out))
     partial = MoEWeightedUnpermute.apply(
         expert_out.to(out_dtype).contiguous(),
         sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(out_dtype),
