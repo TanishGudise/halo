@@ -2158,29 +2158,30 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
     torch.testing.assert_close(lse_full_tri[:, q0 : q0 + ql, :], lse_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(probs_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
 
-    p_bwd_tri = torch.empty_like(scores)
-    ds_bwd_tri = torch.empty_like(scores)
-    _global_attn_bwd_p_ds_kernel[(triton.cdiv(n_rows, 8), triton.cdiv(kv_len, 16), bk)](
-        scores,
-        dp,
-        lse_full_tri,
-        delta_full,
-        p_bwd_tri,
-        ds_bwd_tri,
-        scores.stride(0),
-        scores.stride(1),
-        seq_full * group,
-        n_rows,
-        kv_len,
-        q0 * group,
-        scale * _LOG2_E,
-        scale,
-        G=group,
-        ROWS=8,
-        COLS=16,
-    )
-    torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
+    for cols_tile in (8, 16):
+        p_bwd_tri = torch.empty_like(scores)
+        ds_bwd_tri = torch.empty_like(scores)
+        _global_attn_bwd_p_ds_kernel[(triton.cdiv(n_rows, 8), triton.cdiv(kv_len, cols_tile), bk)](
+            scores,
+            dp,
+            lse_full_tri,
+            delta_full,
+            p_bwd_tri,
+            ds_bwd_tri,
+            scores.stride(0),
+            scores.stride(1),
+            seq_full * group,
+            n_rows,
+            kv_len,
+            q0 * group,
+            scale * _LOG2_E,
+            scale,
+            G=group,
+            ROWS=8,
+            COLS=cols_tile,
+        )
+        torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
 
     # Verify two-tri fused pack and flip-add kernels directly under TRITON_INTERPRET=1 (incl. odd n_cross=3).
     b2, w2, n_blk2, hq2, hkv2, d2 = 1, 8, 4, 4, 2, 16
@@ -2936,6 +2937,45 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
         assert not re.findall(r"st\.global[^\s;]*\.b16", r_ptx), f"router_bwd sm_{arch} emitted scalar b16 store"
         if "cubin" in cr.asm:
             assert len(cr.asm["cubin"]) > 0, f"router_bwd sm_{arch} produced empty cubin"
+
+        # Global D=512 backward (P, dS) kernel: full-width interior + diagonal paths emit 128-bit v4.b32 with 0 spills.
+        cpds = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_p_ds_kernel,
+                signature={
+                    "scores_ptr": "*fp32",
+                    "dp_ptr": "*fp32",
+                    "lse_ptr": "*fp32",
+                    "delta_ptr": "*fp32",
+                    "p_ptr": "*bf16",
+                    "ds_ptr": "*bf16",
+                    "stride_sn": "i32",
+                    "stride_sm": "i32",
+                    "stride_ln": "i32",
+                    "n_rows": "i32",
+                    "kv_len": "i32",
+                    "row0": "i32",
+                    "qk_scale": "fp32",
+                    "scale": "fp32",
+                },
+                constexprs={
+                    "G": 8,
+                    "ROWS": gemma4_fused_ops._GLOBAL_BWD_ROWS,
+                    "COLS": gemma4_fused_ops._GLOBAL_BWD_BLOCK_K,
+                },
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(9)},
+            ),
+            target=target,
+            options={"num_warps": 8, "num_stages": 2},
+        )
+        pds_ptx = cpds.asm["ptx"]
+        assert "trap" not in pds_ptx and "ld.local" not in pds_ptx and "st.local" not in pds_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", pds_ptx)) >= 8, f"p_ds sm_{arch} lost 128-bit v4.b32 loads"
+        assert len(re.findall(r"st\.global[^\n]*\.v4\.b32", pds_ptx)) >= 4, (
+            f"p_ds sm_{arch} lost 128-bit v4.b32 stores"
+        )
+        if "cubin" in cpds.asm:
+            assert len(cpds.asm["cubin"]) > 0, f"p_ds sm_{arch} produced empty cubin"
 
         # Verify moe_permute STRIDE_SCALE=8 lowers both kernels to 128-bit v4.b32 with ZERO scalar b16 loads/stores.
         cp = triton.compile(

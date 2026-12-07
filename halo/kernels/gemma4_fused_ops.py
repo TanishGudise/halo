@@ -1288,23 +1288,66 @@ if triton is not None:
     ):
         """2D-tiled single-pass ``P = exp2(S*scale*log2(e) - LSE*log2(e))`` and ``dS = P * (dP - D) * scale``."""
         n = tl.program_id(2).to(tl.int64)
-        r0_i = tl.program_id(0) * ROWS
-        k0_i = tl.program_id(1) * COLS
-        r0 = r0_i.to(tl.int64)
-        k0 = k0_i.to(tl.int64)
+        pid_r = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        r0_i = pid_r * ROWS
+        k0_i = pid_k * COLS
+        r0 = pid_r.to(tl.int64) * ROWS
+        k0 = pid_k.to(tl.int64) * COLS
         rows = r0 + tl.arange(0, ROWS)
         cols = k0 + tl.arange(0, COLS)
         row_ok = rows < n_rows
         in_tile = row_ok[:, None] & (cols[None, :] < kv_len)
         max_row = r0_i + ROWS - 1
         max_row = max_row if max_row < n_rows - 1 else n_rows - 1
+        min_q_pos = (row0 + r0_i) // G
         max_q_pos = (row0 + max_row) // G
-        base = n * stride_sn + rows[:, None] * stride_sm + cols[None, :]
+        row_ptrs = n * stride_sn + rows[:, None] * stride_sm
+        base = row_ptrs + cols[None, :]
 
         if k0_i > max_q_pos:
             zeros = tl.zeros((ROWS, COLS), dtype=p_ptr.dtype.element_ty)
-            tl.store(p_ptr + base, zeros, mask=in_tile)
-            tl.store(ds_ptr + base, zeros, mask=in_tile)
+            if k0_i + COLS <= kv_len:
+                row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+                tl.store(p_ptr + base, zeros, mask=row_mask_2d)
+                tl.store(ds_ptr + base, zeros, mask=row_mask_2d)
+            else:
+                tl.store(p_ptr + base, zeros, mask=in_tile)
+                tl.store(ds_ptr + base, zeros, mask=in_tile)
+        elif (k0_i + COLS - 1 <= min_q_pos) and (k0_i + COLS <= kv_len):
+            # Strictly below the causal diagonal and full-width (~94% of tiles at S=16384):
+            # row-only mask enables 128-bit v4.b32 LDG.128/STG.128 with zero causal mask or division.
+            row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+            lse2 = (
+                tl.load(lse_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            )
+            delta = tl.load(delta_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32)
+            s = tl.load(scores_ptr + base, mask=row_mask_2d, other=-float("inf"), eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dp = tl.load(dp_ptr + base, mask=row_mask_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            p = tl.math.exp2(s * qk_scale - lse2[:, None])
+            ds = p * (dp - delta[:, None]) * scale
+            tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=row_mask_2d)
+            tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=row_mask_2d)
+        elif k0_i + COLS <= kv_len:
+            # Diagonal full-width tile: row-only mask still emits 128-bit v4.b32 loads/stores; mask invalid scores in regs.
+            row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+            q_pos = (row0 + rows) // G
+            causal_ok = cols[None, :] <= q_pos[:, None]
+            lse2 = (
+                tl.load(lse_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            )
+            delta = tl.load(delta_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32)
+            s = tl.load(scores_ptr + base, mask=row_mask_2d, other=-float("inf"), eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dp = tl.load(dp_ptr + base, mask=row_mask_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            s_masked = tl.where(causal_ok, s, -float("inf"))
+            p = tl.where(causal_ok, tl.math.exp2(s_masked * qk_scale - lse2[:, None]), 0.0)
+            ds = tl.where(causal_ok, p * (dp - delta[:, None]) * scale, 0.0)
+            tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=row_mask_2d)
+            tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=row_mask_2d)
         else:
             q_pos = (row0 + rows) // G
             valid = in_tile & (cols[None, :] <= q_pos[:, None])
