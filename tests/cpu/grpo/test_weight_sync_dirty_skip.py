@@ -291,6 +291,52 @@ def test_failed_finish_and_default_non_incremental_mode_push_full():
     assert set(sender.pushes[2]) == all_names
 
 
+class _IdentityRecordingSender(_SessionSender):
+    """A sender logging when the sync starts and drops its engine identity read, and when it pushes."""
+
+    def __init__(self, session_id: str):
+        super().__init__(session_id)
+        self.events: list[str] = []
+
+    def prefetch_engine_identity(self) -> None:
+        self.events.append("prefetch")
+
+    def clear_prefetched_identity(self) -> None:
+        self.events.append("clear")
+
+    def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
+        if not self.events or self.events[-1] != "send":
+            self.events.append("send")
+        super().update_named_param(name, weights, owned=owned)
+
+    def finish_weight_update(self) -> None:
+        self.events.append("finish")
+        super().finish_weight_update()
+
+    def abort_weight_update(self) -> None:
+        self.events.append("abort")
+        super().abort_weight_update()
+
+
+def test_each_sync_reads_the_engine_identity_ahead_and_drops_the_read_once_the_update_closes():
+    torch.manual_seed(7)
+    model = _FakeCompositeVLM()
+    sender = _IdentityRecordingSender("sess-identity")
+
+    sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
+    # Nothing changed: the all-clean push opens no update, and its unconsumed read is still dropped.
+    sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
+    assert sender.events == ["prefetch", "send", "finish", "clear", "prefetch", "clear"]
+
+    sender.events.clear()
+    sender.fail_on_finish = True
+    with torch.no_grad():
+        next(model.parameters()).add_(1.0)
+    with pytest.raises(RuntimeError, match="simulated close failure"):
+        sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
+    assert sender.events == ["prefetch", "send", "finish", "abort", "clear"]
+
+
 def test_noop_detects_silent_restart_via_identity_probe():
     torch.manual_seed(6)
     model = _FakeCompositeVLM()

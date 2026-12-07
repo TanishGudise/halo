@@ -832,6 +832,14 @@ def _sender_needs_co_load_scope(sender: WeightSyncSender) -> bool:
     return True
 
 
+def _identity_read(sender: object, method: str) -> None:
+    """Call a client's identity-read hook (``prefetch_engine_identity`` or ``clear_prefetched_identity``), which
+    group senders and other backends may lack."""
+    hook = getattr(sender, method, None)
+    if callable(hook):
+        hook()
+
+
 def sync_weights_to_client(
     model: torch.nn.Module,
     client: WeightSyncSender | None,
@@ -850,8 +858,11 @@ def sync_weights_to_client(
     flush = DeferredRankFailure("weight-sync flush to the rollout engine")
     if forwarding and client is None:
         flush.run(_reject_missing_client)
-    if sender is not None and _sender_needs_co_load_scope(sender):
-        sender.scope_co_load_groups(name for name, _ in model.named_modules())
+    if sender is not None:
+        # The engine identity read overlaps the dirty-skip snapshot and vote; the update's open consumes it.
+        _identity_read(sender, "prefetch_engine_identity")
+        if _sender_needs_co_load_scope(sender):
+            sender.scope_co_load_groups(name for name, _ in model.named_modules())
     if not fold_adapters or precision != "bf16":
         # Non-folded base pushes or quantized pushes replace engine state outside the bf16 folded incremental baseline.
         clear_confirmed_sync_state(model)
@@ -863,12 +874,16 @@ def sync_weights_to_client(
         clear_confirmed_sync_state(model)
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
+            _identity_read(sender, "clear_prefetched_identity")
             sender.abort_weight_update()
         raise
     # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
     sent_any = plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
     if sender is not None and sent_any:
         flush.run(partial(_finish_and_close, sender))
+    if sender is not None:
+        # A read this sync left unconsumed is stale for the next one.
+        _identity_read(sender, "clear_prefetched_identity")
     check_rotated = (
         _allow_rotated_retry and plan is not None and plan.incremental and bool(plan.skipped_dense or plan.skipped_ep)
     )

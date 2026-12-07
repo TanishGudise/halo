@@ -2,7 +2,9 @@
 packed broadcasts into a layerwise reload. The vllm package is never imported."""
 
 import contextlib
+import json
 import logging
+import math
 import queue
 import re
 import threading
@@ -44,6 +46,7 @@ from halo.weight_sync.transport.packed_broadcast import (
     broadcast_packed_buffer,
     hold_for_stream,
     materialize_packed_group,
+    packed_group_ends,
 )
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
@@ -53,6 +56,12 @@ logger = logging.getLogger(__name__)
 # Cap per streaming /update_weights declaration so even 400B+ pushes stay well below CHUNK_SYNC_TIMEOUT_S while
 # medium models (<=64 GiB) ride one single RPC with full double-buffered overlap.
 _STREAM_MAX_DECLARED_BYTES = STREAM_SLICE_BYTES
+# Packed buffers the producer may queue ahead of the broadcast worker: at least one per packed stream, more while the
+# sync GPU affords them, so gathering runs on through the engine's identity read, pause and session open.
+_STREAM_QUEUE_MAX_BUFFERS = 16
+_STREAM_QUEUE_FREE_FRACTION = 0.25
+# A slice's declare and finish and the closing sentinel share the queue with the buffers.
+_STREAM_QUEUE_CONTROL_SLOTS = 3
 
 # The oldest wire this client speaks; the packed geometry rides /init_weight_transfer_engine, never an update.
 _MIN_SERVER_VERSION = (0, 32, 0)
@@ -364,6 +373,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        # One ``(entries, encoded /update_weights body)`` per slice of the last streamed manifest; dirty-skip repeats it.
+        self._declare_cache: list[tuple[tuple[tuple[str, torch.dtype, tuple[int, ...]], ...], bytes]] = []
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -414,15 +425,52 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             slices.append(current)
         return slices
 
+    @staticmethod
+    def _encode_declare(entries: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> bytes:
+        """The ``/update_weights`` body declaring ``entries``, as compact JSON."""
+        update_info = {
+            "names": [name for name, _, _ in entries],
+            "dtype_names": [str(dtype).split(".")[-1] for _, dtype, _ in entries],
+            "shapes": [list(shape) for _, _, shape in entries],
+        }
+        return json.dumps({"update_info": update_info}, separators=(",", ":")).encode()
+
+    def _cached_declare(self, entries: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> bytes:
+        key = tuple(entries)
+        for cached_key, body in self._declare_cache:
+            if cached_key == key:
+                return body
+        return self._encode_declare(key)
+
+    def _warm_declare_cache(self) -> None:
+        """Encode each slice's declaration while the engine's update opens, reusing the last manifest's bodies; a
+        dirty-skip push declares the same entries every step."""
+        cache = []
+        for entries in self._stream_slices:
+            key = tuple(entries)
+            cache.append((key, self._cached_declare(key)))
+        self._declare_cache = cache
+
     def _declare_manifest_slice(self, entries: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> AsyncCall:
-        names = [name for name, _, _ in entries]
-        dtype_names = [str(dtype).split(".")[-1] for _, dtype, _ in entries]
-        shapes = [list(shape) for _, _, shape in entries]
         return self._start_collective_rpc(
-            "/update_weights",
-            timeout=CHUNK_SYNC_TIMEOUT_S,
-            json={"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}},
+            "/update_weights", timeout=CHUNK_SYNC_TIMEOUT_S, body=self._cached_declare(entries)
         )
+
+    def _stream_queue_depth(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> int:
+        """Packed buffers to queue ahead of the broadcast worker: :data:`_STREAM_QUEUE_FREE_FRACTION` of what the sync
+        GPU has free (the driver's free memory plus the allocator's unused cache) over the manifest's mean packed
+        buffer, within one per packed stream and :data:`_STREAM_QUEUE_MAX_BUFFERS`. Only this rank's producer waits on
+        it, so ranks may differ."""
+        device = self._sync_device
+        if device is None or torch.device(device).type != "cuda":
+            return PACKED_NUM_BUFFERS
+        sizes = [math.prod(shape) * dtype.itemsize for _, dtype, shape in manifest]
+        buffers = len(packed_group_ends(sizes, PACKED_BUFFER_BYTES, _STREAM_MAX_DECLARED_BYTES))
+        mean_buffer = max(1, -(-sum(sizes) // max(1, buffers)))
+        free, _ = torch.cuda.mem_get_info(device)
+        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        affordable = int(free * _STREAM_QUEUE_FREE_FRACTION) // mean_buffer
+        return max(PACKED_NUM_BUFFERS, min(_STREAM_QUEUE_MAX_BUFFERS, affordable))
 
     def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
         """Start opening the engine update and a bounded async broadcast worker concurrently with gathering."""
@@ -436,7 +484,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_active = True
         self._stream_started_at = time.perf_counter()
         self._stream_pending_open = AsyncCall(self._open_update, name="open weight update")
-        self._stream_queue = queue.Queue(maxsize=PACKED_NUM_BUFFERS)
+        self._warm_declare_cache()
+        self._stream_queue = queue.Queue(maxsize=self._stream_queue_depth(manifest) + _STREAM_QUEUE_CONTROL_SLOTS)
         self._stream_stop_event = threading.Event()
         self._stream_worker = threading.Thread(
             target=self._run_stream_worker, name="vllm-weight-stream-broadcast", daemon=True

@@ -50,6 +50,67 @@ def test_the_same_engine_opens_as_before(monkeypatch):
     assert posts == [VLLMWeightSyncClient.PAUSE_ENDPOINT, VLLMWeightSyncClient.SESSION_OPEN_ENDPOINT]
 
 
+def _counted_identity(client, monkeypatch, instances: list[str]) -> list[str]:
+    """``read_server_flags`` answering each of ``instances`` in turn; returns the reads made."""
+    reads: list[str] = []
+
+    def read():
+        reads.append(instances[min(len(reads), len(instances) - 1)])
+        return ServerFlags(toolkit_image=True, instance_id=reads[-1])
+
+    monkeypatch.setattr(client, "read_server_flags", read)
+    return reads
+
+
+def test_the_open_checks_the_prefetched_identity_read_and_reads_nothing_more(monkeypatch):
+    client, posts = _recording_client(VLLMWeightSyncClient, monkeypatch)
+    client._group_instance = "first"
+    reads = _counted_identity(client, monkeypatch, ["first"])
+
+    client.prefetch_engine_identity()
+    client._open_update()
+
+    assert reads == ["first"]
+    assert posts == [VLLMWeightSyncClient.PAUSE_ENDPOINT, VLLMWeightSyncClient.SESSION_OPEN_ENDPOINT]
+    assert client._prefetched_identity is None
+
+
+def test_a_restart_the_prefetched_read_saw_is_refused_before_the_engine_is_touched(monkeypatch):
+    client, posts = _recording_client(VLLMWeightSyncClient, monkeypatch)
+    client._group_instance = "first"
+    _counted_identity(client, monkeypatch, ["second"])
+
+    client.prefetch_engine_identity()
+    with pytest.raises(RuntimeError, match="restarted after this client's group formed"):
+        client._open_update()
+
+    assert posts == []
+
+
+def test_an_identity_read_left_unconsumed_never_vouches_for_a_later_push(monkeypatch):
+    """A read the sync dropped at its end, from before a restart, must not let the next push's open through."""
+    client, posts = _recording_client(VLLMWeightSyncClient, monkeypatch)
+    client._group_instance = "first"
+    reads = _counted_identity(client, monkeypatch, ["first", "second"])
+
+    client.prefetch_engine_identity()
+    client.clear_prefetched_identity()  # the first sync ended without opening an update
+    client.prefetch_engine_identity()
+    with pytest.raises(RuntimeError, match="restarted after this client's group formed"):
+        client._open_update()
+
+    assert reads == ["first", "second"] and posts == []
+
+
+def test_an_unread_launch_prefetches_nothing(monkeypatch):
+    client, _ = _recording_client(VLLMWeightSyncClient, monkeypatch)
+    _counted_identity(client, monkeypatch, ["first"])
+
+    client.prefetch_engine_identity()
+
+    assert client._prefetched_identity is None
+
+
 def test_a_server_that_reports_no_instance_is_not_read_at_each_open(monkeypatch):
     client, posts = _recording_client(VLLMWeightSyncClient, monkeypatch)
 

@@ -332,14 +332,78 @@ print(json.dumps({"bytes": packed_broadcast.PACKED_BUFFER_BYTES, "buffers": pack
     assert got["init"]["packed_buffer_size_bytes"] == 2048 << 20 and got["init"]["packed_num_buffers"] == 3
 
 
-def test_the_stream_queue_holds_one_buffer_per_packed_stream(monkeypatch):
+def test_off_cuda_the_stream_queue_holds_one_buffer_per_packed_stream_and_the_control_slots(monkeypatch):
     monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", 3)
     client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
     tensor = torch.arange(4, dtype=torch.bfloat16)
     client.begin_streaming_update([("w0", tensor.dtype, tuple(tensor.shape))])
-    assert client._stream_queue.maxsize == 3
+    assert client._stream_queue.maxsize == 3 + vllm_module._STREAM_QUEUE_CONTROL_SLOTS
     client.stream_named_param("w0", tensor, owned=True)
     client.finish_weight_update()
+
+
+@pytest.mark.parametrize(
+    ("free", "reserved", "allocated", "depth"),
+    [
+        (0, 0, 0, 3),  # nothing to spare: one buffer per packed stream
+        (1024, 512, 512, 4),  # a quarter of 1024 free over 64-byte buffers
+        (1024, 2048, 1024, 8),  # the allocator's unused cache counts as free
+        (1 << 40, 0, 0, 16),  # capped
+    ],
+)
+def test_on_cuda_the_stream_queue_deepens_with_what_the_sync_gpu_has_free(
+    monkeypatch, free, reserved, allocated, depth
+):
+    """Gathering runs ahead through the engine's identity read, pause and session open, as far as a quarter of the
+    sync GPU's free memory holds the manifest's mean packed buffer."""
+    monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", 3)
+    client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    client._sync_device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 1 << 41))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: reserved)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: allocated)
+    # Eight 64-byte tensors over a 16-byte budget: eight buffers, 64 bytes each.
+    manifest = [(f"w{i}", torch.bfloat16, (32,)) for i in range(8)]
+    assert client._stream_queue_depth(manifest) == depth
+
+
+def _declared_update_info(entries) -> dict:
+    return {
+        "update_info": {
+            "names": [name for name, _, _ in entries],
+            "dtype_names": [str(dtype).split(".")[-1] for _, dtype, _ in entries],
+            "shapes": [list(shape) for _, _, shape in entries],
+        }
+    }
+
+
+def test_a_declaration_is_compact_json_encoded_once_per_manifest_and_posted_as_is(monkeypatch):
+    """Dirty-skip declares the same manifest every push, so its body is encoded once, while the update opens, and
+    posted verbatim; the engine reads the same JSON the dict form sent."""
+    client = offline_client(VLLMWeightSyncClient)
+    entries = [(f"layers.{i}.w", torch.bfloat16, (4, 8)) for i in range(3)]
+    client._stream_slices = [list(entries)]
+    client._warm_declare_cache()
+    body = client._declare_cache[0][1]
+    assert json.loads(body) == _declared_update_info(entries)
+    assert body == json.dumps(_declared_update_info(entries), separators=(",", ":")).encode()
+
+    client._stream_slices = [[(name, dtype, tuple(shape)) for name, dtype, shape in entries]]
+    client._warm_declare_cache()
+    assert client._declare_cache[0][1] is body, "an equal manifest reuses the encoded body"
+
+    changed = [*entries[:2], ("layers.2.w", torch.bfloat16, (4, 16))]
+    client._stream_slices = [changed]
+    client._warm_declare_cache()
+    assert json.loads(client._declare_cache[0][1]) == _declared_update_info(changed)
+
+    posted = []
+    monkeypatch.setattr(client, "request", lambda method, path, **kwargs: posted.append((method, path, kwargs)))
+    client._declare_manifest_slice(changed).wait(timeout=5)
+    [(method, path, kwargs)] = posted
+    assert (method, path) == ("POST", "/update_weights") and "json" not in kwargs
+    assert kwargs["data"] is client._declare_cache[0][1]
+    assert kwargs["headers"] == {"Content-Type": "application/json"}
 
 
 def _engine_unpack(buffers: list[torch.Tensor], manifest, budget: int) -> list[tuple[str, torch.Tensor]]:

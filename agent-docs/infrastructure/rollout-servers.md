@@ -94,7 +94,7 @@ layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begi
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
 forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, double-
 buffered buffers on vLLM (`HALO_WEIGHT_SYNC_PACKED_MB`, `HALO_WEIGHT_SYNC_PACKED_BUFFERS`; each sync logs its
-produce / drain / close / resume split at INFO), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
+produce / drain / close / resume split at INFO; the producer queues buffers ahead of the broadcasts, up to a quarter of the sync GPU's free memory, at most 16, and a repeated manifest reuses its encoded declaration), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
 `HALO_WEIGHT_SYNC_CHUNK_MB` (1 GiB) is exceeded, and a larger tensor rides alone. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
@@ -168,7 +168,7 @@ pause does not hold and which answers ahead of the warm-up generate. It then wai
 generate ends, as its first forward can outlast the 60 s generation probe on a cold kernel cache.
 
 vLLM unloads the model when an update session opens, and a failed chunk ends the session with it, so the client reads
-`instance_id` off `/server_info` before each open. A restart between syncs then reconnects and re-sends instead of
+`instance_id` off `/server_info` before each open. The read starts when the sync does, overlapping its dirty-skip vote, and a read the sync leaves unconsumed is dropped at its end, never reused. A restart between syncs then reconnects and re-sends instead of
 opening a session on an engine with no group; a session no close can end leaves the server paused, to be restarted.
 
 Both clients send from their own CUDA streams and allocate their buffers on the caller's stream,

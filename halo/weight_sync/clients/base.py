@@ -29,6 +29,8 @@ from halo.weight_sync.update_stream import UpdateStream
 
 logger = logging.getLogger(__name__)
 
+_JSON_HEADERS = {"Content-Type": "application/json"}
+
 # Reference to unpatched requests.request so tests monkeypatching requests.request still intercept single-shot calls.
 _STOCK_REQUESTS_REQUEST = requests.request
 
@@ -255,6 +257,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         single_shot_adapter = HTTPAdapter(max_retries=Retry(total=0, read=False))
         self._single_shot_session.mount("http://", single_shot_adapter)
         self._single_shot_session.mount("https://", single_shot_adapter)
+        # The engine's launch id, read ahead of the update that checks it (prefetch_engine_identity).
+        self._prefetched_identity: AsyncCall | None = None
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -664,6 +668,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def discard_transport(self, formed: AsyncCall | None) -> None:
         """Release what a failed formation left, ``formed`` being its local half if it started. A transport already
         formed lives only on the call handle; unreleased, later reconnects are refused."""
+        self.clear_prefetched_identity()
         if formed is not None:
             if formed.is_alive():
                 wait_announced(formed, self.base_url, "its local formation step to end", SERVER_ERROR_GRACE_S)
@@ -708,6 +713,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def close_communicator(self, *, at_exit: bool = False) -> None:
         """Close an interrupted update, lift the pause and release the transport; ``at_exit`` is the exit hook's
         call. An engine an abort left unservable keeps its pause."""
+        self.clear_prefetched_identity()
         self.abort_weight_update()
         if self._paused:
             self._lift_pause(HTTP_PROBE_TIMEOUT_S, context="at close_communicator")
@@ -723,6 +729,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Drop the communicator of a server known to have restarted, with no request to the server and no handshake
         with the old peer, which is gone. The new server holds no pause, update or group of this client's. Open updates
         are not closed, so the client must be discarded afterwards."""
+        self.clear_prefetched_identity()
         self._paused = False
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
@@ -739,9 +746,13 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))
 
-    def _start_collective_rpc(self, path: str, *, timeout: float, json: dict) -> AsyncCall:
-        """A single-shot POST on a background thread, for a route answered once the engine's collective returned."""
-        return AsyncCall(name=path, fn=lambda: self.request("POST", path, retry=False, timeout=timeout, json=json))
+    def _start_collective_rpc(
+        self, path: str, *, timeout: float, json: dict | None = None, body: bytes | None = None
+    ) -> AsyncCall:
+        """A single-shot POST on a background thread, for a route answered once the engine's collective returned. The
+        payload is ``json``, or ``body``: that JSON already encoded, which a repeated declaration reuses."""
+        payload = {"json": json} if body is None else {"data": body, "headers": _JSON_HEADERS}
+        return AsyncCall(name=path, fn=lambda: self.request("POST", path, retry=False, timeout=timeout, **payload))
 
     def _start_engine_update(self) -> None:
         # Before the pause and the session, which unload a restarted engine's model: its first chunk would find no group.
@@ -786,12 +797,37 @@ class WeightSyncClientBase(UpdateStream, ABC):
             )
         self._group_instance = instance
 
+    def prefetch_engine_identity(self) -> None:
+        """Start reading the engine's launch id on a background thread, so the next update's open, which checks it
+        before the pause, finds it read while the push was planning. Each call starts a fresh read, and the sync
+        drops it at its end (:meth:`clear_prefetched_identity`): a read left from an earlier push could hide a
+        restart since."""
+        self.clear_prefetched_identity()
+        if self._group_instance is None or self._unusable_reason is not None:
+            return
+        self._prefetched_identity = AsyncCall(
+            lambda: self.read_server_flags().instance_id, name=f"{self.BACKEND_NAME} engine identity read"
+        )
+
+    def clear_prefetched_identity(self) -> None:
+        """Drop an unconsumed identity read, letting it end first, so it never overlaps a later request."""
+        pending, self._prefetched_identity = getattr(self, "_prefetched_identity", None), None
+        if pending is not None:
+            pending.join(SERVER_ERROR_GRACE_S)
+
     def verify_engine_identity(self) -> None:
         """Raise :class:`GroupMembershipLost` when the engine is not the launch this client's group formed with; an
-        unread launch is not checked."""
+        unread launch is not checked. A prefetched read is consumed here, else the engine is read now."""
+        pending, self._prefetched_identity = getattr(self, "_prefetched_identity", None), None
         if self._group_instance is None:
+            if pending is not None:
+                pending.join(SERVER_ERROR_GRACE_S)
             return
-        instance = self.read_server_flags().instance_id
+        if pending is not None:
+            pending.wait(timeout=POST_TIMEOUT_S + SERVER_ERROR_GRACE_S)
+            instance = pending.result
+        else:
+            instance = self.read_server_flags().instance_id
         if instance != self._group_instance:
             raise GroupMembershipLost(
                 f"{self.BACKEND_NAME} server {self.base_url} restarted after this client's group formed (instance "
