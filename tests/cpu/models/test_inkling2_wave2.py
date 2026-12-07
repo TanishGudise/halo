@@ -538,5 +538,366 @@ def test_p5_fused_sigmoid_topk_renorm_parity():
     torch.testing.assert_close(logits_opt.grad, logits_ref.grad, rtol=1e-6, atol=1e-6)
 
 
+def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
+    """Compile every standalone ``@triton.jit`` kernel in Inkling 2 and MoE permute/sort modules to ``sm_90`` PTX."""
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
+    triton = pytest.importorskip("triton")
+    tc = pytest.importorskip("triton.compiler")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.runtime.jit import JITFunction  # noqa: PLC0415
+
+    from halo.kernels import inkling2_conv, inkling2_ops, moe_permute, moe_route_sort  # noqa: PLC0415
+
+    specs = [
+        # inkling2_conv.py (4 kernels)
+        (
+            "short_conv_fwd",
+            inkling2_conv._short_conv_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "seq_len": "i32",
+                "hidden_size": "i32",
+                "inv_scale": "fp32",
+            },
+            {"K": 4, "BLOCK_T": 32, "BLOCK_D": 128},
+            4,
+        ),
+        (
+            "short_conv_bwd_dx",
+            inkling2_conv._short_conv_bwd_dx_kernel,
+            {
+                "dy_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "dx_ptr": "*bf16",
+                "seq_len": "i32",
+                "hidden_size": "i32",
+                "inv_scale": "fp32",
+            },
+            {"K": 4, "BLOCK_T": 32, "BLOCK_D": 128},
+            4,
+        ),
+        (
+            "dynamic_short_conv_fwd",
+            inkling2_conv._dynamic_short_conv_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "dyn_w_ptr": "*bf16",
+                "static_w_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "seq_len": "i32",
+                "hidden_size": "i32",
+                "num_heads": "i32",
+                "head_dim": "i32",
+                "inv_scale": "fp32",
+            },
+            {"K": 4, "BLOCK_T": 32, "BLOCK_C": 128},
+            4,
+        ),
+        (
+            "dynamic_short_conv_bwd",
+            inkling2_conv._dynamic_short_conv_bwd_kernel,
+            {
+                "dy_ptr": "*bf16",
+                "x_ptr": "*bf16",
+                "dyn_w_ptr": "*bf16",
+                "static_w_ptr": "*bf16",
+                "dx_ptr": "*bf16",
+                "d_dyn_w_ptr": "*bf16",
+                "seq_len": "i32",
+                "hidden_size": "i32",
+                "num_heads": "i32",
+                "head_dim": "i32",
+                "inv_scale": "fp32",
+            },
+            {"K": 4, "BLOCK_T": 32, "BLOCK_C": 128, "NEED_DX": True, "NEED_DYN_GRAD": True},
+            4,
+        ),
+        # inkling2_ops.py (10 kernels, exercising key constexpr variants)
+        (
+            "dual_rms_norm_cat_fwd",
+            inkling2_ops._dual_rms_norm_cat_fwd_kernel,
+            {
+                "h_ptr": "*bf16",
+                "m_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd_h_ptr": "*fp32",
+                "rstd_m_ptr": "*fp32",
+                "eps": "fp32",
+            },
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
+            4,
+        ),
+        (
+            "dual_rms_norm_cat_bwd",
+            inkling2_ops._dual_rms_norm_cat_bwd_kernel,
+            {
+                "dout_ptr": "*bf16",
+                "h_ptr": "*bf16",
+                "m_ptr": "*bf16",
+                "rstd_h_ptr": "*fp32",
+                "rstd_m_ptr": "*fp32",
+                "dh_ptr": "*bf16",
+                "dm_ptr": "*bf16",
+            },
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
+            4,
+        ),
+        (
+            "message_gate_mix_fwd",
+            inkling2_ops._message_gate_mix_fwd_kernel,
+            {
+                "raw_gates_ptr": "*bf16",
+                "h_ptr": "*bf16",
+                "m_ptr": "*bf16",
+                "out_ptr": "*fp32",
+                "hidden_size": "i32",
+            },
+            {"BLOCK_H": 256},
+            4,
+        ),
+        (
+            "message_gate_mix_bwd",
+            inkling2_ops._message_gate_mix_bwd_kernel,
+            {
+                "dout_ptr": "*fp32",
+                "raw_gates_ptr": "*bf16",
+                "h_ptr": "*bf16",
+                "m_ptr": "*bf16",
+                "d_raw_gates_ptr": "*bf16",
+                "dh_ptr": "*bf16",
+                "dm_ptr": "*bf16",
+                "hidden_size": "i32",
+            },
+            {"BLOCK_H": 256},
+            4,
+        ),
+        (
+            "l2_clip_fwd_scaled_log",
+            inkling2_ops._l2_clip_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "pos_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "norm_ptr": "*fp32",
+                "seq_len": "i32",
+                "num_heads": "i32",
+                "head_dim": "i32",
+                "pos_rows": "i32",
+                "threshold": "fp32",
+                "log_alpha": "fp32",
+                "log_n_floor": "fp32",
+            },
+            {"BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            4,
+        ),
+        (
+            "l2_clip_fwd_plain",
+            inkling2_ops._l2_clip_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "pos_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "norm_ptr": "*fp32",
+                "seq_len": "i32",
+                "num_heads": "i32",
+                "head_dim": "i32",
+                "pos_rows": "i32",
+                "threshold": "fp32",
+                "log_alpha": "fp32",
+                "log_n_floor": "fp32",
+            },
+            {"BLOCK_D": 128, "HAS_SCALE": False, "HAS_LOG_SCALE": False},
+            4,
+        ),
+        (
+            "l2_clip_bwd_scaled_log",
+            inkling2_ops._l2_clip_bwd_dx_kernel,
+            {
+                "dy_ptr": "*bf16",
+                "x_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "pos_ptr": "*i64",
+                "norm_ptr": "*fp32",
+                "dx_ptr": "*bf16",
+                "seq_len": "i32",
+                "num_heads": "i32",
+                "head_dim": "i32",
+                "pos_rows": "i32",
+                "threshold": "fp32",
+                "log_alpha": "fp32",
+                "log_n_floor": "fp32",
+            },
+            {"BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            4,
+        ),
+        (
+            "sigmoid_gate_mul_fwd",
+            inkling2_ops._sigmoid_gate_mul_fwd_kernel,
+            {"attn_ptr": "*bf16", "gate_ptr": "*bf16", "out_ptr": "*bf16", "n_elements": "i64"},
+            {"BLOCK": 256},
+            4,
+        ),
+        (
+            "sigmoid_gate_mul_bwd",
+            inkling2_ops._sigmoid_gate_mul_bwd_kernel,
+            {
+                "dout_ptr": "*bf16",
+                "attn_ptr": "*bf16",
+                "gate_ptr": "*bf16",
+                "d_attn_ptr": "*bf16",
+                "d_gate_ptr": "*bf16",
+                "n_elements": "i64",
+            },
+            {"BLOCK": 256},
+            4,
+        ),
+        (
+            "sigmoid_topk_renorm_fwd",
+            inkling2_ops._sigmoid_topk_renorm_fwd_kernel,
+            {
+                "logits_ptr": "*fp32",
+                "indices_ptr": "*i64",
+                "weights_ptr": "*fp32",
+                "num_experts": "i32",
+                "routed_scaling_factor": "fp32",
+            },
+            {"TOP_K": 8, "K_PAD": 8, "NORM_EPS": inkling2_ops._TOPK_WEIGHT_NORM_EPS},
+            4,
+        ),
+        (
+            "sigmoid_topk_renorm_bwd",
+            inkling2_ops._sigmoid_topk_renorm_bwd_kernel,
+            {
+                "d_weights_ptr": "*fp32",
+                "logits_ptr": "*fp32",
+                "indices_ptr": "*i64",
+                "d_logits_ptr": "*fp32",
+                "num_experts": "i32",
+                "routed_scaling_factor": "fp32",
+            },
+            {"TOP_K": 8, "K_PAD": 8, "NORM_EPS": inkling2_ops._TOPK_WEIGHT_NORM_EPS},
+            4,
+        ),
+        # moe_permute.py (2 kernels)
+        (
+            "moe_gather_reduce_exact",
+            moe_permute._gather_reduce_kernel,
+            {
+                "src_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "inv_map_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "n_src": "i64",
+                "hidden": "i32",
+            },
+            {"TOP_K": 8, "HAS_WEIGHT": True, "BLOCK_H": 256, "EXACT_H": True},
+            4,
+        ),
+        (
+            "moe_weighted_unpermute_bwd_exact",
+            moe_permute._weighted_unpermute_bwd_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "expert_out_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "token_idx_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_weight_ptr": "*fp32",
+                "grad_out_stride": "i64",
+                "weight_grad": "i32",
+            },
+            {"hidden": 2304, "BLOCK_H": 256, "EXACT_H": True},
+            4,
+        ),
+        # moe_route_sort.py (3 standalone entry kernels; _block_slots is an inlined helper)
+        (
+            "moe_route_histogram",
+            moe_route_sort._histogram_kernel,
+            {"experts_ptr": "*i64", "hist_ptr": "*i32", "n_rows": "i32", "n_local": "i32"},
+            {"TOP_K": 8, "K_PAD": 8, "ROWS": 128, "E_PAD": 128},
+            4,
+        ),
+        (
+            "moe_route_scan",
+            moe_route_sort._scan_kernel,
+            {
+                "hist_ptr": "*i32",
+                "offs_ptr": "*i32",
+                "shift_ptr": "*i32",
+                "ok_ptr": "*i32",
+                "n_blocks": "i32",
+                "n_local": "i32",
+                "n_valid": "i32",
+            },
+            {"E_PAD": 128, "CHUNK": 64},
+            4,
+        ),
+        (
+            "moe_route_place_int32",
+            moe_route_sort._place_kernel,
+            {
+                "experts_ptr": "*i64",
+                "weights_ptr": "*fp32",
+                "shift_ptr": "*i32",
+                "dest_ptr": "*i32",
+                "sorted_token_ptr": "*i64",
+                "sorted_weight_ptr": "*fp32",
+                "sorted_expert_ptr": "*i64",
+                "inv_map_ptr": "*i64",
+                "n_rows": "i32",
+                "n_local": "i32",
+                "n_valid": "i32",
+            },
+            {"TOP_K": 8, "K_PAD": 8, "ROWS": 128, "E_PAD": 128, "LANE_BITS": 10, "USE_INT32_SORT": True},
+            4,
+        ),
+        (
+            "moe_route_place_int64",
+            moe_route_sort._place_kernel,
+            {
+                "experts_ptr": "*i64",
+                "weights_ptr": "*fp32",
+                "shift_ptr": "*i32",
+                "dest_ptr": "*i32",
+                "sorted_token_ptr": "*i64",
+                "sorted_weight_ptr": "*fp32",
+                "sorted_expert_ptr": "*i64",
+                "inv_map_ptr": "*i64",
+                "n_rows": "i32",
+                "n_local": "i32",
+                "n_valid": "i32",
+            },
+            {"TOP_K": 8, "K_PAD": 8, "ROWS": 128, "E_PAD": 128, "LANE_BITS": 10, "USE_INT32_SORT": False},
+            4,
+        ),
+    ]
+
+    # Assert every standalone @triton.jit kernel across all 4 modules is covered.
+    tested_fns = {fn for _, fn, _, _, _ in specs}
+    helper_only = {moe_route_sort._block_slots}
+    for mod in (inkling2_conv, inkling2_ops, moe_permute, moe_route_sort):
+        for attr_name, obj in vars(mod).items():
+            if isinstance(obj, JITFunction) and obj not in helper_only:
+                assert obj in tested_fns, f"{mod.__name__}.{attr_name} missing from sm_90 PTX compile audit"
+
+    target = GPUTarget("cuda", 90, 32)
+    for name, fn, sig, consts, num_warps in specs:
+        ptx = triton.compile(
+            tc.ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+        ).asm["ptx"]
+        assert ptx and ".visible .entry" in ptx, f"{name} produced empty sm_90 PTX"
+        if name.startswith(("dual_rms", "message_gate", "l2_clip", "sigmoid_")):
+            assert not re.search(r"rsqrt\.approx", ptx), f"{name} sm_90 emitted rsqrt.approx"
+            assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} sm_90 spilled to local memory"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

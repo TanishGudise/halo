@@ -295,7 +295,7 @@ def _l2_clip_fwd_kernel(
     y = v * clip
 
     if HAS_LOG_SCALE:
-        pos_b = b if pos_rows > 1 else 0
+        pos_b = b * (pos_rows > 1).to(tl.int64)
         pos = tl.load(pos_ptr + pos_b * seq_len + s).to(tl.float32)
         tau = 1.0 + log_alpha * tl.log(tl.maximum(tl.div_rn(pos + 1.0, log_n_floor), 1.0))
         y = y * tau
@@ -335,7 +335,7 @@ def _l2_clip_bwd_dx_kernel(
 
     dy = tl.load(dy_ptr + row * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
     if HAS_LOG_SCALE:
-        pos_b = b if pos_rows > 1 else 0
+        pos_b = b * (pos_rows > 1).to(tl.int64)
         pos = tl.load(pos_ptr + pos_b * seq_len + s).to(tl.float32)
         tau = 1.0 + log_alpha * tl.log(tl.maximum(tl.div_rn(pos + 1.0, log_n_floor), 1.0))
         g = dy * tau
@@ -596,6 +596,7 @@ def _sigmoid_topk_renorm_fwd_kernel(
     routed_scaling_factor,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     k = tl.arange(0, K_PAD).to(tl.int64)
@@ -604,7 +605,7 @@ def _sigmoid_topk_renorm_fwd_kernel(
     idx = tl.load(indices_ptr + row * TOP_K + k, mask=k_mask, other=0).to(tl.int64)
     z = tl.load(logits_ptr + row * num_experts + idx, mask=k_mask, other=0.0).to(tl.float32)
     s = tl.where(k_mask, tl.sigmoid(z), 0.0)
-    denom = tl.sum(s, axis=0) + _TOPK_WEIGHT_NORM_EPS
+    denom = tl.sum(s, axis=0) + NORM_EPS
     w = tl.div_rn(s, denom) * routed_scaling_factor
     tl.store(weights_ptr + row * TOP_K + k, w, mask=k_mask)
 
@@ -619,6 +620,7 @@ def _sigmoid_topk_renorm_bwd_kernel(
     routed_scaling_factor,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     k = tl.arange(0, K_PAD).to(tl.int64)
@@ -629,7 +631,7 @@ def _sigmoid_topk_renorm_bwd_kernel(
     dw = tl.load(d_weights_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32)
 
     s = tl.where(k_mask, tl.sigmoid(z), 0.0)
-    denom = tl.sum(s, axis=0) + _TOPK_WEIGHT_NORM_EPS
+    denom = tl.sum(s, axis=0) + NORM_EPS
     inv_denom = tl.div_rn(1.0, denom)
     dot = tl.sum(dw * s, axis=0)
     ds = (routed_scaling_factor * inv_denom) * (dw - dot * inv_denom)
@@ -652,7 +654,14 @@ class _FusedSigmoidTopKRenorm(torch.autograd.Function):
         weights = torch.empty((n_rows, top_k), device=logits_c.device, dtype=torch.float32)
         if n_rows > 0:
             _sigmoid_topk_renorm_fwd_kernel[(n_rows,)](
-                logits_c, idx_c, weights, num_experts, float(routed_scaling_factor), TOP_K=top_k, K_PAD=k_pad
+                logits_c,
+                idx_c,
+                weights,
+                num_experts,
+                float(routed_scaling_factor),
+                TOP_K=top_k,
+                K_PAD=k_pad,
+                NORM_EPS=_TOPK_WEIGHT_NORM_EPS,
             )
 
         ctx.routed_scaling_factor = float(routed_scaling_factor)
@@ -677,6 +686,7 @@ class _FusedSigmoidTopKRenorm(torch.autograd.Function):
                 ctx.routed_scaling_factor,
                 TOP_K=ctx.top_k,
                 K_PAD=ctx.k_pad,
+                NORM_EPS=_TOPK_WEIGHT_NORM_EPS,
             )
         return d_logits.to(logits_c.dtype), None, None
 
