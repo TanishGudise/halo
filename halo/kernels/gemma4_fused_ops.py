@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_flag
+from halo.env import env_str
 from halo.kernels.fp32_matmul import bmm_fp32
 
 try:
@@ -28,6 +28,7 @@ GEMMA4_SLIDING_BACKEND_ENV = "HALO_GEMMA4_SLIDING_BACKEND"
 GEMMA4_SLIDING_BACKENDS = ("fa4_fa2", "fa2", "stock")
 _GEMMA4_SLIDING_DEFAULT = "fa4_fa2"
 GEMMA4_FA4_CAUSAL_BWD_ENV = "HALO_GEMMA4_FA4_CAUSAL_BWD"
+_GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS = 8192
 
 GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
 GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "stock")
@@ -35,7 +36,7 @@ _GEMMA4_GLOBAL_DEFAULT = "block_mm"
 _GLOBAL_BLOCK_MM_MAX_SEQ = 4096
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
-_GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 2048
+_GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
 
 # Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
 _GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
@@ -961,9 +962,33 @@ def _align_lse_for_fa2(lse: torch.Tensor, batch: int, seq: int, heads: int) -> t
     return lse_f.contiguous()
 
 
-def gemma4_fa4_causal_bwd_enabled() -> bool:
-    """Opt-in FA4 CuTeDSL pure-causal backward when ``S <= window`` (default off to avoid CuTeDSL JIT/host overhead)."""
-    return env_flag(GEMMA4_FA4_CAUSAL_BWD_ENV, False)
+def gemma4_fa4_causal_bwd_mode() -> str:
+    """FA4 pure-causal backward mode when ``S <= window``: ``auto`` (default: ``B*S >= 8192``), ``on``, or ``off``."""
+    raw = (env_str(GEMMA4_FA4_CAUSAL_BWD_ENV) or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("1", "true", "yes", "on"):
+        return "on"
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    logger.warning(f"Ignoring invalid {GEMMA4_FA4_CAUSAL_BWD_ENV}={raw!r}; using 'auto'.")
+    return "auto"
+
+
+def gemma4_use_fa4_causal_bwd(batch: int, seq: int, window: int, deterministic: bool = False) -> bool:
+    """Whether ``fa4_fa2`` dispatches ``S <= window`` backward to FA4's SM100 2-CTA pure-causal kernel.
+
+    Under ``auto`` (default), enables FA4 causal backward on high-token batches (e.g. ``1024x16``, where FA4 bwd saves
+    ~27 ms/step) while keeping host-bound small batches (e.g. ``1024x1``) on C++ FA2 backward without CuTeDSL overhead.
+    """
+    if deterministic or seq > window or not _has_fa4_bwd():
+        return False
+    mode = gemma4_fa4_causal_bwd_mode()
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return int(batch) * int(seq) >= _GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS
 
 
 def _fa4_sliding_fwd(
@@ -1118,9 +1143,7 @@ class _FA4FwdFA2BwdSliding(torch.autograd.Function):
         deterministic: bool,
     ) -> torch.Tensor:
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
-        use_fa4_causal = (
-            gemma4_fa4_causal_bwd_enabled() and qc.shape[1] <= window and _has_fa4_bwd() and not deterministic
-        )
+        use_fa4_causal = gemma4_use_fa4_causal_bwd(qc.shape[0], qc.shape[1], window, deterministic=deterministic)
         out, lse_bhs = _fa4_sliding_fwd(qc, kc, vc, window=window, scale=scale, use_pure_causal=use_fa4_causal)
         ctx.save_for_backward(qc, kc, vc, out, lse_bhs)
         ctx.window = window
@@ -1192,9 +1215,7 @@ def gemma4_sliding_attention(
     if backend == "stock":
         return None
     if backend == "fa4_fa2":
-        pure_causal_bwd = (
-            gemma4_fa4_causal_bwd_enabled() and q.shape[1] <= int(window) and _has_fa4_bwd() and not deterministic
-        )
+        pure_causal_bwd = gemma4_use_fa4_causal_bwd(q.shape[0], q.shape[1], int(window), deterministic=deterministic)
         if _has_fa4() and (pure_causal_bwd or _has_fa2()):
             _log_sliding_active_once(
                 "fa4_fa2", q, k, window, bwd_mode="fa4_causal" if pure_causal_bwd else "fa2_sliding"

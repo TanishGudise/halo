@@ -1630,7 +1630,11 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
     monkeypatch.setattr(gemma4_fused_ops, "_sliding_active_logged", True)
     monkeypatch.setenv(gemma4_fused_ops.GEMMA4_SLIDING_BACKEND_ENV, "fa4_fa2")
 
-    # Case 1a (default): HALO_GEMMA4_FA4_CAUSAL_BWD=0 -> stays on C++ FA2 bwd even when S <= window (zero CuTeDSL bwd JIT/host overhead).
+    # Case 1a (default auto, small B*S < 8192): stays on C++ FA2 bwd (avoids CuTeDSL host/JIT overhead on 1024x1).
+    assert not gemma4_fused_ops.gemma4_use_fa4_causal_bwd(1, 1024, 1024)
+    assert gemma4_fused_ops.gemma4_use_fa4_causal_bwd(16, 1024, 1024)
+    assert not gemma4_fused_ops.gemma4_use_fa4_causal_bwd(8, 2048, 1024)
+    assert not gemma4_fused_ops.gemma4_use_fa4_causal_bwd(16, 1024, 1024, deterministic=True)
     q1 = torch.randn(2, 16, 4, 32, dtype=torch.bfloat16, requires_grad=True)
     k1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
     v1 = torch.randn(2, 16, 2, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -1641,7 +1645,7 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
         ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
     ]
 
-    # Case 1b (opt-in): HALO_GEMMA4_FA4_CAUSAL_BWD=1 with S <= window -> pure-causal FA4 fwd + FA4 bwd.
+    # Case 1b (explicit opt-in): HALO_GEMMA4_FA4_CAUSAL_BWD=1 with S <= window -> pure-causal FA4 fwd + FA4 bwd.
     calls.clear()
     monkeypatch.setenv(gemma4_fused_ops.GEMMA4_FA4_CAUSAL_BWD_ENV, "1")
     out1 = gemma4_fused_ops.gemma4_sliding_attention(q1, k1, v1, window=32, scale=1.0)
@@ -1971,6 +1975,33 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
         torch.testing.assert_close(dqkv_t, dqkv_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dqw_t, dqw_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dkw_t, dkw_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_apply_gemma4_model_policies_rewraps_head_after_liger_overwrite(monkeypatch):
+    """``apply_gemma4_model_policies`` re-installs compacted ``FUSED_HEAD`` after Liger overwrites ``forward``."""
+    import transformers.models.gemma4.modeling_gemma4 as gm  # noqa: PLC0415
+
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+
+    cls = gm.Gemma4ForConditionalGeneration
+    saved_forward = cls.forward
+    try:
+        # Simulate Liger's FusedLinearCrossEntropy(Gemma4ForConditionalGeneration) overwriting cls.forward.
+        def fake_liger_lce_forward(self, *args, **kwargs):
+            return "liger_fallback"
+
+        cls.forward = fake_liger_lce_forward
+        assert not getattr(cls.forward, "_halo_gemma4_fused_head", False)
+
+        dummy_cfg = type("Cfg", (), {"model_type": "gemma4"})()
+        gemma4_family.apply_gemma4_model_policies(torch.nn.Linear(4, 4), dummy_cfg)
+        assert getattr(cls.forward, "_halo_gemma4_fused_head", False)
+        # Idempotent on second call.
+        wrapped = cls.forward
+        gemma4_family.apply_gemma4_model_policies(torch.nn.Linear(4, 4), dummy_cfg)
+        assert cls.forward is wrapped
+    finally:
+        cls.forward = saved_forward
 
 
 if __name__ == "__main__":
