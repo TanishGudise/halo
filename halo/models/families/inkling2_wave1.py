@@ -1,16 +1,6 @@
-"""Inkling-2-Mini (and Inkling 2) Wave 1 optimizations:
-
-1. **Fused frozen LM-head + softcap + cross-entropy (P1):** replaces materialized ``[B, S, V]`` fp32 logits +
-   ``Inkling2LoopSoftcap`` + cross-entropy with Liger's chunked ``liger_fused_linear_cross_entropy`` over compacted
-   supervised tokens (``shift_labels != ignore_index``) with tuned ``chunk_mem_const``. Under attention-only LoRA
-   ``lm_head.weight.requires_grad`` is False, so Liger skips ``grad_weight`` allocation and the ``dW`` GEMM as well.
-2. **Budget-aware adaptive GC bypass + 1-GPU whole-layer CUDA graphs (P0):** on 1-GPU CUDA runs, measures live GPU
-   headroom before decoder activations allocate and bypasses activation checkpointing on as many layer calls as safely
-   fit (prioritizing full-attention calls first, then evenly spaced sliding calls). When all calls fit and
-   ``n_tokens <= HALO_INKLING2_GRAPH_MAX_TOKENS`` on canonical single-document sequences, captures per-call-ordinal
-   whole-layer forward/backward CUDA graphs (keyed by ``call_idx`` so looped passes 0/1/2 own disjoint static buffers
-   and never alias).
-"""
+"""Inkling-2-Mini (and Inkling 2) Wave 1 optimizations: fused frozen Liger FLCE head with supervised-token
+compaction (P1), budget-aware adaptive activation-checkpoint bypass, and 1-GPU per-call-ordinal whole-layer
+CUDA graphs (P0)."""
 
 from __future__ import annotations
 

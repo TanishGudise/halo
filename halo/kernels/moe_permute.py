@@ -14,6 +14,17 @@ _BLOCK_H = 1024
 _SMALL_INDEX_ROWS = 16
 
 
+def _select_block_h(hidden: int) -> int:
+    """Pick an exact power-of-two tile along ``hidden`` (e.g. ``256`` for ``2304 = 9 * 256``) to avoid masked tail lanes."""
+    if hidden > 0 and hidden % 256 == 0:
+        if hidden % 1024 == 0:
+            return 1024
+        if hidden % 512 == 0:
+            return 512
+        return 256
+    return _BLOCK_H
+
+
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
 @triton.jit(do_not_specialize=["n_src"])
 def _gather_reduce_kernel(
@@ -26,19 +37,24 @@ def _gather_reduce_kernel(
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EXACT_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
+    col_mask = True if EXACT_H else (cols < hidden)
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
+        load_mask = valid if EXACT_H else (col_mask & valid)
+        vals = tl.load(src_ptr + src_row * hidden + cols, mask=load_mask, other=0.0).to(tl.float32)
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    if EXACT_H:
+        tl.store(out_ptr + row * hidden + cols, acc)
+    else:
+        tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -50,10 +66,11 @@ def _weighted_unpermute_bwd_kernel(
     token_idx_ptr,
     grad_expert_ptr,
     grad_weight_ptr,
-    hidden,
+    hidden: tl.constexpr,
     grad_out_stride,
     weight_grad,
     BLOCK_H: tl.constexpr,
+    EXACT_H: tl.constexpr,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
@@ -62,12 +79,19 @@ def _weighted_unpermute_bwd_kernel(
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
-        mask = cols < hidden
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
-        if weight_grad:
-            y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-            dot += grad * y
+        if EXACT_H:
+            grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
+            tl.store(grad_expert_ptr + row * hidden + cols, grad * weight)
+            if weight_grad:
+                y = tl.load(expert_out_ptr + row * hidden + cols).to(tl.float32)
+                dot += grad * y
+        else:
+            mask = cols < hidden
+            grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
+            if weight_grad:
+                y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+                dot += grad * y
     if weight_grad:
         tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
 
@@ -97,7 +121,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    block_h = _select_block_h(hidden)
+    grid = (n_out, triton.cdiv(hidden, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -107,7 +132,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
+        EXACT_H=(hidden % block_h == 0),
     )
     return out
 
@@ -173,6 +199,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
+            block_h = _select_block_h(hidden)
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -184,7 +211,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=block_h,
+                EXACT_H=(hidden % block_h == 0),
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

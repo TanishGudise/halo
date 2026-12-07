@@ -1,0 +1,112 @@
+#!/usr/bin/env python
+"""1-GPU CUDA smoke test for Inkling-2-Mini Wave 1 + Wave 2 (P0-P5) combined parity and CUDA-graph composability."""
+
+from __future__ import annotations
+
+import torch
+from peft import LoraConfig, get_peft_model
+
+from halo.env import env_pinned
+from halo.models.families import inkling2_wave1 as wave1
+from halo.models.families.inkling2 import apply_inkling2_patches
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+DEV = "cuda"
+
+
+def _make_lora_model():
+    torch.manual_seed(0)
+    base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(device=DEV, dtype=torch.bfloat16)
+    excite_messages(base)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.0,
+        target_modules=r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear",
+        bias="none",
+    )
+    model = get_peft_model(base, lora_cfg).to(device=DEV, dtype=torch.bfloat16)
+    gen = torch.Generator(device=DEV).manual_seed(19)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.copy_(torch.randn(param.shape, device=DEV, dtype=param.dtype, generator=gen) * 0.05)
+    return model.train()
+
+
+def check_wave2_parity_and_cuda_graph_replay() -> None:
+    model_ref = _make_lora_model()
+    model_opt = _make_lora_model()
+    model_opt.load_state_dict(model_ref.state_dict())
+
+    model_ref.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model_opt.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    gen = torch.Generator(device=DEV).manual_seed(23)
+    input_ids = torch.randint(0, vocab, (1, 160), device=DEV, generator=gen)
+    labels = input_ids.clone()
+    labels[:, :64] = -100
+
+    # Baseline: Wave 1 + Wave 2 disabled.
+    with (
+        env_pinned("HALO_INKLING2_FUSED_HEAD", "0"),
+        env_pinned("HALO_INKLING2_ADAPTIVE_GC", "0"),
+        env_pinned("HALO_INKLING2_CUDA_GRAPHS", "0"),
+        env_pinned("HALO_INKLING2_FUSED_CONV", "0"),
+        env_pinned("HALO_INKLING2_FUSED_MSG_GATE", "0"),
+        env_pinned("HALO_INKLING2_FUSED_ATTN", "0"),
+        env_pinned("HALO_INKLING2_FUSED_ROUTER", "0"),
+    ):
+        model_ref.zero_grad(set_to_none=True)
+        loss_ref = model_ref(input_ids=input_ids, labels=labels).loss
+        loss_ref.backward()
+        ref_grads = {n: p.grad.detach().clone() for n, p in model_ref.named_parameters() if p.grad is not None}
+
+    # Full Wave 1 + Wave 2 stack: 4 steps (2 warmup + capture + replay).
+    text_model = model_opt.base_model.model.model
+    with (
+        env_pinned("HALO_INKLING2_FUSED_HEAD", "1"),
+        env_pinned("HALO_INKLING2_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_INKLING2_CUDA_GRAPHS", "1"),
+        env_pinned("HALO_INKLING2_GC_SAFETY_GIB", "0.0"),
+        env_pinned("HALO_INKLING2_FUSED_CONV", "1"),
+        env_pinned("HALO_INKLING2_FUSED_MSG_GATE", "1"),
+        env_pinned("HALO_INKLING2_FUSED_ATTN", "1"),
+        env_pinned("HALO_INKLING2_FUSED_ROUTER", "1"),
+    ):
+        for _ in range(4):
+            model_opt.zero_grad(set_to_none=True)
+            loss_opt = model_opt(input_ids=input_ids, labels=labels).loss
+            loss_opt.backward()
+
+    graph_state = wave1._get_model_graph_state(text_model)
+    expected_calls = len(wave1._build_call_schedule(text_model))
+    assert len(graph_state.entries) == expected_calls, (
+        f"expected {expected_calls} captured Wave 1+2 CUDA graphs, got {len(graph_state.entries)} "
+        f"(failed={len(graph_state.failed)})"
+    )
+    torch.testing.assert_close(loss_opt.float(), loss_ref.float(), rtol=3e-2, atol=3e-2)
+    for name, ref_g in ref_grads.items():
+        opt_p = dict(model_opt.named_parameters())[name]
+        assert opt_p.grad is not None
+        torch.testing.assert_close(opt_p.grad.float(), ref_g.float(), rtol=8e-2, atol=8e-2)
+    log(
+        f"  wave2_parity_and_cuda_graph_replay: graphs={len(graph_state.entries)}/{expected_calls}, "
+        f"loss_ref={loss_ref.item():.5f}, loss_opt={loss_opt.item():.5f}"
+    )
+
+
+@gpu_test_main(exact_world_size=1, prefix="inkling2_wave2", partial_state=False)
+def run(ctx) -> dict:
+    apply_inkling2_patches()
+    checks: dict[str, bool] = {}
+    record_check(checks, "wave2_parity_and_cuda_graph_replay", check_wave2_parity_and_cuda_graph_replay)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

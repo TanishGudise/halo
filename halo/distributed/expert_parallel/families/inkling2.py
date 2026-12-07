@@ -9,7 +9,9 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import env_flag
 from halo.kernels.fused_glu import resolve_softcapped_swiglu_mul
+from halo.kernels.inkling2_ops import fused_sigmoid_topk_renorm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -30,6 +32,23 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         dtype."""
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Bit-exact sigmoid + bias top-k selection with fused Triton renorm + sparse backward on CUDA."""
+        if (
+            router_logits.is_cuda
+            and self.n_group == 1
+            and self.norm_topk_prob
+            and self._forced_topk_indices is None
+            and not self._capture_routing
+            and env_flag("HALO_INKLING2_FUSED_ROUTER", True)
+        ):
+            with torch.no_grad():
+                scores = self._routing_scores(router_logits)
+                topk_indices = torch.topk(self._selection_scores(scores), k=self.top_k, dim=-1, sorted=False)[1]
+            topk_weights = fused_sigmoid_topk_renorm(router_logits, topk_indices, self.routed_scaling_factor)
+            return topk_indices, topk_weights
+        return super().route_tokens_to_experts(router_logits)
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine, latched as the fused kernel at the module's two

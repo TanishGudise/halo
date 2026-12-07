@@ -23,6 +23,17 @@ from halo.models.families.inkling2_wave1 import (
     wrap_decoder_layer_with_wave1,
     wrap_text_model_forward,
 )
+from halo.models.families.inkling2_wave2 import (
+    try_fused_dynamic_short_conv,
+    try_fused_message_gate,
+    try_fused_router,
+    try_fused_short_conv,
+    wrap_full_attention_forward,
+    wrap_l2_clip_forward,
+    wrap_log_scaled_l2_clip_forward,
+    wrap_scaled_l2_clip_forward,
+    wrap_sliding_attention_forward,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -53,6 +64,9 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
+    fused = try_fused_router(self, hidden_states)
+    if fused is not None:
+        return fused
     flat = hidden_states.float().reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight.float())
     scores = self.score_fn(logits)
@@ -110,6 +124,9 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    fused = try_fused_message_gate(self, hidden_states, message)
+    if fused is not None:
+        return fused
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -259,6 +276,11 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            fused = try_fused_short_conv(
+                self, hidden_states, taps=taps, cache=cache, conv_mask=conv_mask, kwargs=kwargs
+            )
+            if fused is not None:
+                return fused
             return upstream(
                 self,
                 hidden_states,
@@ -291,6 +313,11 @@ def _dynamic_short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            fused = try_fused_dynamic_short_conv(
+                self, hidden_states, dynamic_input, taps=taps, cache=cache, conv_mask=conv_mask, kwargs=kwargs
+            )
+            if fused is not None:
+                return fused
             return upstream(
                 self,
                 hidden_states,
@@ -360,6 +387,30 @@ _TEXT_MODEL_PARAMETERS = (
     "use_cache",
     "kwargs",
 )
+_SLIDING_ATTN_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "key_hidden_states",
+    "value_hidden_states",
+    "cache_offset",
+    "kwargs",
+)
+_FULL_ATTN_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "key_hidden_states",
+    "value_hidden_states",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "cache_offset",
+    "kwargs",
+)
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -375,6 +426,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     causal_lm = cls("ForCausalLM")
     text_model = cls("TextModel")
     output_cls = cls("CausalLMOutputWithPast")
+    l2_clip = cls("L2Clip")
+    scaled_l2_clip = cls("ScaledL2Clip")
+    log_scaled_l2_clip = cls("LogScaledL2Clip")
+    sliding_attn = cls("SlidingAttention")
+    full_attn = cls("FullAttention")
     upstream = {
         "relative_distance": modeling.get_relative_distance,
         "relative_position_bias": cls("RelativePositionBias").forward,
@@ -383,6 +439,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "conditional_gen": cond_gen.forward,
         "causal_lm": causal_lm.forward,
         "text_model": text_model.forward,
+        "l2_clip": l2_clip.forward,
+        "scaled_l2_clip": scaled_l2_clip.forward,
+        "log_scaled_l2_clip": log_scaled_l2_clip.forward,
+        "sliding_attn": sliding_attn.forward,
+        "full_attn": full_attn.forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -407,6 +468,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     verify_upstream_parameters(upstream["causal_lm"], _CAUSAL_LM_PARAMETERS, "wrap_causal_lm_forward")
     verify_upstream_parameters(upstream["text_model"], _TEXT_MODEL_PARAMETERS, "wrap_text_model_forward")
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "wrap_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "wrap_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "wrap_log_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(upstream["sliding_attn"], _SLIDING_ATTN_PARAMETERS, "wrap_sliding_attention_forward")
+    verify_upstream_parameters(upstream["full_attn"], _FULL_ATTN_PARAMETERS, "wrap_full_attention_forward")
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -416,6 +486,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+    )
+    patch_layer_forward(l2_clip, wrap_l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(scaled_l2_clip, wrap_scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(log_scaled_l2_clip, wrap_log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
+    patch_layer_forward(
+        sliding_attn, wrap_sliding_attention_forward(upstream["sliding_attn"], modeling.eager_attention_forward)
+    )
+    patch_layer_forward(
+        full_attn, wrap_full_attention_forward(upstream["full_attn"], modeling.eager_attention_forward)
     )
     cond_gen.forward = wrap_conditional_gen_forward(upstream["conditional_gen"], output_cls)
     causal_lm.forward = wrap_causal_lm_forward(upstream["causal_lm"], output_cls)
