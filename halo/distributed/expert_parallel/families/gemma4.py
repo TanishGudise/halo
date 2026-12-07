@@ -6,6 +6,11 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.lowp.mxfp8_blackwell import (
+    can_run_native_mxfp8_moe,
+    gemma4_mxfp8_moe_enabled,
+    mxfp8_grouped_gemm,
+)
 from halo.models.moe.family_specs import GEMMA4
 
 
@@ -26,6 +31,48 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Forward host ``recv_counts`` to MXFP8 layout building so EP2 DeepEP avoids any GPU->CPU sync."""
+        self._active_recv_counts = recv_counts
+        try:
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        finally:
+            self._active_recv_counts = None
+
+    def _grouped_mm(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        *,
+        offs: torch.Tensor | None = None,
+        lowp: bool = True,
+    ) -> torch.Tensor:
+        """Dispatch base routed experts to Blackwell native MXFP8 when ``HALO_GEMMA4_MXFP8_MOE=1``."""
+        if (
+            lowp
+            and (self._lowp is None or not self._lowp.enabled)
+            and gemma4_mxfp8_moe_enabled()
+            and offs is not None
+            and not (mat_a.is_cuda and torch.cuda.is_current_stream_capturing())
+            and can_run_native_mxfp8_moe(mat_a, mat_b.shape[1], mat_b.shape[2])
+        ):
+            return mxfp8_grouped_gemm(
+                mat_a,
+                mat_b,
+                offs=offs,
+                weight_cacheable=self._lowp_weight_cacheable,
+                recv_counts=getattr(self, "_active_recv_counts", None),
+            )
+        return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
 
     def forward(  # type: ignore[override]
         self,

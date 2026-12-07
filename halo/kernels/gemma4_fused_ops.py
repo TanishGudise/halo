@@ -15,6 +15,12 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import bmm_fp32
+from halo.kernels.lowp.mxfp8_blackwell import (
+    can_run_native_mxfp8_dense,
+    gemma4_mxfp8_dense_enabled,
+    mxfp8_fused_gate_up_linear,
+    mxfp8_linear,
+)
 
 try:
     import triton
@@ -259,9 +265,28 @@ def _packed_gelu_tanh_bwd(gate_up: torch.Tensor, grad_out: torch.Tensor) -> torc
 
 def fused_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` via one fused gate+up GEMM, packed tanh-GeGLU, and ``down_proj``."""
-    gate_up = fused_gate_up_linear(x, mlp.gate_proj.weight, mlp.up_proj.weight)
+    w_gate = mlp.gate_proj.weight
+    w_up = mlp.up_proj.weight
+    w_down = mlp.down_proj.weight
+    if (
+        gemma4_mxfp8_dense_enabled()
+        and can_run_native_mxfp8_dense(x, w_gate.shape[1], w_gate.shape[0])
+        and can_run_native_mxfp8_dense(x, w_down.shape[1], w_down.shape[0])
+    ):
+        gate_up = mxfp8_fused_gate_up_linear(x, w_gate, w_up)
+        activated = _packed_gelu_tanh(gate_up)
+        return mxfp8_linear(activated, w_down)
+    gate_up = fused_gate_up_linear(x, w_gate, w_up)
     activated = _packed_gelu_tanh(gate_up)
-    return F.linear(activated, mlp.down_proj.weight)
+    return F.linear(activated, w_down)
+
+
+def mxfp8_gemma4_mlp_unfused(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run ``Gemma4TextMLP`` with separate Blackwell MXFP8 ``gate_proj``, ``up_proj``, and ``down_proj``."""
+    gate = mxfp8_linear(x, mlp.gate_proj.weight)
+    up = mxfp8_linear(x, mlp.up_proj.weight)
+    activated = F.gelu(gate, approximate="tanh") * up
+    return mxfp8_linear(activated, mlp.down_proj.weight)
 
 
 class _FusedGemma4MLPFwdJoin(torch.autograd.Function):

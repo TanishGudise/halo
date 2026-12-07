@@ -586,6 +586,7 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=900
     ),
     "kernels/test_gemma4_longbatch_attn.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=600),
+    "kernels/test_gemma4_mxfp8.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=300),
     "kernels/test_softcap_window_attention.py": TestSpec(
         nproc=1,
         markers=("gpu", "core", "1gpu"),
