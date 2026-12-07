@@ -17,6 +17,31 @@ _DEFAULT_PACKED_NUM_BUFFERS = 3
 # and HALO_WEIGHT_SYNC_PACKED_BUFFERS (e.g. 2-4 rotating CUDA streams) with zero server-side changes.
 PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_PACKED_MB", _DEFAULT_PACKED_BUFFER_MB) << 20
 PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", _DEFAULT_PACKED_NUM_BUFFERS)
+# Cap per streamed /update_weights declaration (at least 64 GiB); the engine packs each declaration independently.
+STREAM_SLICE_BYTES = max(64 * 1024**3, 64 * PACKED_BUFFER_BYTES)
+
+
+def packed_group_ends(
+    sizes: Sequence[int], budget: int = PACKED_BUFFER_BYTES, slice_bytes: int = STREAM_SLICE_BYTES
+) -> set[int]:
+    """Indices of tensors that close a packed buffer when ``sizes`` bytes stream as one manifest, matching both the
+    vLLM streaming client and vLLM 0.32.0's consumer: a declaration ends before exceeding ``slice_bytes``, and a
+    packed buffer closes on the tensor that pushes its total strictly past ``budget`` (or at declaration end)."""
+    ends: set[int] = set()
+    group = in_slice = slice_total = 0
+    for index, nbytes in enumerate(sizes):
+        if in_slice and slice_total + nbytes > slice_bytes:
+            ends.add(index - 1)
+            group = in_slice = slice_total = 0
+        in_slice += 1
+        slice_total += nbytes
+        group += nbytes
+        if group > budget:
+            ends.add(index)
+            group = 0
+    if sizes:
+        ends.add(len(sizes) - 1)
+    return ends
 
 
 def allocate_send_buffer(

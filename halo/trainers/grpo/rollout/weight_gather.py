@@ -824,10 +824,13 @@ def iter_gathered_dense_weights(
     retain: bool,
     stream: torch.cuda.Stream | None,
     guard: DeferredRankFailure | None = None,
+    group_ends: set[int] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor | None, bool]]:
     """COLLECTIVE. Gather dense parameters in pipelined coalesced ``Shard(0)`` batches via
     :func:`broadcast_cat_to_rank`, falling back to ``materialize_dtensor`` for non-matching placements, odd dim-0
-    shapes, or LoRA-folded weights. Yields ``(name, full_tensor_or_None, owned)`` in exact ``dense_items`` order."""
+    shapes, or LoRA-folded weights. When ``group_ends`` (rank-uniform packed buffer boundaries) is provided, each
+    batch closes on those indices so every packed buffer spans one gather storage with zero ``torch.cat`` copies.
+    Yields ``(name, full_tensor_or_None, owned)`` in exact ``dense_items`` order."""
     # Partition dense_items into ordered segments: runs of batchable Shard(0) items vs single fallback items.
     segments: list[tuple[str, object]] = []
     current_batch: list[_DenseBatchItem] = []
@@ -841,7 +844,7 @@ def iter_gathered_dense_weights(
             segments.append(("batch", current_batch))
             current_batch, batch_group, batch_device, batch_full_bytes = [], None, None, 0
 
-    for name, param in dense_items:
+    for index, (name, param) in enumerate(dense_items):
         if _is_batchable_shard0_dtensor(param, folds, dst):
             dtensor = param.data
             group = dtensor.device_mesh.get_group(0)
@@ -849,12 +852,15 @@ def iter_gathered_dense_weights(
             local_bytes = dtensor._local_tensor.nbytes
             full_bytes = local_bytes * dp_size
             same_bucket = batch_group is group and batch_device == dtensor.device
-            if current_batch and (not same_bucket or batch_full_bytes + full_bytes > _DENSE_GATHER_BATCH_BYTES):
+            over = group_ends is None and batch_full_bytes + full_bytes > _DENSE_GATHER_BATCH_BYTES
+            if current_batch and (not same_bucket or over):
                 close_batch()
             current_batch.append(_DenseBatchItem(name, param, local_bytes))
             batch_group = group
             batch_device = dtensor.device
             batch_full_bytes += full_bytes
+            if group_ends is not None and index in group_ends:
+                close_batch()
         else:
             close_batch()
             segments.append(("fallback", (name, param)))

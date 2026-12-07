@@ -40,6 +40,7 @@ from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.packed_broadcast import (
     PACKED_BUFFER_BYTES,
     PACKED_NUM_BUFFERS,
+    STREAM_SLICE_BYTES,
     broadcast_packed,
     broadcast_packed_buffer,
     hold_for_stream,
@@ -52,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 # Cap per streaming /update_weights declaration so even 400B+ pushes stay well below CHUNK_SYNC_TIMEOUT_S while
 # medium models (<=64 GiB) ride one single RPC with full triple-buffered overlap.
-_STREAM_MAX_DECLARED_BYTES = max(64 * 1024**3, 64 * PACKED_BUFFER_BYTES)
+_STREAM_MAX_DECLARED_BYTES = STREAM_SLICE_BYTES
 # Upper bound on pre-gathered packed buffers queued while /pause + /start_weight_update complete on vLLM.
 _STREAM_MAX_QUEUE_BUFFERS = 16
 _STOCK_BROADCAST_PACKED_BUFFER = broadcast_packed_buffer
@@ -387,11 +388,13 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
         except Exception:
             return PACKED_NUM_BUFFERS
-        # Per-layer MoE slabs can exceed PACKED_BUFFER_BYTES (e.g. ~1.65 GiB on GPT-OSS); budget conservatively at 1.7x.
+        # Per-layer MoE slabs can exceed PACKED_BUFFER_BYTES (e.g. ~1.65 GiB at 1 GiB budget on GPT-OSS); budget
+        # conservatively at 1.7x per slot and at most 20% of driver-free VRAM. On 288 GB B300 (~140-200 GB free on
+        # gpt-oss-20b online-grpo/weight-sync) this yields the full 16-slab pre-gather queue; on tight 80 GB GPUs it
+        # degrades smoothly down to 1 slab to prevent OOM.
         slot_bytes = max(int(PACKED_BUFFER_BYTES * 1.7), 1)
-        # Allow up to 25% of currently free VRAM for queued pre-gathered slabs, clamped to [PACKED_NUM_BUFFERS, 16].
-        affordable = int((free_bytes * 0.25) // slot_bytes)
-        return max(PACKED_NUM_BUFFERS, min(_STREAM_MAX_QUEUE_BUFFERS, affordable))
+        affordable = int((free_bytes * 0.20) // slot_bytes)
+        return max(1, min(_STREAM_MAX_QUEUE_BUFFERS, affordable))
 
     def supports_streaming_manifest(self) -> bool:
         """Whether this client can stream a pre-declared tensor manifest over multi-buffer packed RPCs."""

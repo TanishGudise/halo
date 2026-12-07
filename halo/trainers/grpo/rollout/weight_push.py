@@ -63,6 +63,7 @@ from halo.trainers.grpo.rollout.weight_gather import (
 )
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
+from halo.weight_sync.transport.packed_broadcast import packed_group_ends
 
 logger = logging.getLogger(__name__)
 
@@ -624,6 +625,13 @@ def _send_engine_loaded_buffers(
             forwarder.send(f"{layer_name}.{attr}", data, owned=(data.untyped_storage().data_ptr() != live_ptr))
 
 
+def packed_dense_cuts(items: list[tuple[str, torch.nn.Parameter]], folds: LoraFolds) -> set[int] | None:
+    """Rank-uniform packed buffer cut indices for a dense-only manifest; ``None`` under LoRA folds."""
+    if folds:
+        return None
+    return packed_group_ends([param.numel() * param.element_size() for _, param in items])
+
+
 def _send_dense_weights(
     model: torch.nn.Module,
     ep_layers: dict[str, EPMoELayerBase],
@@ -634,16 +642,25 @@ def _send_dense_weights(
     all_dense_ids: set[int] | None = None,
     forwarding_rank: int = FORWARDING_RANK,
     guard: DeferredRankFailure | None = None,
+    packed_cuts: bool = False,
 ) -> None:
     """COLLECTIVE. Coalesced ``Shard(0)`` gathers over FSDP2 DP, falling back to ``full_tensor()``, plus hand-sliced
-    TP shards through their own drain; refuses a PEFT fold target the push did not send."""
+    TP shards through their own drain; refuses a PEFT fold target the push did not send. ``packed_cuts`` (rank-uniform)
+    aligns gather cuts with packed vLLM buffer boundaries for zero-copy packing."""
     items = dense_items if dense_items is not None else list(_dense_params(model, ep_layers))
     folded: set[int] = (
         all_dense_ids if all_dense_ids is not None else {id(param) for _, param in items if id(param) in folds}
     )
     stream = collective_side_stream()
+    group_ends = packed_dense_cuts(items, folds) if packed_cuts else None
     for name, data, is_owned in iter_gathered_dense_weights(
-        items, folds, dst=forwarding_rank, retain=(forwarder is not None), stream=stream, guard=guard
+        items,
+        folds,
+        dst=forwarding_rank,
+        retain=(forwarder is not None),
+        stream=stream,
+        guard=guard,
+        group_ends=group_ends,
     ):
         if forwarder is not None and data is not None:
             forwarder.send(name, data, owned=is_owned)
@@ -964,6 +981,8 @@ def gather_and_send_weights(
             dense_items=active_dense,
             all_dense_ids=all_dense_ids,
             guard=guard,
+            # Align dense FSDP2 gathers to packed vLLM buffer cuts when dense params open the manifest.
+            packed_cuts=fp8_plan is None and not active_ep and not active_buffers and not hand_sliced_suffixes(model),
         )
     guard.reject()
     return plan

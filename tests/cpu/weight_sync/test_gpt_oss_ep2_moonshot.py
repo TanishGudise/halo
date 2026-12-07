@@ -28,6 +28,7 @@ import halo.trainers.grpo.rollout.weight_push as weight_push
 import halo.weight_sync.clients.vllm as vllm_module
 import halo.weight_sync.transport.packed_broadcast as packed_broadcast
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import gather_cat_to_rank
@@ -50,6 +51,7 @@ from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.transport.packed_broadcast import (
     PACKED_NUM_BUFFERS,
     materialize_packed_group,
+    packed_group_ends,
 )
 from tests.common.gloo import new_groups, run_gloo_ranks
 from tests.common.weight_sync import offline_client
@@ -831,6 +833,89 @@ def test_sync_weights_to_client_logs_per_phase_timing_line(caplog):
     line = phase_lines[0]
     for field in ("trainer_gather=", "server_load=12.3ms", "session_close=4.5ms", "resume=1.2ms"):
         assert field in line, f"missing {field!r} in phase timing line: {line!r}"
+
+
+def test_stream_queue_depth_vram_safety_across_b300_and_tight_gpus(monkeypatch):
+    client = offline_client(VLLMWeightSyncClient)
+    client._sync_device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    gib = 1024**3
+    # Each tuple is free_gib, packed_mib, expected_depth.
+    cases = [
+        (200, 1024, 16),  # B300 weight-sync-ep2 -> full 16-slab pre-gather overlap
+        (140, 1024, 16),  # B300 online-grpo-ep2 -> full 16-slab pre-gather overlap
+        (200, 2048, 11),  # B300 at HALO_WEIGHT_SYNC_PACKED_MB=2048 -> ~34 GiB cap
+        (200, 4096, 5),  # B300 at HALO_WEIGHT_SYNC_PACKED_MB=4096 -> ~24 GiB cap
+        (10, 1024, 1),  # Tight 80 GB GPU -> degrades safely to 1 slab (zero OOM risk)
+    ]
+    for free_gib, packed_mib, expected in cases:
+        monkeypatch.setattr(vllm_module, "PACKED_BUFFER_BYTES", packed_mib << 20)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev, fg=free_gib: (fg * gib, 288 * gib))
+        assert client._stream_queue_depth() == expected, (
+            f"unexpected queue depth for free={free_gib} GiB, packed={packed_mib} MiB"
+        )
+
+
+def test_packed_group_ends_and_rank_uniform_packed_mb():
+    # Verify rank_uniform_settings tracks HALO_WEIGHT_SYNC_PACKED_MB.
+    settings = rank_uniform_settings()
+    assert settings["HALO_WEIGHT_SYNC_PACKED_MB"] == packed_broadcast.PACKED_BUFFER_BYTES >> 20
+
+    # Verify packed_group_ends matches vLLM 0.32.0 buffer cuts including slice boundaries.
+    sizes = [40, 40, 40, 40, 40]  # budget=60 -> cuts at idx 1 (80>60), 3 (80>60), 4 (tail)
+    assert packed_group_ends(sizes, budget=60, slice_bytes=1024) == {1, 3, 4}
+    # With slice_bytes=100 -> slice 0 closes before idx 2 (40+40+40=120>100), so cuts at {1, 3, 4}.
+    assert packed_group_ends(sizes, budget=1000, slice_bytes=100) == {1, 3, 4}
+
+
+def _packed_cuts_zero_cat_worker(rank: int, out_dir: str) -> None:
+    mesh = init_device_mesh("cpu", (2,))
+    torch.manual_seed(99)
+    # 6 tensors of 32 bytes each (4x4 bf16); budget=50 B -> packed_group_ends cuts at {1, 3, 5} (2 tensors = 64 B/buf).
+    params = [
+        (
+            f"layers.{i}.weight",
+            nn.Parameter(distribute_tensor(torch.randn(4, 4, dtype=torch.bfloat16), mesh, [Shard(0)])),
+        )
+        for i in range(6)
+    ]
+    cuts = packed_group_ends([p.numel() * p.element_size() for _, p in params], budget=50, slice_bytes=1024)
+    assert cuts == {1, 3, 5}
+    gathered = [
+        (name, t)
+        for name, t, _owned in weight_gather.iter_gathered_dense_weights(
+            params, {}, dst=0, retain=(rank == 0), stream=None, group_ends=cuts
+        )
+        if t is not None
+    ]
+    if rank == 0:
+        cat_calls = 0
+        orig_cat = torch.cat
+
+        def counting_cat(*args, **kwargs):
+            nonlocal cat_calls
+            cat_calls += 1
+            return orig_cat(*args, **kwargs)
+
+        torch.cat = counting_cat
+        try:
+            for start in (0, 2, 4):
+                pair = [
+                    gathered[start][1].view(torch.uint8).view(-1),
+                    gathered[start + 1][1].view(torch.uint8).view(-1),
+                ]
+                buf = materialize_packed_group(pair)
+                assert buf.numel() == 64
+        finally:
+            torch.cat = orig_cat
+        with open(os.path.join(out_dir, "cats.txt"), "w") as fh:
+            fh.write(str(cat_calls))
+
+
+def test_dense_gather_cut_at_packed_group_ends_packs_with_zero_cat(tmp_path):
+    run_gloo_ranks(_packed_cuts_zero_cat_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    assert int((tmp_path / "cats.txt").read_text()) == 0
 
 
 if __name__ == "__main__":
