@@ -33,10 +33,10 @@ Official `compare.py rl muse-glimmer-30b-weight-sync-fsdp2 --base db5cca3f2f5295
 Start a fresh `halo:vllm-0.32.0` server on GPU 0 per `scripts/benchmarks/reference/rows.yaml` (`muse-glimmer-30b-weight-sync-fsdp2`), wait for `/health`, then run on GPUs 1 and 2:
 
 ```bash
-torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --output_dir=<empty_dir>
+torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --output_dir=checkpoints/opt-meta-sync-$(date +%s)
 ```
 
-Requires 3x B300 GPUs (~11 minutes per 20-step launch on B300). Score each interleaved base/head launch with `base_commit`'s `scripts/benchmarks/reference/rl_metrics.py grpo-online <empty_dir> --sync --config scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --gpus 3 --log <empty_dir>/log/run.log --out <empty_dir>/sync_result.json --tree <measured_tree>` and aggregate 3 repeats per side with `python scripts/benchmarks/reference/compare.py rl muse-glimmer-30b-weight-sync-fsdp2`.
+Each launch writes a new git-ignored directory `checkpoints/opt-meta-sync-<unix time>`. Requires 3x B300 GPUs: about 11 minutes per 20-step launch, plus 2.5 minutes for the fresh server to report healthy, so the rerun's 2 base + 2 head launches take about 54 minutes. The README lists this row among those whose four launches take more than 30 minutes and allows 2 repeats per side through `competition/relaxed_repeats.py`; the result above is at 3. Score each interleaved base/head launch with `base_commit`'s `scripts/benchmarks/reference/rl_metrics.py grpo-online <launch_dir> --sync --config scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --gpus 3 --log <launch_dir>/log/run.log --out <launch_dir>/sync_result.json --tree <measured_tree>`, where `<launch_dir>` is that launch's directory, and aggregate 3 repeats per side with `python scripts/benchmarks/reference/compare.py rl muse-glimmer-30b-weight-sync-fsdp2`.
 
 ## What it builds on
 
