@@ -88,6 +88,14 @@ class NonFiniteStepGuardMixin:
         state always steps."""
         if getattr(self, "_materializing_optimizer_state", False):
             return False
+        if getattr(self, "_full_step_graph_step_done", False):
+            self._full_step_graph_step_done = False
+            if self._device_skip is not None:
+                (step, flag), self._device_skip = self._device_skip, None
+                torch.where(flag, self._tr_loss_before_step, self._tr_loss, out=self._tr_loss)
+                self._unread_verdict = (step, optimizer)
+            optimizer._opt_called = True
+            return True
         if self._device_skip is not None:
             (step, flag), self._device_skip = self._device_skip, None
             optimizer.skip_next_step_if(flag)
@@ -104,6 +112,8 @@ class NonFiniteStepGuardMixin:
     def _get_grad_norm(self, model, grad_norm=None):
         """HF's pre-step gradient norm, plus the verdict the step reads. A loss scaler on accelerate's wrapper (fp16)
         owns overflow steps, skipping them and lowering its scale, so no verdict is taken."""
+        if grad_norm is None and getattr(self, "_full_step_graph_grad_norm", None) is not None:
+            grad_norm, self._full_step_graph_grad_norm = self._full_step_graph_grad_norm, None
         grad_norm = super()._get_grad_norm(model, grad_norm=grad_norm)
         self._settle_device_verdict()
         if isinstance(self.optimizer, AcceleratedOptimizer) and self.optimizer.scaler is not None:

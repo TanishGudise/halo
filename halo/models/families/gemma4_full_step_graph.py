@@ -1,0 +1,338 @@
+"""Full-step static CUDA graph capture for small-batch Gemma 4 training (``HALO_GEMMA4_FULL_STEP_GRAPH``, on by
+default): captures FSDP2 all-gathers, all 30 layers (with sync-free EP2), capture-safe LM-head CE, backward,
+FSDP2 reduce-scatters, coalesced grad-norm, and GPU-step ``AdamWBF16`` into one graph at <=1024 tokens/rank."""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import logging
+import threading
+import warnings
+from collections.abc import Callable
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from halo.env import env_flag, env_positive_int
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+FULL_STEP_GRAPH_ENV = "HALO_GEMMA4_FULL_STEP_GRAPH"
+FULL_STEP_GRAPH_MAX_TOKENS_ENV = "HALO_GEMMA4_FULL_STEP_GRAPH_MAX_TOKENS"
+DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS = 1024
+# Eager warmup steps before capturing the whole training step so Triton/FA/NCCL/optimizer states stabilize.
+FULL_STEP_WARMUP_STEPS = 2
+
+_STATE_ATTR = "_halo_full_step_graph"
+_ORIG_ZERO_GRAD_ATTR = "_halo_orig_zero_grad"
+_logged_reasons: set[str] = set()
+
+
+def full_step_graph_enabled() -> bool:
+    """Whether ``HALO_GEMMA4_FULL_STEP_GRAPH`` enables full-step static CUDA graph capture on small batches."""
+    return env_flag(FULL_STEP_GRAPH_ENV, True)
+
+
+def full_step_graph_max_tokens() -> int:
+    """Maximum per-rank token count eligible for full-step CUDA graph capture (default 1024)."""
+    return env_positive_int(FULL_STEP_GRAPH_MAX_TOKENS_ENV, DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS)
+
+
+def _log_once(key: str, msg: str) -> None:
+    if key not in _logged_reasons:
+        _logged_reasons.add(key)
+        if is_global_main_process():
+            logger.info(msg)
+
+
+def _is_tensor_dict_static_compatible(inputs: dict[str, Any]) -> bool:
+    """True when ``inputs`` holds only tensors (and optional bool/int scalars) with a fixed token count <= cap."""
+    input_ids = inputs.get("input_ids")
+    labels = inputs.get("labels")
+    if not (isinstance(input_ids, torch.Tensor) and isinstance(labels, torch.Tensor)):
+        return False
+    if not (input_ids.is_cuda and labels.is_cuda):
+        return False
+    if input_ids.numel() == 0 or input_ids.numel() > full_step_graph_max_tokens():
+        return False
+    for v in inputs.values():
+        if v is not None and not isinstance(v, (torch.Tensor, int, float, bool, str)):
+            return False
+    return True
+
+
+def _geometry_key(inputs: dict[str, Any], num_items_in_batch: Any = None) -> tuple:
+    items: list[tuple] = []
+    for k in sorted(inputs):
+        v = inputs[k]
+        if isinstance(v, torch.Tensor):
+            items.append((k, "tensor", tuple(v.shape), v.dtype))
+        else:
+            items.append((k, "scalar", v))
+    if isinstance(num_items_in_batch, torch.Tensor):
+        items.append(("__num_items__", "tensor", tuple(num_items_in_batch.shape), num_items_in_batch.dtype))
+    else:
+        items.append(("__num_items__", "scalar", num_items_in_batch))
+    return tuple(items)
+
+
+class Gemma4FullStepGraph:
+    """Manages one captured full-step CUDA graph (forward + backward + clip + AdamWBF16) for a static geometry."""
+
+    def __init__(self) -> None:
+        self.warmup_seen: dict[tuple, int] = {}
+        self.key: tuple | None = None
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.stream: torch.cuda.Stream | None = None
+        self.static_inputs: dict[str, Any] = {}
+        self.static_num_items: Any = None
+        self.static_loss: torch.Tensor | None = None
+        self.static_grad_norm: torch.Tensor | None = None
+        self.static_step: torch.Tensor | None = None
+        self.static_lrs: list[torch.Tensor] = []
+        self.param_ptrs: tuple[tuple[int, int], ...] = ()
+        self.refused: str | None = None
+        self.skip_next_zero_grad: bool = False
+        self._wrapped_model: nn.Module | None = None
+
+    @property
+    def is_captured(self) -> bool:
+        return self.graph is not None
+
+    def _snapshot_param_ptrs(self, model: nn.Module) -> tuple[tuple[int, int], ...]:
+        return tuple((id(p), p.data_ptr()) for p in model.parameters() if p.requires_grad)
+
+    def _install_zero_grad_guard(self, model: nn.Module) -> None:
+        """Keep persistent zeroed ``.grad`` buffers intact when Trainer calls ``model.zero_grad()`` post-replay."""
+        if _ORIG_ZERO_GRAD_ATTR in model.__dict__:
+            return
+        orig_zero_grad = model.zero_grad
+        state = self
+
+        def guarded_zero_grad(set_to_none: bool = True) -> None:
+            if state.skip_next_zero_grad:
+                state.skip_next_zero_grad = False
+                return
+            orig_zero_grad(set_to_none=set_to_none)
+
+        object.__setattr__(model, _ORIG_ZERO_GRAD_ATTR, orig_zero_grad)
+        object.__setattr__(model, "zero_grad", guarded_zero_grad)
+        self._wrapped_model = model
+
+    def _restore_zero_grad(self) -> None:
+        model = self._wrapped_model
+        self._wrapped_model = None
+        self.skip_next_zero_grad = False
+        if model is not None and _ORIG_ZERO_GRAD_ATTR in model.__dict__:
+            orig = model.__dict__.pop(_ORIG_ZERO_GRAD_ATTR)
+            object.__setattr__(model, "zero_grad", orig)
+
+    def can_use(self, inputs: dict[str, Any], *, gradient_accumulation_steps: int, is_training: bool) -> bool:
+        if self.refused is not None or not full_step_graph_enabled():
+            return False
+        if not is_training or gradient_accumulation_steps != 1:
+            return False
+        return _is_tensor_dict_static_compatible(inputs)
+
+    def try_step(
+        self,
+        *,
+        model: nn.Module,
+        inputs: dict[str, Any],
+        optimizer: Any,
+        forward_backward_fn: Callable[[dict[str, Any], Any], torch.Tensor],
+        clip_fn: Callable[[], torch.Tensor],
+        lr_values: list[float],
+        current_step: int,
+        num_items_in_batch: Any = None,
+        agree_fn: Callable[[bool], bool] | None = None,
+        prepare_fn: Callable[[], None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Execute one full training step (forward + backward + clip + AdamWBF16) from a single CUDA graph.
+
+        Returns ``(loss, grad_norm)`` when handled by the captured graph, or ``None`` during warmup / refusal so
+        the caller runs the standard eager/per-layer path.
+        """
+        if self.refused is not None:
+            return None
+
+        key = _geometry_key(inputs, num_items_in_batch)
+        if self.graph is not None:
+            if key != self.key:
+                _log_once(
+                    f"shape_change:{key}",
+                    "Gemma 4 full-step graph: batch geometry changed; running standard step for this batch",
+                )
+                return None
+            if self._snapshot_param_ptrs(model) != self.param_ptrs:
+                self.refused = "parameter addresses moved between steps"
+                self.release()
+                _log_once("moved", f"Gemma 4 full-step graph: {self.refused}; falling back to eager")
+                return None
+            self._copy_inputs(inputs, lr_values, num_items_in_batch)
+            self.graph.replay()
+            self.skip_next_zero_grad = True
+            assert self.static_loss is not None and self.static_grad_norm is not None
+            return self.static_loss.detach(), self.static_grad_norm.detach()
+
+        seen = self.warmup_seen.get(key, 0) + 1
+        self.warmup_seen[key] = seen
+        if seen <= FULL_STEP_WARMUP_STEPS:
+            return None
+
+        if agree_fn is not None and not agree_fn(True):
+            return None
+
+        return self._capture_and_replay(
+            model=model,
+            inputs=inputs,
+            key=key,
+            optimizer=optimizer,
+            forward_backward_fn=forward_backward_fn,
+            clip_fn=clip_fn,
+            lr_values=lr_values,
+            current_step=current_step,
+            num_items_in_batch=num_items_in_batch,
+            prepare_fn=prepare_fn,
+        )
+
+    def _copy_inputs(self, inputs: dict[str, Any], lr_values: list[float], num_items_in_batch: Any) -> None:
+        for k, v in inputs.items():
+            if isinstance(v, torch.Tensor):
+                self.static_inputs[k].copy_(v, non_blocking=True)
+        if isinstance(num_items_in_batch, torch.Tensor) and isinstance(self.static_num_items, torch.Tensor):
+            self.static_num_items.copy_(num_items_in_batch, non_blocking=True)
+        for buf, val in zip(self.static_lrs, lr_values, strict=True):
+            buf.fill_(val)
+
+    def _capture_and_replay(
+        self,
+        *,
+        model: nn.Module,
+        inputs: dict[str, Any],
+        key: tuple,
+        optimizer: Any,
+        forward_backward_fn: Callable[[dict[str, Any], Any], torch.Tensor],
+        clip_fn: Callable[[], torch.Tensor],
+        lr_values: list[float],
+        current_step: int,
+        num_items_in_batch: Any,
+        prepare_fn: Callable[[], None] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        device = next(v.device for v in inputs.values() if isinstance(v, torch.Tensor))
+        static_inputs = {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
+        static_num_items = (
+            num_items_in_batch.detach().clone() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch
+        )
+        static_step = torch.tensor(current_step, dtype=torch.int64, device=device)
+        static_lrs = [torch.tensor(lr, dtype=torch.float32, device=device) for lr in lr_values]
+
+        # Preallocate persistent zero grads so AccumulateGrad writes into fixed addresses on every replay.
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        for p in trainable:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            else:
+                p.grad.zero_()
+
+        # Pre-populate device index caches (grad_norm + AdamWBF16) outside stream capture (zero H2D inside graph).
+        if prepare_fn is not None:
+            prepare_fn()
+        optimizer.prepare_graph_step()
+
+        # Drop any leftover autograd graph from warmup steps before capture (prevents AccumulateGrad stream mismatch).
+        gc.collect()
+        torch.cuda.synchronize(device)
+
+        capture_stream = torch.cuda.Stream(device=device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with torch.cuda.stream(capture_stream):
+                    torch.cuda.synchronize(device)
+                    with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode="thread_local"):
+                        loss = forward_backward_fn(static_inputs, static_num_items)
+                        grad_norm = clip_fn()
+                        optimizer.graph_step(static_step, static_lrs, zero_grads=True)
+        except Exception as exc:  # noqa: BLE001 - any capture error cleanly restores standard execution
+            self.refused = f"capture failed: {type(exc).__name__}: {exc}"
+            graph = None
+            capture_stream = None
+            static_inputs = {}
+            static_num_items = None
+            static_step = None
+            static_lrs = []
+            for p in trainable:
+                p.grad = None
+            gc.collect()
+            with contextlib.suppress(Exception):
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
+            threads = sorted(t.name for t in threading.enumerate())
+            logger.warning(
+                "Gemma 4 full-step graph: %s; falling back to per-layer/eager execution (threads=%s)",
+                self.refused,
+                threads,
+            )
+            return None
+
+        self.key = key
+        self.graph = graph
+        self.stream = capture_stream
+        self.static_inputs = static_inputs
+        self.static_num_items = static_num_items
+        self.static_loss = loss
+        self.static_grad_norm = grad_norm
+        self.static_step = static_step
+        self.static_lrs = static_lrs
+        self.param_ptrs = self._snapshot_param_ptrs(model)
+        self._install_zero_grad_guard(model)
+        _log_once(
+            f"captured:{key}",
+            f"Gemma 4 full-step graph: captured single whole-step CUDA graph at {tuple(inputs['input_ids'].shape)}",
+        )
+        # Replay executes the live step once on the current stream.
+        graph.replay()
+        self.skip_next_zero_grad = True
+        return loss.detach(), grad_norm.detach()
+
+    def release(self) -> int:
+        had_graph = 1 if self.graph is not None else 0
+        self._restore_zero_grad()
+        self.graph = None
+        self.stream = None
+        self.static_inputs.clear()
+        self.static_num_items = None
+        self.static_loss = None
+        self.static_grad_norm = None
+        self.static_step = None
+        self.static_lrs.clear()
+        if had_graph:
+            self.refused = "released at end of training"
+            gc.collect()
+            if torch.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+        return had_graph
+
+
+def get_full_step_graph(model: nn.Module) -> Gemma4FullStepGraph:
+    """Return or attach the :class:`Gemma4FullStepGraph` state on ``model``."""
+    state = model.__dict__.get(_STATE_ATTR)
+    if state is None:
+        state = Gemma4FullStepGraph()
+        object.__setattr__(model, _STATE_ATTR, state)
+    return state
+
+
+def release_full_step_graph(model: nn.Module) -> int:
+    """Release any captured full-step CUDA graph on ``model`` before NCCL/DeepEP teardown."""
+    state = model.__dict__.get(_STATE_ATTR)
+    if state is None:
+        return 0
+    return state.release()

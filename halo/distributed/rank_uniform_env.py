@@ -23,7 +23,12 @@ from halo.distributed.expert_parallel.sync_free_ep2 import (
     ep2_sync_free_enabled,
     ep2_sync_free_tokens,
 )
-from halo.distributed.fsdp import LAYERS_PER_UNIT_ENV, zero2_layers_per_unit
+from halo.distributed.fsdp import (
+    FSDP_BACKWARD_PREFETCH_ENV,
+    LAYERS_PER_UNIT_ENV,
+    fsdp_backward_prefetch_enabled,
+    zero2_layers_per_unit,
+)
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels.gemma4_fused_ops import (
@@ -43,6 +48,12 @@ from halo.kernels.lowp.mxfp8_blackwell import (
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.families.gemma4_full_step_graph import (
+    FULL_STEP_GRAPH_ENV,
+    FULL_STEP_GRAPH_MAX_TOKENS_ENV,
+    full_step_graph_enabled,
+    full_step_graph_max_tokens,
+)
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -75,9 +86,12 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_CACHED_TAIL_SYNC": host_sync.CACHED_TAIL_SYNC,
         # Ranks grouping layers differently run different all-gathers and reduce-scatters, which hang.
         LAYERS_PER_UNIT_ENV: zero2_layers_per_unit(),
+        FSDP_BACKWARD_PREFETCH_ENV: fsdp_backward_prefetch_enabled(),
         # One rank on the static exchange and its peer on DeepEP enter different collectives and hang.
         EP2_SYNC_FREE_ENV: ep2_sync_free_enabled(),
         EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
+        FULL_STEP_GRAPH_ENV: full_step_graph_enabled(),
+        FULL_STEP_GRAPH_MAX_TOKENS_ENV: full_step_graph_max_tokens(),
         GEMMA4_SLIDING_BACKEND_ENV: gemma4_sliding_backend(),
         GEMMA4_SLIDING_TWO_TRI_ENV: gemma4_sliding_two_tri_enabled(),
         GEMMA4_GLOBAL_BACKEND_ENV: gemma4_global_backend(),
@@ -114,6 +128,9 @@ def agree_rank_uniform_env() -> None:
         "HALO_GEMMA4_GLOBAL_BACKEND which fast kernel Gemma 4's D=512 global layers run (block_mm or stock), "
         "HALO_GEMMA4_MXFP8_MOE whether Gemma 4 routed experts run Blackwell native MXFP8 grouped GEMM, "
         "HALO_GEMMA4_MXFP8_DENSE whether Gemma 4 dense MLP and Q/O projections run Blackwell native MXFP8, "
+        "HALO_FSDP_BACKWARD_PREFETCH whether FSDP2 backward explicitly prefetches the previous shard unit, "
+        "HALO_GEMMA4_FULL_STEP_GRAPH / HALO_GEMMA4_FULL_STEP_GRAPH_MAX_TOKENS whether small-batch Gemma 4 captures a "
+        "single full-step CUDA graph with auto sync-free EP2, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
         "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "

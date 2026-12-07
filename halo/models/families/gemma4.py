@@ -49,6 +49,7 @@ from halo.models.families.gemma4_dense_graphs import (
     unflatten_kwargs,
     whole_layer_graphable,
 )
+from halo.models.families.gemma4_full_step_graph import full_step_graph_max_tokens
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -657,7 +658,9 @@ def _can_use_fused_gemma4_head(
     if not effective_skip:
         return False
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        return False
+        target = labels if shift_labels is None else shift_labels
+        if target is None or target.numel() > full_step_graph_max_tokens():
+            return False
     if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
         return False
     if kwargs.get("return_dict") is False or kwargs.get("use_token_scaling", False):

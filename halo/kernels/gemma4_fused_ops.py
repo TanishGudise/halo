@@ -2187,6 +2187,24 @@ def fused_gemma4_lm_head_ce(
     if h_flat.dtype != lm_head_weight.dtype:
         h_flat = h_flat.to(lm_head_weight.dtype)
 
+    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+        # Capture-safe LM-head + softcap + CE for small batches: zero host sync (no torch.nonzero / Liger .item()).
+        logits = F.linear(h_flat, lm_head_weight)
+        if softcap is not None:
+            logits = torch.tanh(logits / softcap) * softcap
+        reduction = "sum" if num_items_in_batch is not None else "mean"
+        loss = F.cross_entropy(logits.float(), shift_flat, ignore_index=ignore_index, reduction=reduction)
+        if num_items_in_batch is not None:
+            denom = num_items_in_batch.to(loss.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+            loss = loss / denom
+        token_accuracy = None
+        if return_token_accuracy:
+            with torch.no_grad():
+                valid = shift_flat != ignore_index
+                correct = ((logits.argmax(dim=-1) == shift_flat) & valid).sum(dtype=torch.float32)
+                token_accuracy = correct / valid.sum(dtype=torch.float32).clamp(min=1.0)
+        return loss, token_accuracy
+
     valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
     n_total = shift_flat.numel()
     n_valid = valid_idx.numel()

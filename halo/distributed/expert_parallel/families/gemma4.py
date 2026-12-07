@@ -6,11 +6,15 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.sync_free_ep2 import EP2_SYNC_FREE_ENV, fits_sync_free_exchange
+from halo.env import env_str
 from halo.kernels.lowp.mxfp8_blackwell import (
     can_run_native_mxfp8_moe,
     gemma4_mxfp8_moe_enabled,
     mxfp8_grouped_gemm,
 )
+from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
 
 
@@ -73,6 +77,25 @@ class EPGemma4MoELayer(EPMoELayerBase):
                 recv_counts=getattr(self, "_active_recv_counts", None),
             )
         return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
+
+    def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
+        """Auto-enable sync-free EP2 for Gemma 4 small batches (<=1024 tokens) when full-step CUDA graphs are enabled,
+        unless the user explicitly disabled ``HALO_EP2_SYNC_FREE=0``."""
+        if super().takes_sync_free_exchange(num_tokens):
+            return True
+        if env_str(EP2_SYNC_FREE_ENV, "") != "" or not full_step_graph_enabled():
+            return False
+        eligible = (
+            self.ep_size == 2
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and active_recompute_scope() is None
+        )
+        if not eligible or num_tokens is None:
+            return eligible
+        return num_tokens <= full_step_graph_max_tokens() and fits_sync_free_exchange(
+            num_tokens, self.dispatcher.dispatch_group
+        )
 
     def forward(  # type: ignore[override]
         self,

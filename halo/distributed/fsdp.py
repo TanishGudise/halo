@@ -28,6 +28,8 @@ from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
 from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled
+from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -51,9 +53,18 @@ logger = logging.getLogger(__name__)
 LAYERS_PER_UNIT = 2
 LAYERS_PER_UNIT_ENV = "HALO_FSDP_LAYERS_PER_UNIT"
 
-# Explicit forward prefetching overlaps unit i+1's all-gather with unit i's compute even when DeepEP's per-layer
-# host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching from firing.
-_FSDP_FORWARD_PREFETCH_ENABLED = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# Explicit forward/backward prefetching overlaps the next FSDP2 shard unit's all-gather with the current unit's
+# compute even when DeepEP's per-layer host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching.
+FSDP_FORWARD_PREFETCH_ENV = "HALO_FSDP_FORWARD_PREFETCH"
+FSDP_BACKWARD_PREFETCH_ENV = "HALO_FSDP_BACKWARD_PREFETCH"
+
+
+def fsdp_forward_prefetch_enabled() -> bool:
+    return env_flag(FSDP_FORWARD_PREFETCH_ENV, True)
+
+
+def fsdp_backward_prefetch_enabled() -> bool:
+    return env_flag(FSDP_BACKWARD_PREFETCH_ENV, True)
 
 
 class IdentityParamSet:
@@ -372,67 +383,77 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
-def _install_forward_prefetch(
+def _install_fsdp_prefetch(
     model: nn.Module,
     embed_backbone: nn.Module,
     units: list[list[int]],
     layers: Sequence[nn.Module],
     splits: list[list[nn.Module]],
-) -> int:
-    """Prefetch the next FSDP2 shard unit on ``all_gather_stream`` right after the current unit unshards.
+) -> tuple[int, int]:
+    """Wire PyTorch FSDP2's explicit ``set_modules_to_forward_prefetch`` and ``set_modules_to_backward_prefetch``.
 
-    DeepEP's per-layer dispatch synchronizes the host CPU, which stalls PyTorch FSDP2's implicit CPU-runahead
-    prefetching and exposes every layer unit's ``all_gather``. Issuing ``_prefetch_unshard`` from a post-unshard
-    pre-forward hook overlaps unit ``i+1``'s ``all_gather`` with unit ``i``'s compute while skipping recompute
-    (``is_bw()``) and already-unsharded units.
+    DeepEP's per-layer dispatch synchronizes the host CPU, which stalls FSDP2's implicit CPU-runahead prefetching
+    and exposes every unit's ``all_gather``. Wiring both chains directly on the ``FSDPModule`` states overlaps
+    unit ``i+1``'s forward all-gather (and unit ``i-1``'s backward all-gather under FULL_SHARD or recompute) with
+    unit ``i``'s compute without adding extra Python hooks per layer.
     """
-    if not _FSDP_FORWARD_PREFETCH_ENABLED or not units:
-        return 0
+    fwd_on = fsdp_forward_prefetch_enabled()
+    bwd_on = fsdp_backward_prefetch_enabled()
+    if not units or not (fwd_on or bwd_on):
+        return 0, 0
 
-    def _param_group(module: nn.Module) -> FSDPParamGroup | None:
-        return module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
-
-    def _unit_targets(unit: list[int]) -> list[FSDPParamGroup]:
-        targets: list[FSDPParamGroup] = []
+    def _unit_fsdp_modules(unit: list[int]) -> list[FSDPModule]:
+        targets: list[FSDPModule] = []
         seen: set[int] = set()
         for index in unit:
             for split_mod in splits[index]:
-                group = _param_group(split_mod)
-                if group is not None and id(group) not in seen:
-                    seen.add(id(group))
-                    targets.append(group)
-        group = _param_group(layers[unit[0]])
-        if group is not None and id(group) not in seen:
-            seen.add(id(group))
-            targets.append(group)
+                if isinstance(split_mod, FSDPModule):
+                    state_id = id(split_mod._get_fsdp_state())
+                    if state_id not in seen:
+                        seen.add(state_id)
+                        targets.append(split_mod)
+        first = layers[unit[0]]
+        if isinstance(first, FSDPModule):
+            state_id = id(first._get_fsdp_state())
+            if state_id not in seen:
+                seen.add(state_id)
+                targets.append(first)
         return targets
 
-    def _attach(source: nn.Module, targets: list[FSDPParamGroup]) -> bool:
-        if not targets:
-            return False
+    fwd_wired = 0
+    bwd_wired = 0
 
-        @disable_if_config_true
-        def _prefetch_next(_module: nn.Module, _args: tuple, _kwargs: dict) -> None:
-            if is_bw():
-                return
-            for target_group in targets:
-                if not target_group.is_unsharded and target_group._all_gather_result is None:
-                    FSDPParamGroup._prefetch_unshard(target_group, "forward")
+    if fwd_on:
+        if model is not embed_backbone and isinstance(model, FSDPModule) and isinstance(embed_backbone, FSDPModule):
+            model.set_modules_to_forward_prefetch([embed_backbone])
+            fwd_wired += 1
+        unit0 = _unit_fsdp_modules(units[0])
+        if embed_backbone is not model and isinstance(embed_backbone, FSDPModule) and unit0:
+            embed_backbone.set_modules_to_forward_prefetch(unit0)
+            fwd_wired += 1
+        elif embed_backbone is model and isinstance(model, FSDPModule) and unit0:
+            model.set_modules_to_forward_prefetch(unit0)
+            fwd_wired += 1
+        for i in range(len(units) - 1):
+            src = layers[units[i][0]]
+            dst = _unit_fsdp_modules(units[i + 1])
+            if isinstance(src, FSDPModule) and dst:
+                src.set_modules_to_forward_prefetch(dst)
+                fwd_wired += 1
 
-        source.register_forward_pre_hook(_prefetch_next, prepend=False, with_kwargs=True)
-        return True
+    if bwd_on:
+        for i in range(len(units) - 1, 0, -1):
+            src = layers[units[i][0]]
+            dst = _unit_fsdp_modules(units[i - 1])
+            if isinstance(src, FSDPModule) and dst:
+                src.set_modules_to_backward_prefetch(dst)
+                bwd_wired += 1
+        first_unit = layers[units[0][0]]
+        if isinstance(first_unit, FSDPModule) and isinstance(embed_backbone, FSDPModule):
+            first_unit.set_modules_to_backward_prefetch([embed_backbone])
+            bwd_wired += 1
 
-    wired = 0
-    if (
-        embed_backbone is not model
-        and isinstance(embed_backbone, FSDPModule)
-        and _attach(embed_backbone, _unit_targets(units[0]))
-    ):
-        wired += 1
-    for i in range(len(units) - 1):
-        if _attach(layers[units[i][0]], _unit_targets(units[i + 1])):
-            wired += 1
-    return wired
+    return fwd_wired, bwd_wired
 
 
 def apply_fsdp2_per_layer(
@@ -480,6 +501,13 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    pin_storage = not reshard_after_forward and (
+        dense_graphs_enabled()
+        or (full_step_graph_enabled() and model_type_matches(getattr(model, "config", None), "gemma4"))
+    )
+    units: list[list[int]] = []
+    splits: list[list[nn.Module]] = []
+    linear_stack = False
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -488,6 +516,7 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
+        linear_stack = all(layer_calls.get(id(layer), 1) == 1 for layer in trunk)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
@@ -500,17 +529,16 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
-            if not reshard_after_forward and dense_graphs_enabled():
+            if pin_storage:
                 keep_unsharded_storage(unit_layers[0])
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
+        if pin_storage:
+            keep_unsharded_storage(embed_backbone)
         sharded += 1
-        # Only chain linear (non-looped) stacks so every prefetched unit is guaranteed to run next.
-        if dp_mesh is not None and dp_mesh.size() > 1 and all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
-            _install_forward_prefetch(model, embed_backbone, units, layers, splits)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -520,7 +548,13 @@ def apply_fsdp2_per_layer(
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
+        if pin_storage:
+            keep_unsharded_storage(model)
         sharded += 1
+
+    # Only chain linear (non-looped) stacks so every prefetched unit is guaranteed to run next.
+    if layers is not None and dp_mesh is not None and dp_mesh.size() > 1 and linear_stack:
+        _install_fsdp_prefetch(model, embed_backbone, units, layers, splits)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 
 from halo.env import env_flag
+from halo.models.families.gemma4_full_step_graph import release_full_step_graph
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +321,8 @@ def run_segment(
     ``key_extra`` holds what else ``fn`` bakes in (the scalar keyword arguments), so another value captures anew."""
     if not graphable:
         return fn(layer, *inputs)
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return fn(layer, *inputs)
     if any(t is not None and not isinstance(t, torch.Tensor) for t in inputs):
         log_eager(f"a non-tensor input to segment {name}")
         return fn(layer, *inputs)
@@ -385,7 +388,7 @@ def release_dense_graphs(model: nn.Module) -> int:
     """Drop every captured graph of ``model``'s layers and return their pools to the device; returns how many. Called
     before the process group and the EP dispatchers are torn down: a whole-layer graph captures the sync-free
     exchange's NCCL collectives, and Gate A3's launches hung after training while those graphs outlived the group."""
-    released = 0
+    released = release_full_step_graph(model)
     for module in model.modules():
         state = module.__dict__.get(_STATE_ATTR)
         if state is not None and state.graphed:

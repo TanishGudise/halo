@@ -5,6 +5,8 @@ in its last bits; the partition follows the shapes, so it repeats run to run."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import torch
 import triton
 import triton.language as tl
@@ -13,6 +15,10 @@ from halo.env import env_flag
 
 # ``HALO_FUSED_GRAD_NORM=0`` keeps ``torch._foreach_norm`` for the clip's norm.
 _FUSED_GRAD_NORM_ENABLED = env_flag("HALO_FUSED_GRAD_NORM", True)
+# Bounded LRU cache of device-resident index tables keyed by (device, dtype, (data_ptr, numel)...).
+# Eliminates per-step ``pin_memory()`` / ``cudaHostAlloc`` and makes ``sum_of_squares`` CUDA-graph-capturable.
+_DEVICE_INDEX_CACHE: OrderedDict[tuple, tuple[torch.Tensor, int]] = OrderedDict()
+_DEVICE_INDEX_CACHE_MAX = 32
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLOCK_SIZE = 2048
@@ -84,6 +90,37 @@ def _index_table(shards: list[torch.Tensor]) -> tuple[torch.Tensor, int] | None:
     return torch.tensor(rows, dtype=torch.int64), programs
 
 
+def _cached_index_table(chunk: list[torch.Tensor], device: torch.device) -> tuple[torch.Tensor, int] | None:
+    """Return a cached device-resident ``(index_table, programs)`` for ``chunk``.
+
+    The table is a pure function of ``(device, dtype, (data_ptr, numel)...)`` so steady-state steps and CUDA-graph
+    captures reuse it with zero host allocations or H2D copies.
+    """
+    key = (device, chunk[0].dtype, tuple((shard.data_ptr(), shard.numel()) for shard in chunk))
+    cached = _DEVICE_INDEX_CACHE.get(key)
+    if cached is not None:
+        _DEVICE_INDEX_CACHE.move_to_end(key)
+        return cached
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+    table = _index_table(chunk)
+    if table is None:
+        return None
+    index, programs = table
+    # A pageable copy would synchronize the stream.
+    if device.type == "cuda":
+        index = index.pin_memory().to(device, non_blocking=True)
+    _DEVICE_INDEX_CACHE[key] = (index, programs)
+    while len(_DEVICE_INDEX_CACHE) > _DEVICE_INDEX_CACHE_MAX:
+        _DEVICE_INDEX_CACHE.popitem(last=False)
+    return index, programs
+
+
+def clear_grad_norm_cache() -> None:
+    """Release cached device index tables (e.g., at teardown or in tests)."""
+    _DEVICE_INDEX_CACHE.clear()
+
+
 def fusable(shards: list[torch.Tensor]) -> bool:
     """One device, contiguous shards of a supported dtype."""
     return bool(shards) and all(
@@ -106,7 +143,7 @@ def sum_of_squares(shards: list[torch.Tensor]) -> torch.Tensor | None:
     for group in by_dtype.values():
         for start in range(0, len(group), _MAX_TENSORS_PER_LAUNCH):
             chunk = group[start : start + _MAX_TENSORS_PER_LAUNCH]
-            table = _index_table(chunk)
+            table = _cached_index_table(chunk, device)
             if table is None:
                 return None
             index, programs = table
@@ -117,9 +154,6 @@ def sum_of_squares(shards: list[torch.Tensor]) -> torch.Tensor | None:
     partials = torch.empty(total_programs, dtype=torch.float32, device=device)
     written = 0
     for chunk, index, programs in launches:
-        # A pageable copy would synchronize the stream.
-        if device.type == "cuda":
-            index = index.pin_memory().to(device, non_blocking=True)
         _sum_squares_kernel[(programs,)](
             chunk[0],
             index,
