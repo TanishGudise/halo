@@ -150,6 +150,7 @@ class Gemma4FullStepGraph:
         num_items_in_batch: Any = None,
         agree_fn: Callable[[bool], bool] | None = None,
         prepare_fn: Callable[[], None] | None = None,
+        active_grad_param_ids: frozenset[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Execute one full training step (forward + backward + clip + AdamWBF16) from a single CUDA graph.
 
@@ -197,6 +198,7 @@ class Gemma4FullStepGraph:
             current_step=current_step,
             num_items_in_batch=num_items_in_batch,
             prepare_fn=prepare_fn,
+            active_grad_param_ids=active_grad_param_ids,
         )
 
     def _copy_inputs(self, inputs: dict[str, Any], lr_values: list[float], num_items_in_batch: Any) -> None:
@@ -207,6 +209,29 @@ class Gemma4FullStepGraph:
             self.static_num_items.copy_(num_items_in_batch, non_blocking=True)
         for buf, val in zip(self.static_lrs, lr_values, strict=True):
             buf.fill_(val)
+
+    @staticmethod
+    def _preallocate_active_grads(
+        model: nn.Module, active_grad_param_ids: frozenset[int] | None
+    ) -> list[nn.Parameter]:
+        """Allocate persistent zero ``.grad`` buffers only on parameters that actually received grads during warmup.
+
+        Leaves unused multimodal parameters (e.g., vision tower on text-only SFT) with ``grad=None`` so ``AdamWBF16``
+        never applies spurious weight decay to untouched weights.
+        """
+        allocated: list[nn.Parameter] = []
+        for p in model.parameters():
+            if not p.requires_grad:
+                continue
+            if active_grad_param_ids is not None and id(p) not in active_grad_param_ids:
+                p.grad = None
+                continue
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            else:
+                p.grad.zero_()
+            allocated.append(p)
+        return allocated
 
     def _capture_and_replay(
         self,
@@ -221,6 +246,7 @@ class Gemma4FullStepGraph:
         current_step: int,
         num_items_in_batch: Any,
         prepare_fn: Callable[[], None] | None,
+        active_grad_param_ids: frozenset[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         device = next(v.device for v in inputs.values() if isinstance(v, torch.Tensor))
         static_inputs = {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
@@ -230,13 +256,8 @@ class Gemma4FullStepGraph:
         static_step = torch.tensor(current_step, dtype=torch.int64, device=device)
         static_lrs = [torch.tensor(lr, dtype=torch.float32, device=device) for lr in lr_values]
 
-        # Preallocate persistent zero grads so AccumulateGrad writes into fixed addresses on every replay.
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        for p in trainable:
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            else:
-                p.grad.zero_()
+        # Preallocate persistent zero grads only on active parameters so AccumulateGrad writes to fixed addresses.
+        trainable = self._preallocate_active_grads(model, active_grad_param_ids)
 
         # Pre-populate device index caches (grad_norm + AdamWBF16) outside stream capture (zero H2D inside graph).
         if prepare_fn is not None:

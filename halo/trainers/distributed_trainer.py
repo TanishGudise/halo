@@ -17,6 +17,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.host_sync import CACHED_TAIL_SYNC
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -50,6 +51,7 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -639,6 +641,10 @@ class DistributedTrainerMixin(
         if cached is not None:
             self._full_step_graph_grad_norm = None
             return cached
+        if full_step_graph_enabled():
+            self._last_active_grad_param_ids = frozenset(
+                id(p) for p in model.parameters() if p.requires_grad and p.grad is not None
+            )
         return super()._clip_grad_norm(model)
 
     def _try_gemma4_full_step_graph(self, model, inputs, num_items_in_batch) -> torch.Tensor | None:
@@ -650,7 +656,10 @@ class DistributedTrainerMixin(
         if getattr(self, "_materializing_optimizer_state", False) or not model.training:
             return None
         top_model = self._top_level_model()
-        if not model_type_matches(getattr(top_model, "config", None), "gemma4"):
+        top_config = getattr(top_model, "config", None)
+        if not model_type_matches(top_config, "gemma4"):
+            return None
+        if config_declares_multimodality(top_config) and not CACHED_TAIL_SYNC:
             return None
         raw_opt = _stepped_optimizer(getattr(self, "optimizer", None))
         if not isinstance(raw_opt, AdamWBF16):
@@ -697,6 +706,7 @@ class DistributedTrainerMixin(
             num_items_in_batch=num_items_in_batch,
             agree_fn=_agree_bool_world,
             prepare_fn=prepare_fn,
+            active_grad_param_ids=getattr(self, "_last_active_grad_param_ids", None),
         )
         if result is None:
             return None

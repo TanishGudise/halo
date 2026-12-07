@@ -269,10 +269,25 @@ def test_coalesced_same_group_all_reduce_and_async_stale_guard(monkeypatch):
     # fsdp_sq = 4*4 = 16; exp_sq = 4*9 = 36, divided by 2^2 = 9 -> local sum = 25, *2 = 50 -> sqrt(50)
     assert float(norm.item()) == pytest.approx(50.0**0.5, rel=1e-6)
 
+    # Multi-chunk streaming async expert norm matches exact sum when all chunks are fresh.
+    p_exp2 = nn.Parameter(torch.zeros(4))
+    p_exp2.grad = torch.full((4,), 4.0)
+    trainer_same._get_sharded_expert_param_ids = lambda: {id(p_exp), id(p_exp2)}
+    trainer_same._async_expert_norm_chunks = [
+        (frozenset(grad_clipping._grad_shards_signature([p_exp2.grad])), torch.tensor(64.0), None),
+        (frozenset(grad_clipping._grad_shards_signature([p_exp.grad])), torch.tensor(36.0), None),
+    ]
+    all_reduce_calls.clear()
+    norm_streamed = trainer_same._compute_global_grad_norm([p_fsdp, p_exp, p_exp2])
+    assert len(all_reduce_calls) == 1
+    # fsdp_sq = 16; exp_sq = (36 + 64)/4 = 25 -> local 41 -> *2 = 82 -> sqrt(82)
+    assert float(norm_streamed.item()) == pytest.approx(82.0**0.5, rel=1e-6)
+
     # Stale async precomputed expert norm (mutated grad version) must be ignored!
-    stale_sig = grad_clipping._grad_shards_signature([p_exp.grad])
+    trainer_same._get_sharded_expert_param_ids = lambda: {id(p_exp)}
+    stale_sig = frozenset(grad_clipping._grad_shards_signature([p_exp.grad]))
     p_exp.grad.add_(1.0)  # bumps _version; now all 4.0 -> sq = 64 -> /4 = 16 -> local 32 -> *2 = 64 -> norm = 8.0
-    trainer_same._async_expert_norm_pending = (stale_sig, torch.tensor(9999.0), None)
+    trainer_same._async_expert_norm_chunks = [(stale_sig, torch.tensor(9999.0), None)]
     all_reduce_calls.clear()
     norm_fresh = trainer_same._compute_global_grad_norm([p_fsdp, p_exp])
     assert len(all_reduce_calls) == 1
@@ -362,6 +377,15 @@ def test_full_step_graph_zero_grad_guard_and_auto_sync_free_ep2(monkeypatch):
     # Release restores original zero_grad cleanly.
     gfs.release()
     assert fsg._ORIG_ZERO_GRAD_ATTR not in model.__dict__
+
+    # Active-grad preallocation keeps unused multimodal params at grad=None (zero spurious weight decay).
+    multimodal = nn.Module()
+    multimodal.text = nn.Linear(4, 4, bias=False)
+    multimodal.vision = nn.Linear(4, 4, bias=False)
+    allocated = fsg.Gemma4FullStepGraph._preallocate_active_grads(multimodal, frozenset({id(multimodal.text.weight)}))
+    assert allocated == [multimodal.text.weight]
+    assert multimodal.text.weight.grad is not None
+    assert multimodal.vision.weight.grad is None
 
     # EPGemma4MoELayer auto-enables sync-free EP2 at <=1024 tokens unless HALO_EP2_SYNC_FREE=0.
     monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_ENV, raising=False)
