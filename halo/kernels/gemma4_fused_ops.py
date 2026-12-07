@@ -1340,9 +1340,10 @@ if triton is not None:
         BLOCK_N: tl.constexpr,
         D_CHUNK: tl.constexpr,
     ):
-        """Fused wide-head causal Flash-Backward ``dK``+``dV`` per query head (zero HBM score tiles, tcgen05-clean)."""
+        """Fused wide-head causal Flash-Backward ``dK``+``dV`` (256 cols/CTA via ``pid_d`` so cubin stays <=255 regs)."""
         pid_n = tl.program_id(0)
         pid_bh = tl.program_id(1).to(tl.int64)
+        pid_d = tl.program_id(2)
         b = pid_bh // H_Q
         hq = pid_bh - b * H_Q
         kh = hq // G
@@ -1355,18 +1356,14 @@ if triton is not None:
         head_off = (b * H_Q + hq) * seq_len
 
         d0 = tl.arange(0, D_CHUNK)
-        d1 = D_CHUNK + d0
-        d2 = 2 * D_CHUNK + d0
-        d3 = 3 * D_CHUNK + d0
+        d_base = pid_d * (2 * D_CHUNK)
+        da = d_base + d0
+        db = d_base + D_CHUNK + d0
 
         dk0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dk1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dk2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dk3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dv0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dv1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dv2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dv3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
 
         m0 = n0
         while m0 < seq_len:
@@ -1399,25 +1396,16 @@ if triton is not None:
             p_t = tl.trans(p.to(q_ptr.dtype.element_ty))
             ds_t = tl.trans(ds.to(q_ptr.dtype.element_ty))
 
-            dv0 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dv0)
-            dv1 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dv1)
-            dv2 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dv2)
-            dv3 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dv3)
-
-            dk0 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dk0)
-            dk1 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dk1)
-            dk2 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dk2)
-            dk3 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dk3)
+            dv0 = tl.dot(p_t, tl.load(do_ptr + q_base * D + da[None, :], mask=m_mask[:, None], other=0.0), acc=dv0)
+            dv1 = tl.dot(p_t, tl.load(do_ptr + q_base * D + db[None, :], mask=m_mask[:, None], other=0.0), acc=dv1)
+            dk0 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + da[None, :], mask=m_mask[:, None], other=0.0), acc=dk0)
+            dk1 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + db[None, :], mask=m_mask[:, None], other=0.0), acc=dk1)
             m0 += BLOCK_M
 
-        tl.store(dk_ptr + dkv_base * D + d0[None, :], dk0, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d1[None, :], dk1, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d2[None, :], dk2, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d3[None, :], dk3, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d0[None, :], dv0, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d1[None, :], dv1, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d2[None, :], dv2, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d3[None, :], dv3, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + da[None, :], dk0, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + db[None, :], dk1, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + da[None, :], dv0, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + db[None, :], dv1, mask=n_mask[:, None])
 
     @triton.jit(do_not_specialize=["seq_len", "qk_scale", "scale"])
     def _global_attn_flash_bwd_dq_kernel(
@@ -2818,7 +2806,7 @@ def _global_attn_flash_triton_bwd(
     if needs_k or needs_v:
         dk_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
         dv_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
-        _global_attn_flash_bwd_dkv_kernel[(triton.cdiv(seq, block_n), batch * h_q)](
+        _global_attn_flash_bwd_dkv_kernel[(triton.cdiv(seq, block_n), batch * h_q, 2)](
             q_c,
             k_c,
             v_c,

@@ -1166,6 +1166,8 @@ def _install_gemma4_adaptive_gc(model: nn.Module, *, total_mem_gib_override: flo
         ) -> None:
             if not (gemma4_adaptive_gc_enabled() and mod.training and torch.is_grad_enabled()):
                 return
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return
             layers = list(mod.layers)
             if not layers:
                 return

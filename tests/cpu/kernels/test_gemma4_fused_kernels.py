@@ -2544,6 +2544,8 @@ def test_gemma4_global_flash_triton_sm100_sm103_ptx_audit():
             assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
             assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
             assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
+            if "cubin" in compiled.asm:
+                assert len(compiled.asm["cubin"]) > 0, f"{name} sm_{arch} produced empty cubin"
             if require_tcgen05:
                 assert "tcgen05" in ptx, f"{name} sm_{arch} failed to emit Blackwell tcgen05 Tensor Core ops"
                 assert "st.global" in ptx, f"{name} sm_{arch} emitted no global stores"
@@ -2881,6 +2883,8 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
                 assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
                 assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
                 assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
+                if "cubin" in comp.asm:
+                    assert len(comp.asm["cubin"]) > 0, f"{name} sm_{arch} produced empty cubin"
 
         # Verify moe_permute STRIDE_SCALE=8 lowers both kernels to 128-bit v4.b32 with ZERO scalar b16 loads/stores.
         cp = triton.compile(
