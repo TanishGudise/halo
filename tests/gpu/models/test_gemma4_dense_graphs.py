@@ -2,7 +2,7 @@
 """Gemma 4's dense decoder segments under CUDA graphs (``HALO_GEMMA4_DENSE_GRAPHS``) train as eager does: a tiny
 two-layer Gemma 4 (a sliding layer at head width 256 and a ``k_eq_v`` global layer at 512, the 26B-A4B widths) with
 the row's patches (fused layer and attention forwards, fused rotary, Triton RMSNorm, ``sdpa_flex_sliding``), six SGD
-steps on 512 tokens. Each layer captures segments ``a`` and ``b`` after its warm-up calls. Losses and final weights
+steps on 512 tokens. Each layer captures segment ``a`` after its warm-up calls (segment ``b`` runs eager). Losses and final weights
 must equal an eager run's bit for bit when eager replays itself bit for bit; otherwise they must sit within eager's
 own run-to-run difference. Step times are reported, not asserted."""
 
@@ -88,7 +88,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
 
     def every_segment_was_captured() -> None:
-        assert graphed[3] == 4, f"{graphed[3]} segment graphs, expected 2 layers x segments a and b"
+        assert graphed[3] == 2, f"{graphed[3]} segment graphs, expected segment a of each of 2 layers"
         assert eager_a[3] == 0
 
     def graphed_training_matches_eager() -> None:

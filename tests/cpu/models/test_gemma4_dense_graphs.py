@@ -5,7 +5,9 @@ replays, and falls back to eager on every refusal; FSDP2's decoder groups keep t
 address across steps (``keep_unsharded_storage``) and train bit for bit as without. The capture itself runs on CUDA
 (``tests/gpu/models/test_gemma4_dense_graphs.py``)."""
 
+import gc
 import json
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,6 +106,13 @@ class _FakeCapture:
         return module
 
 
+@pytest.fixture(autouse=True)
+def _fresh_capture_state(monkeypatch):
+    """The failed-capture latch is process-wide; each test starts without one."""
+    monkeypatch.setattr(graphs, "_capture_failed", None)
+    graphs._logged.clear()
+
+
 @pytest.fixture
 def fake_capture(monkeypatch):
     capture = _FakeCapture()
@@ -151,7 +160,61 @@ def test_a_failed_capture_keeps_the_layer_eager(monkeypatch):
     for _ in range(graphs.WARMUP_CALLS + 3):
         out = graphs.run_segment(layer, "a", _toy_segment, (x, None), graphable=True)
         assert torch.equal(out[0], layer.lin(x))
-    assert len(capture.calls) == 1 and layer._halo_dense_graphs.refused.startswith("capture failed")
+    assert len(capture.calls) == 1 and "capture failed" in layer._halo_dense_graphs.refused
+
+
+def test_a_failed_capture_turns_every_layer_eager_and_releases_its_pool(monkeypatch):
+    """Gate A2 failed one capture per layer and left their pools reserved (219.5 GiB at 4096x1)."""
+    capture = _FakeCapture(fail=True)
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    released = []
+    monkeypatch.setattr(graphs, "_release_failed_capture", lambda: released.append(1))
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    first, second = _Toy(), _Toy()
+    x = torch.randn(3, 4)
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(first, "a", _toy_segment, (x, None), graphable=True)
+    assert len(capture.calls) == 1 and released == [1]
+    assert graphs._capture_failed is not None and "segment a" in graphs._capture_failed
+    # Every later call of any layer is refused before it warms up or captures.
+    layer, _ = _layer()
+    assert graphs.layer_refusal(layer, _cuda_like(1, 6, 64), None, {}) == "an earlier capture that failed"
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(second, "a", _toy_segment, (x, None), graphable=False)
+    assert len(capture.calls) == 1
+
+
+def test_the_warmup_graph_is_gone_before_the_capture(fake_capture):
+    """torch's make_graphed_callables keeps its last warm-up's outputs, and with them the AccumulateGrad nodes made on
+    the warm-up stream, alive through the capture (``for v in [...]: del v``); the backward capture then waits on that
+    stream and is invalidated. The warm-up runs here instead and nothing it made survives; torch's is off."""
+    layer = _Toy()
+    x = torch.randn(3, 4, requires_grad=True)
+    warm = []
+
+    def segment(layer, x, mask):
+        out = _toy_segment(layer, x, mask)
+        if not fake_capture.calls:  # before the capture: our eager calls and the side-stream warm-up
+            warm.extend(weakref.ref(o) for o in out)
+        return out
+
+    alive_at_capture = []
+    record = fake_capture.__call__
+
+    def capture(module, samples, **kwargs):
+        gc.collect()
+        alive_at_capture.extend(ref for ref in warm if ref() is not None)
+        return record(module, samples, **kwargs)
+
+    fake_capture.__call__ = capture
+    with patch.object(torch.cuda, "make_graphed_callables", capture):
+        for _ in range(graphs.WARMUP_CALLS + 1):
+            graphs.run_segment(layer, "a", segment, (x, None), graphable=True)
+    _, _, kwargs = fake_capture.calls[0]
+    assert kwargs["num_warmup_iters"] == 0, "torch's own warm-up keeps its graph alive into the capture"
+    # The eager calls' outputs plus CAPTURE_WARMUP_ITERS warm-up forwards, two outputs each.
+    assert len(warm) == 2 * (graphs.WARMUP_CALLS + graphs.CAPTURE_WARMUP_ITERS)
+    assert not alive_at_capture, "a warm-up output (and its autograd graph) was alive when the capture began"
 
 
 def test_an_ungraphable_call_or_a_non_tensor_input_runs_eager(fake_capture):
@@ -247,8 +310,8 @@ def test_the_varlen_keyword_arguments_ride_into_the_graph_and_replay_bit_for_bit
         out, dx = _forward_with_varlen(layer, cfg)
         assert torch.equal(out, eager_out) and torch.equal(dx, eager_dx), call
         layer.zero_grad(set_to_none=True)
-    # Segments a and b, each captured once.
-    assert len(fake_capture.calls) == 2 and graphs.captured_segments(layer) == 2
+    # Segment a, captured once; segment b runs eager.
+    assert len(fake_capture.calls) == 1 and graphs.captured_segments(layer) == 1
     module, samples, _ = fake_capture.calls[0]
     # hidden_states, cos, sin (no mask, no position_ids here), then the two cu_seq_lens tensors.
     assert len(samples) == 5 and [s.dtype for s in samples[-2:]] == [torch.int32, torch.int32]
@@ -256,7 +319,7 @@ def test_the_varlen_keyword_arguments_ride_into_the_graph_and_replay_bit_for_bit
     # Another scalar value keys a graph of its own.
     for _ in range(graphs.WARMUP_CALLS + 1):
         _forward_with_varlen(layer, cfg, max_length=7)
-    assert graphs.captured_segments(layer) == 3
+    assert graphs.captured_segments(layer) == 2
 
 
 def test_every_refusal_is_logged_once(monkeypatch, caplog):

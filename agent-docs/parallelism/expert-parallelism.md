@@ -282,6 +282,8 @@ DeepEP's dispatch reads per-expert receive counts on the host and sizes its buff
 
 The per-rank partial is the sum DeepEP's receiving rank forms over its local slots, in slot order, rounded to the activation dtype, and the reduce-scatter adds the two ranks' partials as DeepEP's combine does. It matches DeepEP bit for bit only where the grouped GEMM takes the same tile path for the same group sizes, which is checked on GPU; until then treat it as fp32-close. The buffers hold both ranks' tokens times `top_k` rows, about twice what DeepEP receives on a balanced batch. Both ranks must hold the same token count, checked once with a host gather on the first call, and at most `HALO_EP2_SYNC_FREE_TOKENS` (default 4096); a larger micro-batch raises on that rank. A recompute keeps DeepEP, whose dispatch replay this path has no counterpart for.
 
+The other rank's slots sort into a sentinel group past the last local group end, and a grouped GEMM writes nothing for those rows: neither its output nor, in the backward, its input's gradient. The exchange masks both, the FFN's output before the weighted sum and its input so the gradient the permute scatters back into those slots' tokens is zero. Gate A2 ran without the input mask: the loss matched DeepEP bit for bit while the gradients pointed away from it (worst cosine -0.73), and `tests/cpu/parallelism/test_sync_free_ep2.py` holds an FFN that leaves those rows unwritten to the one-process reference.
+
 ## Gradient synchronization
 
 Hybrid sync, with one EP group:

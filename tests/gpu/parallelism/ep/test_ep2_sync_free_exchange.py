@@ -19,13 +19,14 @@ from halo.model_loading.model_preparation import apply_family_patches
 from tests.common.ep_reference import random_token_batch, sweep_ep_grads
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import cos_sim
+from tests.common.rank_log import log_all
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SEED = 42
 BATCH, SEQ = 1, 256
 # Grads through two exchanges that add the same bf16 partials in the same order agree closely; a cosine floor
-# catches a wrong reduction, not a rounding.
-GRAD_COS_MIN = 0.999
+# catches a wrong reduction or an unmasked grouped-GEMM tail (Gate A2: -0.73), not a rounding.
+GRAD_COS_MIN = 0.9999
 
 
 class _Layer(nn.Module):
@@ -78,15 +79,27 @@ def run(ctx) -> dict:
 
     exact = coses = 0
     worst_cos, worst_rel = 1.0, 0.0
+    differing = []
     for (name, a), (_, b) in zip(deepep.named_parameters(), static.named_parameters(), strict=True):
         if a.grad is None or b.grad is None:
             continue
         coses += 1
-        exact += int(torch.equal(a.grad, b.grad))
-        if a.grad.any() or b.grad.any():  # an expert no token reached has a zero gradient under both exchanges
-            worst_cos = min(worst_cos, cos_sim(a.grad.float(), b.grad.float(), label=name))
+        if torch.equal(a.grad, b.grad):
+            exact += 1
+            continue
+        # An expert no token reached has a zero gradient under both exchanges; zero under only one points nowhere.
+        cos = 1.0
+        if a.grad.any() and b.grad.any():
+            cos = cos_sim(a.grad.float(), b.grad.float(), label=name)
+        elif a.grad.any() or b.grad.any():
+            cos = 0.0
         scale = float(a.grad.float().abs().max()) or 1.0
-        worst_rel = max(worst_rel, float((a.grad.float() - b.grad.float()).abs().max()) / scale)
+        rel = float((a.grad.float() - b.grad.float()).abs().max()) / scale
+        worst_cos, worst_rel = min(worst_cos, cos), max(worst_rel, rel)
+        differing.append((name, cos, rel))
+    # Every gradient that is not bit-exact, by name, so a failing run says where the exchanges part.
+    for name, cos, rel in sorted(differing, key=lambda item: item[1]):
+        log_all(f"grad differs from DeepEP: {name} cos={cos:.6f} rel={rel:.3e}")
 
     # One EP layer captured whole on the static exchange, then replayed on the inputs it saw in the step.
     layer = static_layers[0]
@@ -120,6 +133,7 @@ def run(ctx) -> dict:
         "static_loss": static_loss,
         "loss_bit_exact": static_loss == deepep_loss,
         "grads_bit_exact": f"{exact}/{coses}",
+        "grads_differing": [f"{name} cos={cos:.6f} rel={rel:.3e}" for name, cos, rel in differing],
         "worst_grad_cos": worst_cos,
         "worst_grad_rel": worst_rel,
     }

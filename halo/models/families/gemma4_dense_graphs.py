@@ -6,7 +6,10 @@ when a layer stays eager: agent-docs/models/gemma4.md#dense-graphs."""
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import logging
+import threading
 from collections.abc import Callable, Sequence
 
 import torch
@@ -31,6 +34,9 @@ _TAG_PREFIX = "_halo"
 _STATE_ATTR = "_halo_dense_graphs"
 _SCALARS = (bool, int, float, str, type(None))
 _logged: set[str] = set()
+# The first failed capture, after which no layer captures: a cause outside one layer (a thread, a kernel every layer
+# runs) would fail every later capture too, and each failure leaves a pool's worth of memory to release.
+_capture_failed: str | None = None
 
 
 def dense_graphs_enabled() -> bool:
@@ -165,6 +171,8 @@ def layer_refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: 
 
 
 def _refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: dict) -> str | None:
+    if _capture_failed is not None:
+        return "an earlier capture that failed"
     if not (hidden_states.is_cuda and layer.training and torch.is_grad_enabled()):
         return "not a CUDA training call"
     if hidden_states.shape[:-1].numel() > MAX_TOKENS:
@@ -231,6 +239,68 @@ def _identity(params: tuple[nn.Parameter, ...]) -> tuple:
     return tuple((id(p), p.data_ptr()) for p in params)
 
 
+class _CapturePhases:
+    """Which of make_graphed_callables' captures is underway (``forward`` then ``backward``), for the failure log."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+
+
+@contextlib.contextmanager
+def _thread_local_capture(phases: _CapturePhases):
+    """``torch.cuda.make_graphed_callables`` with its captures in ``thread_local`` mode, as Megatron captures its
+    layers. In the default ``global`` mode a potentially unsafe CUDA call on any thread invalidates the capture, and
+    ``torch.cuda.graph`` empties the pinned-host cache as it starts one, so the DataLoader's pin-memory thread could
+    allocate pinned memory (``cudaHostAlloc``) inside it. Only one capture runs at a time, so the swap is scoped to
+    this call."""
+    original = torch.cuda.graph
+
+    class _ThreadLocalGraph(original):
+        def __init__(self, cuda_graph, pool=None, stream=None, capture_error_mode="thread_local"):
+            phases.started.append("forward" if not phases.started else "backward")
+            super().__init__(cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode)
+
+    torch.cuda.graph = _ThreadLocalGraph
+    try:
+        yield
+    finally:
+        torch.cuda.graph = original
+
+
+def _side_stream_warmup(segment: nn.Module, samples: tuple[torch.Tensor, ...]) -> None:
+    """``make_graphed_callables``' warm-up, run here so its autograd graph dies before the capture. Torch's own ends
+    with ``for v in [outputs, ...]: del v``, which deletes only the loop variable: the last warm-up's outputs keep their
+    graph alive through both captures, and with it the AccumulateGrad node of every parameter and sample input, which
+    took the warm-up stream when it was made (torch 2.11). The backward capture then accumulates each gradient onto
+    that stream, an event wait on a stream outside the capture, which invalidates it (Gate A2's
+    ``cudaErrorStreamCaptureInvalidated``, after the AccumulateGrad stream-mismatch warning)."""
+    on_cuda = any(t.is_cuda for t in samples)
+    if on_cuda:
+        torch.cuda.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream()) if on_cuda else contextlib.nullcontext():
+        for _ in range(CAPTURE_WARMUP_ITERS):
+            outputs = [o for o in torch.utils._pytree.tree_leaves(segment(*samples)) if isinstance(o, torch.Tensor)]
+            needs_grad = [o for o in outputs if o.requires_grad]
+            if needs_grad:
+                surface = [t for t in (*samples, *segment.parameters()) if t.requires_grad]
+                grads = torch.autograd.grad(
+                    needs_grad, surface, [torch.empty_like(o) for o in needs_grad], allow_unused=True
+                )
+                del grads
+            del outputs, needs_grad
+    if on_cuda:
+        torch.cuda.synchronize()
+
+
+def _release_failed_capture() -> None:
+    """Return a failed capture's pool to the device at once: its static tensors die with the exception, and the
+    caching allocator would otherwise keep the pool's segments reserved (Gate A2: 219.5 GiB at 4096x1)."""
+    gc.collect()
+    with contextlib.suppress(Exception):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+
 def run_segment(
     layer: nn.Module,
     name: str,
@@ -271,16 +341,25 @@ def run_segment(
     present = tuple(t is not None for t in inputs)
     segment = _Segment(fn, layer, params, present)
     samples = tuple(_sample(t) for t in inputs if t is not None)
+    phases = _CapturePhases()
     try:
-        graphed = torch.cuda.make_graphed_callables(
-            segment, samples, num_warmup_iters=CAPTURE_WARMUP_ITERS, allow_unused_input=True
-        )
-    except Exception as error:  # noqa: BLE001 - any capture failure keeps the layer eager
-        state.refused = f"capture failed: {type(error).__name__}: {error}"
-        _log_once(f"capture:{name}", f"Gemma 4 dense graphs: segment {name} {state.refused}; layers run eager")
+        _side_stream_warmup(segment, samples)
+        with _thread_local_capture(phases):
+            graphed = torch.cuda.make_graphed_callables(segment, samples, num_warmup_iters=0, allow_unused_input=True)
+    except Exception as error:  # noqa: BLE001 - any capture failure keeps every layer eager
+        global _capture_failed
+        phase = phases.started[-1] if phases.started else "warm-up"
+        _capture_failed = f"segment {name} {phase} capture failed: {type(error).__name__}: {error}"
+        state.refused = _capture_failed
+        del segment, samples
+        _release_failed_capture()
+        threads = sorted(thread.name for thread in threading.enumerate())
+        logger.warning(f"Gemma 4 dense graphs: {_capture_failed}; every layer runs eager (threads: {threads})")
         return fn(layer, *inputs)
     state.graphed[key] = (graphed, _identity(params))
-    _log_once("captured", f"Gemma 4 dense graphs: capturing segments a and b per layer at {tuple(inputs[0].shape)}")
+    _log_once(
+        f"captured:{name}", f"Gemma 4 dense graphs: capturing segment {name} per layer at {tuple(inputs[0].shape)}"
+    )
     return graphed(*(t for t in inputs if t is not None))
 
 
