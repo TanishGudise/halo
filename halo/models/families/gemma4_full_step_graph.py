@@ -9,7 +9,7 @@ import gc
 import logging
 import threading
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -29,6 +29,9 @@ FULL_STEP_WARMUP_STEPS = 2
 _STATE_ATTR = "_halo_full_step_graph"
 _ORIG_ZERO_GRAD_ATTR = "_halo_orig_zero_grad"
 _logged_reasons: set[str] = set()
+# True while a trainer has armed full-step capture for the active batch geometry; suppresses redundant per-layer
+# dense-graph capture without affecting standalone dense-graph unit tests.
+_full_step_graph_armed: bool = False
 
 
 def full_step_graph_enabled() -> bool:
@@ -39,6 +42,17 @@ def full_step_graph_enabled() -> bool:
 def full_step_graph_max_tokens() -> int:
     """Maximum per-rank token count eligible for full-step CUDA graph capture (default 4096)."""
     return env_positive_int(FULL_STEP_GRAPH_MAX_TOKENS_ENV, DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS)
+
+
+def set_full_step_graph_armed(armed: bool) -> None:
+    """Mark whether a live trainer is warming up or replaying a full-step CUDA graph."""
+    global _full_step_graph_armed
+    _full_step_graph_armed = armed
+
+
+def full_step_graph_active_for_tokens(num_tokens: int) -> bool:
+    """True when an active trainer run owns ``num_tokens`` via full-step graph capture (so per-layer graphs yield)."""
+    return _full_step_graph_armed and full_step_graph_enabled() and 0 < num_tokens <= full_step_graph_max_tokens()
 
 
 def _log_once(key: str, msg: str) -> None:
@@ -65,6 +79,7 @@ def _is_tensor_dict_static_compatible(inputs: dict[str, Any]) -> bool:
 
 
 def _geometry_key(inputs: dict[str, Any], num_items_in_batch: Any = None) -> tuple:
+    """Geometry key for static capture: ``num_items_in_batch`` keys only on presence (its value varies per batch)."""
     items: list[tuple] = []
     for k in sorted(inputs):
         v = inputs[k]
@@ -72,10 +87,7 @@ def _geometry_key(inputs: dict[str, Any], num_items_in_batch: Any = None) -> tup
             items.append((k, "tensor", tuple(v.shape), v.dtype))
         else:
             items.append((k, "scalar", v))
-    if isinstance(num_items_in_batch, torch.Tensor):
-        items.append(("__num_items__", "tensor", tuple(num_items_in_batch.shape), num_items_in_batch.dtype))
-    else:
-        items.append(("__num_items__", "scalar", num_items_in_batch))
+    items.append(("__num_items__", "present" if num_items_in_batch is not None else "none"))
     return tuple(items)
 
 
@@ -88,7 +100,8 @@ class Gemma4FullStepGraph:
         self.graph: torch.cuda.CUDAGraph | None = None
         self.stream: torch.cuda.Stream | None = None
         self.static_inputs: dict[str, Any] = {}
-        self.static_num_items: Any = None
+        self.static_num_items: torch.Tensor | None = None
+        self._pinned_num_items: torch.Tensor | None = None
         self.static_loss: torch.Tensor | None = None
         self.static_grad_norm: torch.Tensor | None = None
         self.static_step: torch.Tensor | None = None
@@ -151,6 +164,8 @@ class Gemma4FullStepGraph:
         agree_fn: Callable[[bool], bool] | None = None,
         prepare_fn: Callable[[], None] | None = None,
         active_grad_param_ids: frozenset[int] | None = None,
+        divided_params: Iterable[torch.Tensor] = (),
+        on_capture_failed: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Execute one full training step (forward + backward + clip + AdamWBF16) from a single CUDA graph.
 
@@ -158,6 +173,7 @@ class Gemma4FullStepGraph:
         the caller runs the standard eager/per-layer path.
         """
         if self.refused is not None:
+            set_full_step_graph_armed(False)
             return None
 
         key = _geometry_key(inputs, num_items_in_batch)
@@ -182,9 +198,11 @@ class Gemma4FullStepGraph:
         seen = self.warmup_seen.get(key, 0) + 1
         self.warmup_seen[key] = seen
         if seen <= FULL_STEP_WARMUP_STEPS:
+            set_full_step_graph_armed(True)
             return None
 
         if agree_fn is not None and not agree_fn(True):
+            set_full_step_graph_armed(False)
             return None
 
         return self._capture_and_replay(
@@ -199,14 +217,22 @@ class Gemma4FullStepGraph:
             num_items_in_batch=num_items_in_batch,
             prepare_fn=prepare_fn,
             active_grad_param_ids=active_grad_param_ids,
+            divided_params=divided_params,
+            on_capture_failed=on_capture_failed,
         )
 
     def _copy_inputs(self, inputs: dict[str, Any], lr_values: list[float], num_items_in_batch: Any) -> None:
         for k, v in inputs.items():
             if isinstance(v, torch.Tensor):
                 self.static_inputs[k].copy_(v, non_blocking=True)
-        if isinstance(num_items_in_batch, torch.Tensor) and isinstance(self.static_num_items, torch.Tensor):
-            self.static_num_items.copy_(num_items_in_batch, non_blocking=True)
+        if num_items_in_batch is not None and self.static_num_items is not None:
+            if isinstance(num_items_in_batch, torch.Tensor) and num_items_in_batch.is_cuda:
+                self.static_num_items.copy_(num_items_in_batch.to(dtype=torch.float32), non_blocking=True)
+            elif self._pinned_num_items is not None:
+                self._pinned_num_items.fill_(float(num_items_in_batch))
+                self.static_num_items.copy_(self._pinned_num_items, non_blocking=True)
+            else:
+                self.static_num_items.fill_(float(num_items_in_batch))
         for buf, val in zip(self.static_lrs, lr_values, strict=True):
             buf.fill_(val)
 
@@ -247,52 +273,69 @@ class Gemma4FullStepGraph:
         num_items_in_batch: Any,
         prepare_fn: Callable[[], None] | None,
         active_grad_param_ids: frozenset[int] | None,
+        divided_params: Iterable[torch.Tensor],
+        on_capture_failed: Callable[[], None] | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         device = next(v.device for v in inputs.values() if isinstance(v, torch.Tensor))
         static_inputs = {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
-        static_num_items = (
-            num_items_in_batch.detach().clone() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch
-        )
+        # Always host static_num_items on GPU (never an unpinned CPU tensor, which crashes CUDA stream capture).
+        static_num_items: torch.Tensor | None = None
+        pinned_num_items: torch.Tensor | None = None
+        if num_items_in_batch is not None:
+            static_num_items = torch.tensor(float(num_items_in_batch), dtype=torch.float32, device=device)
+            if device.type == "cuda":
+                pinned_num_items = torch.empty((), dtype=torch.float32, pin_memory=True)
         static_step = torch.tensor(current_step, dtype=torch.int64, device=device)
         static_lrs = [torch.tensor(lr, dtype=torch.float32, device=device) for lr in lr_values]
 
         # Preallocate persistent zero grads only on active parameters so AccumulateGrad writes to fixed addresses.
         trainable = self._preallocate_active_grads(model, active_grad_param_ids)
 
-        # Pre-populate device index caches (grad_norm + AdamWBF16) outside stream capture (zero H2D inside graph).
+        # Pre-populate device index caches (grad_norm + AdamWBF16 for both undivided & divided expert sets) outside
+        # stream capture so zero H2D copies happen inside torch.cuda.graph(...).
         if prepare_fn is not None:
             prepare_fn()
-        optimizer.prepare_graph_step()
+        optimizer.prepare_graph_step(divided_params=divided_params)
 
         # Drop any leftover autograd graph from warmup steps before capture (prevents AccumulateGrad stream mismatch).
         gc.collect()
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
-        capture_stream = torch.cuda.Stream(device=device)
-        graph = torch.cuda.CUDAGraph()
+        capture_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        graph = torch.cuda.CUDAGraph() if device.type == "cuda" else None
         try:
             with warnings.catch_warnings(record=True):
                 warnings.simplefilter("always")
-                with torch.cuda.stream(capture_stream):
-                    torch.cuda.synchronize(device)
-                    with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode="thread_local"):
-                        loss = forward_backward_fn(static_inputs, static_num_items)
-                        grad_norm = clip_fn()
-                        optimizer.graph_step(static_step, static_lrs, zero_grads=True)
+                if device.type == "cuda":
+                    assert capture_stream is not None and graph is not None
+                    with torch.cuda.stream(capture_stream):
+                        torch.cuda.synchronize(device)
+                        with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode="thread_local"):
+                            loss = forward_backward_fn(static_inputs, static_num_items)
+                            grad_norm = clip_fn()
+                            optimizer.graph_step(static_step, static_lrs, zero_grads=True)
+                else:
+                    raise RuntimeError("CUDA required for full-step graph capture")
         except Exception as exc:  # noqa: BLE001 - any capture error cleanly restores standard execution
             self.refused = f"capture failed: {type(exc).__name__}: {exc}"
+            set_full_step_graph_armed(False)
             graph = None
             capture_stream = None
             static_inputs = {}
             static_num_items = None
+            pinned_num_items = None
             static_step = None
             static_lrs = []
             for p in trainable:
                 p.grad = None
+            if on_capture_failed is not None:
+                on_capture_failed()
             gc.collect()
-            with contextlib.suppress(Exception):
-                torch.cuda.synchronize(device)
-                torch.cuda.empty_cache()
+            if device.type == "cuda":
+                with contextlib.suppress(Exception):
+                    torch.cuda.synchronize(device)
+                    torch.cuda.empty_cache()
             threads = sorted(t.name for t in threading.enumerate())
             logger.warning(
                 "Gemma 4 full-step graph: %s; falling back to per-layer/eager execution (threads=%s)",
@@ -306,12 +349,14 @@ class Gemma4FullStepGraph:
         self.stream = capture_stream
         self.static_inputs = static_inputs
         self.static_num_items = static_num_items
+        self._pinned_num_items = pinned_num_items
         self.static_loss = loss
         self.static_grad_norm = grad_norm
         self.static_step = static_step
         self.static_lrs = static_lrs
         self.param_ptrs = self._snapshot_param_ptrs(model)
         self._install_zero_grad_guard(model)
+        set_full_step_graph_armed(True)
         _log_once(
             f"captured:{key}",
             f"Gemma 4 full-step graph: captured single whole-step CUDA graph at {tuple(inputs['input_ids'].shape)}",
@@ -323,11 +368,13 @@ class Gemma4FullStepGraph:
 
     def release(self) -> int:
         had_graph = 1 if self.graph is not None else 0
+        set_full_step_graph_armed(False)
         self._restore_zero_grad()
         self.graph = None
         self.stream = None
         self.static_inputs.clear()
         self.static_num_items = None
+        self._pinned_num_items = None
         self.static_loss = None
         self.static_grad_norm = None
         self.static_step = None

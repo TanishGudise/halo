@@ -40,7 +40,12 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.gemma4_dense_graphs import release_dense_graphs
-from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, get_full_step_graph
+from halo.models.families.gemma4_full_step_graph import (
+    full_step_graph_enabled,
+    full_step_graph_max_tokens,
+    get_full_step_graph,
+    set_full_step_graph_armed,
+)
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -665,6 +670,16 @@ class DistributedTrainerMixin(
         if not isinstance(raw_opt, AdamWBF16):
             return None
 
+        # Pre-check token count BEFORE _prepare_inputs so large batches (>4096 tok) never double-copy inputs to GPU.
+        raw_ids = inputs.get("input_ids")
+        if (
+            not isinstance(raw_ids, torch.Tensor)
+            or raw_ids.numel() == 0
+            or raw_ids.numel() > full_step_graph_max_tokens()
+        ):
+            set_full_step_graph_armed(False)
+            return None
+
         prepared = self._prepare_inputs(inputs)
         gfs = get_full_step_graph(top_model)
         if not gfs.can_use(
@@ -672,17 +687,63 @@ class DistributedTrainerMixin(
             gradient_accumulation_steps=self.args.gradient_accumulation_steps,
             is_training=model.training,
         ):
+            set_full_step_graph_armed(False)
             return None
         num_tokens = prepared["input_ids"].numel()
         ep_layers = self._ep_layers()
         if ep_layers and not all(layer.takes_sync_free_exchange(num_tokens) for layer in ep_layers):
+            set_full_step_graph_armed(False)
             return None
         if any(getattr(m, "gradient_checkpointing", False) for m in top_model.modules()):
+            set_full_step_graph_armed(False)
             return None
 
         current_step = next((st["step"] for st in raw_opt.state.values() if "step" in st), 0)
         lr_values = [float(g["lr"]) for g in raw_opt.param_groups]
         max_norm = self.args.max_grad_norm if self.args.max_grad_norm > 0 else float("inf")
+
+        # Identify expert params that _run_deferred_grad_sweep will defer into AdamWBF16 so prepare_graph_step
+        # pre-builds their static device tables BEFORE stream capture (zero cache miss / unpinned H2D inside capture).
+        divided_params: list[torch.Tensor] = []
+        ep_cfg = self._ep_config
+        if ep_cfg is not None and ep_cfg.runs_post_backward_sweep and not ep_cfg.sweep_reduces_across_replicas:
+            expert_ids = self._get_sharded_expert_param_ids()
+            divided_params = [p for p in model.parameters() if p.requires_grad and id(p) in expert_ids]
+
+        # Snapshot per-step trainer markers so an aborted capture rolls back cleanly before eager fallback.
+        prev_deferred_sweep = getattr(self, "_deferred_sweep_last_step", None)
+        prev_deferred_divide = getattr(self, "_deferred_expert_divide", None)
+        prev_qlora_sweep = getattr(self, "_qlora_sweep_last_step", None)
+        train_metrics = getattr(self, "_loss_metrics", {}).get("train")
+        prev_metric_counts = (
+            {k: len(recs) for k, (_, recs) in train_metrics._records.items()}
+            if train_metrics is not None and hasattr(train_metrics, "_records")
+            else None
+        )
+
+        def on_capture_failed() -> None:
+            self._deferred_sweep_last_step = prev_deferred_sweep
+            self._deferred_expert_divide = prev_deferred_divide
+            self._qlora_sweep_last_step = prev_qlora_sweep
+            self._full_step_graph_grad_norm = None
+            self._full_step_graph_step_done = False
+            raw_opt._grad_scale = None
+            raw_opt._grad_divide = None
+            raw_opt._armed_skip = None
+            raw_opt._state_before_step = None
+            for attr in ("_async_expert_norm_seen", "_async_expert_norm_ready_batch", "_async_expert_norm_chunks"):
+                buf = getattr(self, attr, None)
+                if buf is not None:
+                    buf.clear()
+            if train_metrics is not None and prev_metric_counts is not None:
+                for key in list(train_metrics._records):
+                    if key not in prev_metric_counts:
+                        train_metrics._records.pop(key, None)
+                    else:
+                        kind, recs = train_metrics._records[key]
+                        del recs[prev_metric_counts[key] :]
+                        train_metrics._records[key] = (kind, recs)
+            reshard_fsdp2_modules(model)
 
         def prepare_fn() -> None:
             self._settle_device_verdict()
@@ -713,6 +774,8 @@ class DistributedTrainerMixin(
             agree_fn=_agree_bool_world,
             prepare_fn=prepare_fn,
             active_grad_param_ids=getattr(self, "_last_active_grad_param_ids", None),
+            divided_params=divided_params,
+            on_capture_failed=on_capture_failed,
         )
         if result is None:
             return None

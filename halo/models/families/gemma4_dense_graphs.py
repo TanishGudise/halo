@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 
 from halo.env import env_flag
-from halo.models.families.gemma4_full_step_graph import release_full_step_graph
+from halo.models.families.gemma4_full_step_graph import full_step_graph_active_for_tokens, release_full_step_graph
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +182,8 @@ def _refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: dict)
         return f"more than {MAX_TOKENS} tokens"
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return "already capturing"
+    if full_step_graph_active_for_tokens(hidden_states.shape[:-1].numel()):
+        return "full-step graph active"
     if cache is not None:
         return "a cache"
     if flatten_kwargs(kwargs) is None:

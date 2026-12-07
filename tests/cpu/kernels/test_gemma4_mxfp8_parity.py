@@ -168,6 +168,59 @@ def test_mxfp8_grouped_gemm_parity_including_64_experts_and_empty_groups():
     assert int(layout.offs_pad[-1].item()) == layout.rows
 
 
+def test_scaled_grouped_mm_2d3d_flattens_3d_weight_scales_to_2d(monkeypatch) -> None:
+    """Guard PyTorch 2.11's 2d-3d ``F.scaled_grouped_mm`` contract: ``scale_b`` must be 2D ``(G, N_pad * KB_pad)``."""
+    recorded_calls: list[dict[str, object]] = []
+
+    def _fake_scaled_grouped_mm(
+        mat_a,
+        mat_b,
+        *,
+        scale_a,
+        scale_recipe_a,
+        scale_b,
+        scale_recipe_b,
+        swizzle_a,
+        swizzle_b,
+        offs,
+        output_dtype,
+    ):
+        assert mat_a.ndim == 2
+        assert mat_b.ndim == 3
+        g, _k, n = mat_b.shape
+        assert g <= mxfp8.MXFP8_MAX_SCALED_GROUPS
+        assert scale_a.ndim == 2, f"scale_a must be 2D, got {scale_a.shape}"
+        assert scale_b.ndim == 2, (
+            f"for block-scaled 2d-3d grouped GEMM, scale_b must be 2D (G, blocked_scale_K * blocked_scale_N), "
+            f"got {scale_b.ndim}D {scale_b.shape}"
+        )
+        assert scale_b.shape[0] == g
+        assert scale_a.is_contiguous()
+        assert scale_b.is_contiguous()
+        recorded_calls.append({"g": g, "rows": mat_a.shape[0], "scale_b_shape": tuple(scale_b.shape)})
+        return torch.zeros((mat_a.shape[0], n), dtype=output_dtype)
+
+    monkeypatch.setattr(F, "scaled_grouped_mm", _fake_scaled_grouped_mm)
+
+    for num_experts in (16, 64):
+        recorded_calls.clear()
+        k, n = 128, 256
+        counts = [3 if e % 2 == 0 else 0 for e in range(num_experts)]
+        offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+        layout = mxfp8._build_mxfp8_group_layout(offs, sum(counts), num_experts, tuple(counts))
+        kb_pad = ((k // 32 + 3) // 4) * 4
+        n_pad = ((n + 127) // 128) * 128
+        a_q = torch.zeros((layout.rows, k), dtype=torch.float8_e4m3fn)
+        a_s = torch.zeros((layout.rows, kb_pad), dtype=torch.uint8)
+        b_q_col = torch.zeros((num_experts, n, k), dtype=torch.float8_e4m3fn).transpose(-2, -1)
+        b_s = torch.zeros((num_experts, n_pad, kb_pad), dtype=torch.uint8)
+        out = mxfp8._scaled_grouped_mm_chunked_2d3d(a_q, a_s, b_q_col, b_s, layout, torch.bfloat16)
+        assert out.shape == (layout.rows, n)
+        assert len(recorded_calls) == (1 if num_experts <= 32 else 2)
+        for call in recorded_calls:
+            assert call["scale_b_shape"] == (call["g"], n_pad * kb_pad)
+
+
 class _MiniGemma4Block(nn.Module):
     """Minimal Gemma 4 decoder+MoE+LM-head model matching the exact MXFP8/BF16 layer split."""
 

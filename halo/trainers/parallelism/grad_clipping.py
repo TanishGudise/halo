@@ -153,12 +153,13 @@ class GradientClippingMixin:
         self._install_async_expert_grad_norm_hooks()
 
     def _install_async_expert_grad_norm_hooks(self) -> None:
-        """Stream single-EP-group expert grad-norm reductions onto a side CUDA stream during backward.
+        """Overlap single-EP-group expert grad-norm reduction with tail FSDP2 reduce-scatters after backward's last expert.
 
-        When there is only one EP replica (``not sweep_reduces_across_replicas``), each expert parameter's gradient is
-        final the instant its ``AccumulateGrad`` finishes on the final microbatch. Splitting the expert parameters into
-        three streaming chunks (layers 29..20, 19..10, 9..0 on Gemma 4) overlaps all ~4.6 ms of expert gradient HBM
-        traffic with earlier layers' backward and tail FSDP2 reduce-scatters instead of waiting until layer 0.
+        When there is only one EP replica (``not sweep_reduces_across_replicas``), every expert gradient is final as
+        soon as the last sharded expert parameter finishes ``AccumulateGrad`` on the final microbatch. Launching one
+        tail reduction on a side CUDA stream (synchronizing with every parameter's own stream event and recording stream
+        ownership on each shard) overlaps expert grad-norm with layer-0 dense backward + embed/lm_head FSDP2
+        reduce-scatters without mid-backward SM/HBM contention against Swarm 3's ``fa4_two_tri`` or ``MLP_OVERLAP_V2``.
         """
         if not async_grad_norm_overlap_enabled():
             return
@@ -175,24 +176,23 @@ class GradientClippingMixin:
             return
 
         total_experts = len(expert_params)
-        chunk_size = max(1, total_experts // 3) if total_experts >= 6 else total_experts
-        self._async_expert_norm_chunk_size = chunk_size
         self._async_expert_norm_total = total_experts
         self._async_expert_norm_seen: set[int] = set()
-        self._async_expert_norm_ready_batch: list[nn.Parameter] = []
+        self._async_expert_norm_ready_batch: list[tuple[nn.Parameter, torch.cuda.Event]] = []
         self._async_expert_norm_chunks: list[tuple[frozenset[tuple[int, int, int]], torch.Tensor, torch.cuda.Event]]
         self._async_expert_norm_chunks = []
         trainer_ref = weakref.ref(self)
 
-        def _flush_chunk(trainer, batch: list[nn.Parameter]) -> None:
-            shards = [g._local_tensor if isinstance(g, DTensor) else g for p in batch if (g := p.grad) is not None]
+        def _flush_batch(trainer, batch: list[tuple[nn.Parameter, torch.cuda.Event]]) -> None:
+            shards = [g._local_tensor if isinstance(g, DTensor) else g for p, _ in batch if (g := p.grad) is not None]
             if not shards or not shards[0].is_cuda:
                 return
             device = shards[0].device
-            ready_event = torch.cuda.Event()
-            ready_event.record(torch.cuda.current_stream(device))
             overlap_stream = _get_grad_norm_overlap_stream(device)
-            overlap_stream.wait_event(ready_event)
+            for _, ready_event in batch:
+                overlap_stream.wait_event(ready_event)
+            for shard in shards:
+                shard.record_stream(overlap_stream)
             with torch.cuda.stream(overlap_stream):
                 chunk_norm_sq = local_grad_norm_sq(shards, device=device)
                 done_event = torch.cuda.Event()
@@ -212,15 +212,14 @@ class GradientClippingMixin:
             pid = id(param)
             if pid in trainer._async_expert_norm_seen:
                 return
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(param.device))
             trainer._async_expert_norm_seen.add(pid)
-            trainer._async_expert_norm_ready_batch.append(param)
-            if (
-                len(trainer._async_expert_norm_ready_batch) >= trainer._async_expert_norm_chunk_size
-                or len(trainer._async_expert_norm_seen) == trainer._async_expert_norm_total
-            ):
+            trainer._async_expert_norm_ready_batch.append((param, ready_event))
+            if len(trainer._async_expert_norm_seen) == trainer._async_expert_norm_total:
                 batch = trainer._async_expert_norm_ready_batch
                 trainer._async_expert_norm_ready_batch = []
-                _flush_chunk(trainer, batch)
+                _flush_batch(trainer, batch)
 
         self._async_expert_norm_handles = [
             p.register_post_accumulate_grad_hook(_on_expert_grad) for p in expert_params

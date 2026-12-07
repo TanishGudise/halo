@@ -564,5 +564,109 @@ def test_moe_tail_mask_autograd_and_chunked_capture_ce_parity():
     assert torch.equal(w_zero.grad, torch.zeros_like(w_zero))
 
 
+def test_prepare_graph_step_caches_divided_expert_layout_and_failed_capture_rolls_back():
+    pytest.importorskip("peft")
+    from halo.optimizers.adamw_bf16 import AdamWBF16  # noqa: PLC0415
+    from halo.trainers.parallelism.grad_sync import claim_optimizer_step  # noqa: PLC0415
+
+    # 1. prepare_graph_step(divided_params=...) must cache BOTH undivided and divided layouts so graph_step
+    # hits cache 100% after _run_deferred_grad_sweep calls defer_grad_divide inside CUDA graph capture.
+    p_dense = nn.Parameter(torch.randn(32, dtype=torch.bfloat16))
+    p_expert = nn.Parameter(torch.randn(32, dtype=torch.bfloat16))
+    p_dense.grad = torch.ones_like(p_dense)
+    p_expert.grad = torch.ones_like(p_expert)
+    opt = AdamWBF16([("dense.w", p_dense), ("experts.w", p_expert)], lr=1e-3, use_triton=False)
+    opt.prepare_graph_step(divided_params=[p_expert])
+    assert len(opt._graph_caches) == 2
+
+    # Calling _build_graph_launches with divided={id(p_expert)} must hit the existing cache without adding a 3rd entry.
+    opt._build_graph_launches(frozenset({id(p_expert)}))
+    assert len(opt._graph_caches) == 2
+
+    # 2. _geometry_key ignores varying scalar num_items_in_batch values so steps 1..N share one static geometry.
+    inp = {"input_ids": torch.zeros((1, 16), dtype=torch.long), "labels": torch.zeros((1, 16), dtype=torch.long)}
+    assert fsg._geometry_key(inp, torch.tensor(12)) == fsg._geometry_key(inp, torch.tensor(9))
+    assert fsg._geometry_key(inp, 12) == fsg._geometry_key(inp, 9)
+    assert fsg._geometry_key(inp, 12) != fsg._geometry_key(inp, None)
+
+    # 3. Simulated failed capture after clip_fn claims _deferred_sweep_last_step and sets deferred divide/scale:
+    # rollback must restore clean state so the eager fallback on the same global_step succeeds with exact gradients.
+    model = nn.Module()
+    model.dense = nn.Linear(4, 4, bias=False)
+    model.expert = nn.Linear(4, 4, bias=False)
+    fake_trainer = SimpleNamespace(
+        state=SimpleNamespace(global_step=3),
+        _deferred_sweep_last_step=None,
+        _deferred_expert_divide=None,
+    )
+    opt_fb = AdamWBF16(
+        [("dense.weight", model.dense.weight), ("expert.weight", model.expert.weight)], lr=1e-3, use_triton=False
+    )
+    gfs = fsg.Gemma4FullStepGraph()
+    prev_sweep = fake_trainer._deferred_sweep_last_step
+    prev_div = fake_trainer._deferred_expert_divide
+
+    def rollback() -> None:
+        fake_trainer._deferred_sweep_last_step = prev_sweep
+        fake_trainer._deferred_expert_divide = prev_div
+        opt_fb._grad_scale = None
+        opt_fb._grad_divide = None
+        opt_fb._armed_skip = None
+
+    def failing_capture_via_cpu() -> None:
+        # Simulate clip_fn claiming the step's sweep right before capture aborts.
+        assert claim_optimizer_step(fake_trainer, "_deferred_sweep_last_step") is True
+        fake_trainer._deferred_expert_divide = (fake_trainer.state, 3, 2)
+        opt_fb.defer_grad_divide([model.expert.weight], 2)
+        opt_fb.defer_grad_scale(torch.tensor(0.5))
+
+    # Run 2 warmup steps, then step 3 triggers _capture_and_replay on CPU -> raises -> invokes rollback.
+    for _ in range(fsg.FULL_STEP_WARMUP_STEPS):
+        res = gfs.try_step(
+            model=model,
+            inputs=inp,
+            optimizer=opt_fb,
+            forward_backward_fn=lambda i, n: torch.tensor(1.0),
+            clip_fn=lambda: torch.tensor(1.0),
+            lr_values=[1e-3],
+            current_step=2,
+            num_items_in_batch=torch.tensor(10),
+            divided_params=[model.expert.weight],
+            on_capture_failed=rollback,
+        )
+        assert res is None
+
+    # Step 3: simulate clip_fn claiming the sweep inside the aborted capture before rollback executes.
+    def rollback_after_claim() -> None:
+        failing_capture_via_cpu()
+        rollback()
+
+    res3 = gfs.try_step(
+        model=model,
+        inputs=inp,
+        optimizer=opt_fb,
+        forward_backward_fn=lambda i, n: torch.tensor(1.0),
+        clip_fn=lambda: torch.tensor(1.0),
+        lr_values=[1e-3],
+        current_step=3,
+        num_items_in_batch=torch.tensor(10),
+        divided_params=[model.expert.weight],
+        on_capture_failed=rollback_after_claim,
+    )
+    assert res3 is None
+    assert gfs.refused is not None
+    assert not fsg.full_step_graph_active_for_tokens(1024)
+    assert fake_trainer._deferred_sweep_last_step is None
+    assert fake_trainer._deferred_expert_divide is None
+    assert opt_fb._grad_scale is None and opt_fb._grad_divide is None
+    assert model.expert.weight.grad is None
+
+    # Eager fallback on the exact same global_step=3 now claims the sweep cleanly once (no double-sweep RuntimeError!).
+    assert claim_optimizer_step(fake_trainer, "_deferred_sweep_last_step") is True
+    model.expert.weight.grad = torch.full_like(model.expert.weight, 4.0)
+    model.expert.weight.grad.div_(2)
+    assert torch.equal(model.expert.weight.grad, torch.full_like(model.expert.weight, 2.0))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

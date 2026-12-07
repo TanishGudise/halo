@@ -581,8 +581,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale: Tensor | None = None
         # (ids of the parameters, divisor) of a divide deferred into the next step.
         self._grad_divide: tuple[frozenset[int], int] | None = None
-        # Static device tables pre-built by ``prepare_graph_step`` for CUDA-graph capture.
-        self._graph_cache: tuple[tuple, list[_GraphLaunch], list[tuple[int, Tensor, bool]], list[Tensor]] | None = None
+        # Static device tables pre-built by ``prepare_graph_step`` (keyed by layout + divided set) for CUDA-graph capture.
+        self._graph_caches: dict[
+            tuple, tuple[list[_GraphLaunch], list[tuple[int, Tensor, bool]], list[Tensor], list[tuple[Tensor, Tensor]]]
+        ] = {}
+        self._last_graph_fused_params: list[Tensor] = []
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -712,7 +715,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         divided: frozenset[int],
         *,
         use_triton_override: bool | None = None,
-    ) -> tuple[list[_GraphLaunch], list[tuple[int, Tensor, bool]], list[Tensor]]:
+    ) -> tuple[list[_GraphLaunch], list[tuple[int, Tensor, bool]], list[Tensor], list[tuple[Tensor, Tensor]]]:
         """Pre-build static device index/hparam tables for CUDA-graph-capturable :meth:`graph_step`."""
         sig_items: list[tuple[int, int, int, int, int, bool]] = []
         grouped_chunks: dict[tuple, list[tuple[int, Tensor, str, tuple[Tensor, Tensor, Tensor, Tensor], dict, tuple]]]
@@ -720,6 +723,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         fp32_entries: list[tuple[int, Tensor, bool]] = []
         fused_params: list[Tensor] = []
         force_triton = self._use_triton if use_triton_override is None else use_triton_override
+        first_device: torch.device | None = None
 
         for group_idx, group in enumerate(self.param_groups):
             for p, name in zip(group["params"], group["param_names"], strict=True):
@@ -732,6 +736,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
                 is_divided = id(p) in divided
                 tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+                if first_device is None:
+                    first_device = tensors[0].device
                 sig_items.append(
                     (
                         id(p),
@@ -753,8 +759,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     fp32_entries.append((group_idx, p, is_divided))
 
         sig = (tuple(sig_items), force_triton)
-        if self._graph_cache is not None and self._graph_cache[0] == sig:
-            return self._graph_cache[1], self._graph_cache[2], self._graph_cache[3]
+        cached = self._graph_caches.get(sig)
+        if cached is not None:
+            self._last_graph_fused_params = cached[2]
+            return cached
+
+        if first_device is not None and first_device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "AdamWBF16.graph_step missed pre-built static device tables during CUDA graph capture: "
+                "call prepare_graph_step(divided_params=...) before entering torch.cuda.graph()."
+            )
 
         launches: list[_GraphLaunch] = []
         per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
@@ -815,16 +829,34 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     )
                 )
 
-        self._graph_cache = (sig, launches, fp32_entries, fused_params)
-        return launches, fp32_entries, fused_params
+        beta_device = first_device if first_device is not None else torch.device("cpu")
+        group_betas_gpu = [
+            (
+                torch.tensor(float(group["betas"][0]), dtype=torch.float64, device=beta_device),
+                torch.tensor(float(group["betas"][1]), dtype=torch.float64, device=beta_device),
+            )
+            for group in self.param_groups
+        ]
+        entry = (launches, fp32_entries, fused_params, group_betas_gpu)
+        self._graph_caches[sig] = entry
+        self._last_graph_fused_params = fused_params
+        return entry
 
     @torch.no_grad()
     def prepare_graph_step(self, *, divided_params: Iterable[Tensor] = ()) -> None:
-        """Pre-allocate static device tables outside CUDA stream capture so :meth:`graph_step` does zero H2D copies."""
+        """Pre-allocate static device tables outside CUDA stream capture so :meth:`graph_step` does zero H2D copies.
+
+        Always caches the undivided layout and, when ``divided_params`` (e.g. single-EP-group expert parameters whose
+        divide ``_run_deferred_grad_sweep`` defers into the optimizer) is non-empty, also pre-caches that divided layout
+        so ``graph_step`` hits cache 100% inside capture.
+        """
+        self._graph_caches.clear()
+        self._build_graph_launches(frozenset())
         divided = frozenset(id(p) for p in divided_params)
         if not divided and self._grad_divide is not None:
             divided = self._grad_divide[0]
-        self._build_graph_launches(divided)
+        if divided:
+            self._build_graph_launches(divided)
 
     @torch.no_grad()
     def graph_step(
@@ -843,7 +875,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         grad_scale, self._grad_scale = self._grad_scale, None
         (divided, divisor), self._grad_divide = self._grad_divide or (frozenset(), 1), None
         skip = self._take_step_skip(self.param_groups)
-        launches, fp32_entries, _ = self._build_graph_launches(divided, use_triton_override=use_triton_override)
+        launches, fp32_entries, _, group_betas_gpu = self._build_graph_launches(
+            divided, use_triton_override=use_triton_override
+        )
 
         if skip is not None:
             step_tensor.add_(skip.logical_not().to(torch.int64))
@@ -854,12 +888,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         step_sizes_list: list[Tensor] = []
         bc2_sqrts_list: list[Tensor] = []
         wd_factors_list: list[Tensor] = []
-        for group, lr_t in zip(self.param_groups, lr_tensors, strict=True):
-            beta1, beta2 = group["betas"]
+        for group, lr_t, (beta1_t, beta2_t) in zip(self.param_groups, lr_tensors, group_betas_gpu, strict=True):
             wd = float(group["weight_decay"])
             lr_f64 = lr_t.to(torch.float64)
-            step_sizes_list.append((lr_f64 / (1.0 - torch.pow(beta1, effective_step))).to(torch.float32))
-            bc2_sqrts_list.append(torch.sqrt(1.0 - torch.pow(beta2, effective_step)).to(torch.float32))
+            step_sizes_list.append((lr_f64 / (1.0 - torch.pow(beta1_t, effective_step))).to(torch.float32))
+            bc2_sqrts_list.append(torch.sqrt(1.0 - torch.pow(beta2_t, effective_step)).to(torch.float32))
             wd_factors_list.append((1.0 - lr_f64 * wd).to(torch.float32))
 
         step_sizes = torch.stack(step_sizes_list)
@@ -940,8 +973,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     state = self.state[p]
                     if state:
                         state["step"] += applied_steps
-        if self._graph_cache is not None and self._graph_cache[3]:
-            torch.autograd.graph.increment_version(self._graph_cache[3])
+        if self._last_graph_fused_params:
+            torch.autograd.graph.increment_version(self._last_graph_fused_params)
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
