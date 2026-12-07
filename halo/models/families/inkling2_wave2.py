@@ -22,6 +22,7 @@ from halo.kernels.inkling2_ops import (
     fused_sigmoid_gate_mul,
     fused_sigmoid_topk_renorm,
 )
+from halo.models.attention.inkling2_relative_flex import relative_logits
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
 from halo.runtime.ranks import is_global_main_process
 
@@ -336,7 +337,7 @@ def _compute_rel_bias_from_projected(
     q_len, kv_len = relative_distance.shape[-2:]
     relative_states = rel_linear_out.view(*rel_linear_out.shape[:-1], rpb.num_heads, -1)
     relative_states = rpb.norm(relative_states, position_ids)
-    rel_logits = (relative_states @ rpb.proj).transpose(1, 2)
+    rel_logits = relative_logits(relative_states, rpb.proj)
     if getattr(rpb, "emits_compact_logits", False) and q_len == kv_len:
         return rel_logits
     if relative_distance.stride() == (0, 0):

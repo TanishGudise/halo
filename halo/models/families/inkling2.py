@@ -16,7 +16,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, relative_logits
 from halo.models.families.inkling2_wave1 import (
     wrap_causal_lm_forward,
     wrap_conditional_gen_forward,
@@ -186,7 +186,7 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        return relative_logits(relative_states, self.proj)
 
     return forward
 

@@ -22,6 +22,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
 from halo.env import env_flag
+from halo.models.attention.inkling2_relative_flex import AttentionKeep, attention_keep_scope
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 
 _aten = torch.ops.aten
@@ -45,6 +46,10 @@ def sac_enabled() -> bool:
     return env_flag("HALO_INKLING2_SAC", True)
 
 
+def keep_attention_enabled() -> bool:
+    return env_flag("HALO_INKLING2_KEEP_ATTENTION", True)
+
+
 def sac_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
     """``MUST_SAVE`` for a matmul whose contraction reaches :data:`SAC_MIN_CONTRACTION`, else ``PREFER_RECOMPUTE``.
     Ops outside the dispatcher (Triton kernels, compiled FlexAttention's kernels) are recomputed."""
@@ -61,11 +66,35 @@ def _context_fn():
 
 
 _sac_checkpoint = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=False, context_fn=_context_fn))
+_full_checkpoint = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=False))
 
 
-def run_sac_checkpointed(layer: nn.Module, inner_forward, args: tuple, kwargs: dict[str, Any]):
-    """The layer call under selective checkpointing, with the cache arguments dropped as the full checkpoint drops
-    them (:func:`halo.models.families.inkling2_wave1._run_checkpointed`)."""
+def _with_kept_attention(fn):
+    """``fn`` with its attention computed once: kept on the checkpoint's first pass, read back on the recompute
+    (:class:`halo.models.attention.inkling2_relative_flex.AttentionKeep`)."""
+    keep = AttentionKeep()
+
+    def run(*args):
+        with attention_keep_scope(keep):
+            out = fn(*args)
+        keep.recorded = True
+        return out
+
+    return run
+
+
+def run_sac_checkpointed(
+    layer: nn.Module,
+    inner_forward,
+    args: tuple,
+    kwargs: dict[str, Any],
+    *,
+    selective: bool = True,
+    keep_attention: bool = False,
+):
+    """The layer call under a non-reentrant checkpoint, selective (:func:`sac_policy`) or full, with the cache arguments
+    dropped as the reentrant full checkpoint drops them (:func:`halo.models.families.inkling2_wave1._run_checkpointed`).
+    With ``keep_attention``, the attention kernel runs once and its recompute is skipped."""
     ckpt_kwargs = dict(kwargs)
     if ckpt_kwargs.get("use_cache"):
         ckpt_kwargs["use_cache"] = False
@@ -74,4 +103,7 @@ def run_sac_checkpointed(layer: nn.Module, inner_forward, args: tuple, kwargs: d
             ckpt_kwargs["cache"] = None
         if ckpt_kwargs.get("layer_past") is not None:
             ckpt_kwargs["layer_past"] = None
-    return _sac_checkpoint(functools.partial(inner_forward, layer, **ckpt_kwargs), *args)
+    fn = functools.partial(inner_forward, layer, **ckpt_kwargs)
+    if keep_attention:
+        fn = _with_kept_attention(fn)
+    return (_sac_checkpoint if selective else _full_checkpoint)(fn, *args)

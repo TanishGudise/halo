@@ -85,14 +85,14 @@ def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int) -> float:
     )
 
 
-# (uncheckpointed, selective) per token count of the row's nine points on the measured H200.
+# (uncheckpointed, selective) per token count of the row's nine points on the measured H200, no attention kept.
 _H200_TIERS = {
     1024: (48, 0),  # 1024x1
     2048: (48, 0),  # 2048x1
-    4096: (32, 16),  # 4096x1
-    8192: (5, 43),  # 8192x1
-    16384: (0, 19),  # 1024x16, 2048x8, 8192x2, 16384x1
-    20480: (0, 10),  # 4096x5
+    4096: (44, 4),  # 4096x1
+    8192: (14, 34),  # 8192x1
+    16384: (0, 48),  # 1024x16, 2048x8, 8192x2, 16384x1
+    20480: (0, 32),  # 4096x5
 }
 
 
@@ -127,14 +127,6 @@ def test_gc_tiers_hold_more_calls_out_of_full_recompute():
 def test_gc_tiers_small_card_stays_checkpointed():
     skip, selective = wave1._select_gc_tiers(_mini_48_call_schedule(), 16384, 80 * _GIB, 50 * _GIB)
     assert skip == selective == frozenset()
-
-
-def test_sac_held_off_first_training_forward():
-    model = torch.nn.Linear(2, 2)
-    calls = frozenset({1, 2})
-    assert wave1._hold_sac_off_first_forward(model, calls) == frozenset()
-    assert wave1._hold_sac_off_first_forward(model, calls) == calls
-    assert wave1._hold_sac_off_first_forward(model, calls) == calls
 
 
 # ---------------------------------------------------------------------------

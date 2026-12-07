@@ -5,8 +5,10 @@ forward. A KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
+import threading
 from typing import NamedTuple
 
 import torch
@@ -49,6 +51,112 @@ _MIN_ROW_LENGTH = _TILE + 1
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
+
+
+# Set by :func:`relative_logits` on the compact logits it returns: their rank-``d_rel`` factors, from which a kept
+# attention rebuilds them in the backward instead of keeping them (48 KiB a token at Mini's 24 heads and extent 1,024).
+_REL_FACTORS_ATTR = "_inkling2_relative_logit_factors"
+
+
+def relative_logits(relative_states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    """``relative_states`` ``[batch, q_len, heads, d_rel]`` times ``proj`` ``[d_rel, rel_extent]``: the compact
+    ``[batch, heads, q_len, rel_extent]`` logits, contiguous. FlexAttention hands their gradient back in that layout, so
+    the product's backward copies nothing (laid out ``[batch, q_len, heads, rel_extent]``, it copied 1 GiB per call at
+    4096x5 on the H200, 65 ms a step)."""
+    logits = relative_states.transpose(1, 2) @ proj
+    setattr(logits, _REL_FACTORS_ATTR, (relative_states.detach(), proj.detach()))
+    return logits
+
+
+class AttentionKeep:
+    """One checkpointed layer call's attention, computed once. Under :func:`attention_keep_scope` the call's first
+    forward keeps what the FlexAttention kernel saves for its backward (the relative logits as their factors, see
+    :func:`relative_logits`) and its output and normalizer, and the checkpoint's recompute reads them back instead of
+    running the kernel again. The recompute regenerates only the tensors the checkpoint dropped, the kernel's are not
+    among them, so it skips the kernel with every saved tensor in step."""
+
+    __slots__ = ("cursor", "recorded", "results")
+
+    def __init__(self) -> None:
+        self.results: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
+        self.cursor = 0
+        self.recorded = False
+
+    def replay(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.cursor >= len(self.results):
+            raise RuntimeError(
+                f"{INKLING2_RELATIVE_FLEX}: a checkpoint recompute ran {self.cursor + 1} attention calls where its "
+                f"first forward ran {len(self.results)}."
+            )
+        out, lse, out_grad, lse_grad = self.results[self.cursor]
+        self.cursor += 1
+        # Fresh leaves that require grad as the kernel's outputs did, so the ops after the kernel save what they saved
+        # on the first pass.
+        return out.detach().requires_grad_(out_grad), lse.detach().requires_grad_(lse_grad)
+
+    def record(self, out: torch.Tensor, lse: torch.Tensor) -> None:
+        # Detached: the outputs' graph holds the checkpoint, which holds this, so a live output would make a cycle.
+        self.results.append((out.detach(), lse.detach(), out.requires_grad, lse.requires_grad))
+
+
+_keep_state = threading.local()
+
+
+@contextlib.contextmanager
+def attention_keep_scope(keep: AttentionKeep):
+    """The attention calls inside run under ``keep``: recorded on its first pass, replayed on every later one (the
+    recompute runs on the autograd thread, so the scope is per thread)."""
+    previous = getattr(_keep_state, "keep", None)
+    _keep_state.keep = keep
+    keep.cursor = 0
+    try:
+        yield
+    finally:
+        _keep_state.keep = previous
+
+
+class _RebuiltLogits:
+    """A kept attention's relative logits, saved as their factors and rebuilt with the forward's own product."""
+
+    __slots__ = ("dtype", "factors", "offset", "size", "stride")
+
+    def __init__(self, factors, saved: torch.Tensor) -> None:
+        self.factors = factors
+        self.size, self.stride, self.offset, self.dtype = (
+            saved.size(),
+            saved.stride(),
+            saved.storage_offset(),
+            saved.dtype,
+        )
+
+    def rebuild(self) -> torch.Tensor:
+        relative_states, proj = self.factors
+        with torch.no_grad():
+            logits = relative_states.transpose(1, 2) @ proj
+        if logits.dtype != self.dtype:
+            raise RuntimeError(f"rebuilt relative logits are {logits.dtype}, the kernel saved {self.dtype}")
+        return logits.as_strided(self.size, self.stride, self.offset)
+
+
+def _keep_saved_tensors(position_bias: torch.Tensor):
+    """Saved-tensor hooks that keep the kernel's saved tensors outright, inside the checkpoint that would drop them,
+    the relative logits as their factors when :func:`relative_logits` made them."""
+    factors = getattr(position_bias, _REL_FACTORS_ATTR, None)
+    storage = position_bias.untyped_storage().data_ptr()
+
+    def pack(tensor: torch.Tensor):
+        if (
+            factors is not None
+            and tensor.dtype == position_bias.dtype
+            and tensor.untyped_storage().data_ptr() == storage
+        ):
+            return _RebuiltLogits(factors, tensor)
+        return tensor
+
+    def unpack(saved):
+        return saved.rebuild() if isinstance(saved, _RebuiltLogits) else saved
+
+    return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
 
 class _WarmupCall(NamedTuple):
@@ -196,6 +304,25 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    keep = getattr(_keep_state, "keep", None)
+    if keep is not None and keep.recorded:
+        out, lse = keep.replay()
+    else:
+        out, lse = _flex_rows(
+            query, key, value, attention_mask, scaling, sliding_window, position_bias, position_ids, keep
+        )
+        if keep is not None:
+            keep.record(out, lse)
+    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
+    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
+    return out.transpose(1, 2).contiguous(), None
+
+
+def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, position_bias, position_ids, keep):
+    """The kernel's ``(out, lse)`` ``[batch, heads, q_len, ...]`` over the batch's rows, one call when they share a
+    mask. Under a recording ``keep``, what the kernel saves is kept (see :class:`AttentionKeep`)."""
+    batch, _, length, _ = query.shape
     # No padding mask and one position row for the batch: every row's block mask is the same, so one call serves them.
     shared_mask = batch > 1 and attention_mask is None and position_ids.shape[0] == 1
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, 1 if shared_mask else batch, length)
@@ -203,21 +330,19 @@ def inkling2_relative_flex_attention(
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
-        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
-            1, 2
-        )
+        position_bias = torch.nn.functional.pad(position_bias, (0, 0, 0, padding))
     else:
         # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
+    kept = _keep_saved_tensors(position_bias) if keep is not None and records_grad else contextlib.nullcontext()
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
     outputs, normalizers = [], []
-    with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
+    with kept, torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         for row, block_mask in zip(rows, block_masks, strict=True):
             out, aux = _compiled_flex(
                 query[row],
@@ -232,12 +357,7 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
-    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
 
 
 def register_inkling2_relative_flex() -> str:
@@ -292,8 +412,8 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(batch, call.kv_heads, seq, call.head_dim),
                 None,
                 call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                # Laid out as relative_logits makes it: the compiled graph guards on the strides.
+                position_bias=zeros(batch, call.heads, seq, call.extent),
                 sinks=zeros(batch, call.heads, seq, 1),
                 position_ids=position_ids,
             )

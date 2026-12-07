@@ -111,10 +111,10 @@ def check_wave2_parity_and_cuda_graph_replay() -> None:
 
 
 def check_sac_parity() -> None:
-    """Every call under selective checkpointing, with Wave 2's kernels and compiled FlexAttention, against the same
-    model with no checkpointing. The plan holds selective checkpointing off the first forward, so the second is
-    compared. FlexAttention's backward accumulates the relative-bias gradient with atomics, so the two agree to
-    rounding rather than bit for bit."""
+    """Every call under selective checkpointing with its attention kept, with Wave 2's kernels and compiled
+    FlexAttention, against the same model with no checkpointing. The plan holds both off the first forward, so the
+    second is compared, and its recompute runs no FlexAttention forward. FlexAttention's backward accumulates the
+    relative-bias gradient with atomics, so the two agree to rounding rather than bit for bit."""
     model_ref = _make_lora_model()
     model_opt = _make_lora_model()
     model_opt.load_state_dict(model_ref.state_dict())
@@ -134,17 +134,18 @@ def check_sac_parity() -> None:
         del loss
         ref_grads = {n: p.grad.detach().clone() for n, p in model_ref.named_parameters() if p.grad is not None}
 
-    sac_calls = {"n": 0}
-    select, runner = wave1._select_gc_tiers, wave1.run_sac_checkpointed
+    sac_calls = {"n": 0, "kept": 0}
+    select, runner = wave1._select_gc_plan, wave1.run_sac_checkpointed
 
-    def every_call_selective(flags, *args, **kwargs):
-        return frozenset(), frozenset(range(len(flags)))
+    def every_call_selective_and_kept(flags, *args, **kwargs):
+        return frozenset(), frozenset(range(len(flags))), True
 
     def counting_runner(*args, **kwargs):
         sac_calls["n"] += 1
+        sac_calls["kept"] += bool(kwargs.get("keep_attention"))
         return runner(*args, **kwargs)
 
-    wave1._select_gc_tiers, wave1.run_sac_checkpointed = every_call_selective, counting_runner
+    wave1._select_gc_plan, wave1.run_sac_checkpointed = every_call_selective_and_kept, counting_runner
     try:
         with env_pinned("HALO_INKLING2_ADAPTIVE_GC", "1"), env_pinned("HALO_INKLING2_CUDA_GRAPHS", "0"):
             for _ in range(2):
@@ -156,10 +157,11 @@ def check_sac_parity() -> None:
                 loss_opt = loss.detach()
                 del loss
     finally:
-        wave1._select_gc_tiers, wave1.run_sac_checkpointed = select, runner
+        wave1._select_gc_plan, wave1.run_sac_checkpointed = select, runner
 
     expected_calls = len(wave1._build_call_schedule(model_opt.base_model.model.model))
     assert sac_calls["n"] == expected_calls, f"expected {expected_calls} selective calls, got {sac_calls['n']}"
+    assert sac_calls["kept"] == expected_calls, f"expected {expected_calls} kept attentions, got {sac_calls['kept']}"
     torch.testing.assert_close(loss_opt.float(), loss_ref.float(), rtol=1e-3, atol=1e-3)
     for name, ref_g in ref_grads.items():
         opt_p = dict(model_opt.named_parameters())[name]

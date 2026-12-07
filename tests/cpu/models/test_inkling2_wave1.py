@@ -230,9 +230,11 @@ _H200_TOTAL = int(139.8 * _GIB)
 _H200_PLAN_ALLOC = int(49.3 * _GIB)
 _H200_PEAK_ALL_SKIPPED = {1024: 67.7, 2048: 85.3}  # skip_gc=48/48, graphed: passed
 _H200_OOM_PLANS = {20480: 16, 16384: 21}  # 4096x5 and 1024x16: out of memory in step 1's forward
-# The same points at 55976fef (HF job 6b1668a6), which ran: the run's peak allocated GiB, planned at the first count of
-# uncheckpointed calls from 49.3 GiB allocated, then re-planned at the second from 50.1 after step 1.
-_H200_PARTIAL_PEAKS = {20480: (4, 3, 115.2), 16384: (6, 5, 113.6)}
+# The same points at 55976fef (HF job 6b1668a6), which ran: uncheckpointed calls on step 1, and the run's peak
+# allocated GiB.
+_H200_PARTIAL_PEAKS = {20480: (4, 115.2), 16384: (6, 113.6)}
+# 569d909b (HF job 6b17185c), every call checkpointed or selective: (selective calls, peak allocated GiB).
+_H200_SELECTIVE_PEAKS = {20480: (10, 97.9), 16384: (19, 95.6)}
 
 
 def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
@@ -252,13 +254,15 @@ def test_gc_memory_model_matches_h200_gate():
 
 
 def test_gc_memory_model_covers_h200_partial_gc_peaks():
-    """The run's peak could come from either plan, so the model covers it under both."""
-    for n_tokens, (planned, replanned, measured) in _H200_PARTIAL_PEAKS.items():
-        assert _predicted_peak_gib(n_tokens, planned) >= measured, n_tokens
-        later = wave1._checkpointed_step_gib(n_tokens, int(50.1 * _GIB)) + (
-            replanned * wave1._ACTIVATION_GIB_PER_1K_TOK_PER_CALL * n_tokens / 1024
+    """The model covers every partially checkpointed peak the H200 gates measured, by at most 5 GiB."""
+    for n_tokens, (skipped, measured) in _H200_PARTIAL_PEAKS.items():
+        predicted = _predicted_peak_gib(n_tokens, skipped)
+        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted)
+    for n_tokens, (selective, measured) in _H200_SELECTIVE_PEAKS.items():
+        predicted = _predicted_peak_gib(n_tokens, 0) + (
+            selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL * n_tokens / 1024
         )
-        assert later >= measured, (n_tokens, later)
+        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted)
 
 
 def test_plan_reads_allocated_memory_once_per_geometry(monkeypatch):
@@ -279,7 +283,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 36, 8192: 15, 16384: 4, 20480: 2, 32768: 0}
+    expected = {1024: 48, 2048: 48, 4096: 44, 8192: 19, 16384: 7, 20480: 4, 32768: 1}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens
@@ -292,7 +296,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     for n_tokens, skipped in _H200_OOM_PLANS.items():
         assert expected[n_tokens] < skipped
 
-    # 80 GiB card with 50 GiB allocated & 28 GiB safety margin -> 0 bypassed at 16k/20k (zero OOM risk).
+    # 80 GiB card with 50 GiB allocated & the default safety margin -> 0 bypassed at 16k/20k (zero OOM risk).
     chosen_80g = wave1._select_skip_gc_calls(schedule, 16384, 80 * _GIB, 50 * _GIB)
     assert len(chosen_80g) == 0
 
