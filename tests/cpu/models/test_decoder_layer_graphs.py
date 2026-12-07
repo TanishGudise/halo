@@ -6,6 +6,7 @@ layer captures once per geometry; and every refusal runs the eager forward. The 
 (``tests/gpu/models/test_qwen3_layer_graphs.py``)."""
 
 import copy
+import warnings
 
 import pytest
 import torch
@@ -84,6 +85,7 @@ def _train(model: nn.Module, steps: int, seq: int = _SEQ) -> tuple[list[float], 
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         losses.append(loss.item())
+        del loss
     return losses, [p.detach().clone() for p in model.parameters()]
 
 
@@ -163,6 +165,32 @@ def test_a_failed_capture_keeps_the_layer_eager_and_training_on(monkeypatch, fak
     assert _train(bound, steps)[0] == _train(eager, steps)[0]
     assert graphs.captured_layers(bound) == 0
     assert all(reason.startswith("capture failed: RuntimeError") for reason in graphs.refusals(bound))
+
+
+def test_a_capture_failing_after_a_stale_accumulate_grad_says_what_to_drop(monkeypatch, fake_capture):
+    """The 1x H200 gate on 76ed6da4: torch warned that an AccumulateGrad node from an earlier step was alive (the GPU
+    test kept its loss), then the capture failed. The refusal names that cause."""
+
+    def capture(module, samples, **kwargs):
+        warnings.warn(
+            "The AccumulateGrad node's stream does not match the stream of the node that produced it", stacklevel=2
+        )
+        raise RuntimeError("operation failed due to a previous error during capture")
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    bound = _model()
+    graphs.install_layer_graphs(bound, bound.config)
+    _train(bound, graphs.WARMUP_CALLS + 1)
+    reasons = graphs.refusals(bound)
+    assert reasons and all("AccumulateGrad node made before the capture was alive" in r for r in reasons)
+
+
+def test_each_capture_collects_cycles_first(monkeypatch, fake_capture):
+    """A graph a reference cycle holds outlives the caller's dels; the manager collects it before capturing."""
+    collected = []
+    monkeypatch.setattr(graphs.gc, "collect", lambda *a: collected.append(len(fake_capture.calls)) or 0)
+    _captures_after_warmup(_model(), fake_capture, steps=graphs.WARMUP_CALLS + 1)
+    assert collected == list(range(_LAYERS))
 
 
 def _captures_after_warmup(model: nn.Module, fake_capture, *, steps: int = graphs.WARMUP_CALLS + 2) -> int:

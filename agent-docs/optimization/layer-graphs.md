@@ -19,7 +19,7 @@ A call runs its eager forward when the graph could not repeat it:
 - a hook on a module inside the layer, or a global module hook (a hook on the layer itself still runs, around the graph);
 - a positional argument, or a keyword argument that is neither a tensor, a tuple of tensors nor a plain scalar.
 
-A layer whose parameters moved since its capture, whose capture failed, or that has seen more than eight input geometries (`MAX_GEOMETRIES`: each captured one holds its own memory, and a scalar argument that changes every call would never capture) runs eager for the rest of the run. Every reason is logged once at INFO, so a run whose layers never capture says why. `HALO_LAYER_GRAPHS=0` leaves every layer eager.
+A layer whose parameters moved since its capture, whose capture failed, or that has seen more than eight input geometries (`MAX_GEOMETRIES`: each captured one holds its own memory, and a scalar argument that changes every call would never capture) runs eager for the rest of the run. Every reason is logged once at INFO, so a run whose layers never capture says why. A capture needs every earlier step's autograd graph gone: a loss the caller keeps into the next step holds each parameter's AccumulateGrad node, made on the default stream, so the backward capture accumulates outside its stream and is invalidated (the 1x H200 gate on 76ed6da4 hit this at 1,024 tokens in the GPU test, not in the trainer, which keeps only `loss.detach()`). The manager runs `gc.collect()` before each capture for graphs a reference cycle holds, and a capture that fails after torch's stale-node warning says to drop the loss. `HALO_LAYER_GRAPHS=0` leaves every layer eager.
 
 ## Tests
 

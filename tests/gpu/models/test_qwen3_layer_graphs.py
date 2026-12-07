@@ -66,6 +66,9 @@ def _train(base: Qwen3ForCausalLM, seq: int, graphed: bool) -> dict:
         torch.cuda.synchronize()
         times.append((time.perf_counter() - start) * 1e3)
         losses.append(loss.item())
+        # HF's Trainer keeps only loss.detach(). A loss held into the next step keeps its graph, and every parameter's
+        # AccumulateGrad node made on the default stream, alive through the capture (the 1x H200 gate on 76ed6da4).
+        del loss
     return {
         "losses": losses,
         "weights": [p.detach().float().clone() for p in model.parameters()],

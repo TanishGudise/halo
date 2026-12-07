@@ -6,8 +6,10 @@ eager call. Why, and when a call stays eager: agent-docs/optimization/layer-grap
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import types
+import warnings
 from collections.abc import Callable, Sequence
 
 import torch
@@ -35,6 +37,8 @@ _STATE_ATTR = "_halo_layer_graphs"
 _SCALARS = (bool, int, float, str, type(None))
 # Keyword arguments a replay would ignore: a cache the layer writes, or a request to build one.
 _CACHE_KWARGS = ("cache", "past_key_values", "past_key_value")
+# torch's warning that a gradient accumulated onto a stream outside the capture: a graph from an earlier step is alive.
+_STALE_NODE = "AccumulateGrad node's stream"
 _logged: set[str] = set()
 
 
@@ -261,18 +265,31 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
             state.refused = f"the layer returns {type(out).__name__}, not a tensor"
             _log_once(f"output:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
         return out
+    # A graph a reference cycle holds (an autograd Function keeping a tensor on its ctx) would keep its parameters'
+    # AccumulateGrad nodes alive into the capture; a loss the caller keeps does too, and only the caller can drop it.
+    gc.collect()
+    caught: list[warnings.WarningMessage] = []
     try:
-        with _autocast_cache_off():
-            graphed = torch.cuda.make_graphed_callables(
-                _Layer(self, spec),
-                tuple(_sample(t) for t in inputs),
-                num_warmup_iters=CAPTURE_WARMUP_ITERS,
-                allow_unused_input=True,
-            )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with _autocast_cache_off():
+                graphed = torch.cuda.make_graphed_callables(
+                    _Layer(self, spec),
+                    tuple(_sample(t) for t in inputs),
+                    num_warmup_iters=CAPTURE_WARMUP_ITERS,
+                    allow_unused_input=True,
+                )
     except Exception as error:  # noqa: BLE001 - any capture failure keeps the layer eager
         state.refused = f"capture failed: {type(error).__name__}: {error}"
+        if any(_STALE_NODE in str(w.message) for w in caught):
+            state.refused += (
+                "; an AccumulateGrad node made before the capture was alive (a loss or autograd graph kept from an "
+                "earlier step): drop it before the next forward"
+            )
         _log_once(f"capture:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
         return eager(self, hidden_states, **kwargs)
+    for warning in caught:
+        warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
     state.graphed[key] = (graphed, _identity(self))
     _log_once(f"captured:{key}", f"Layer graphs: capturing each {type(self).__name__} at {tuple(hidden_states.shape)}")
     return graphed(*inputs)
