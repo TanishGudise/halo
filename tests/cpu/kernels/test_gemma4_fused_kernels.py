@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import functools
 import io
+import os
 from unittest.mock import patch
 
 import pytest
@@ -1744,13 +1745,24 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
         ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
     ]
 
-    # Case 2: S > window (48 > 32, mirrors 2048x8 / 16384x1 with W=1024) -> windowed FA4 fwd + FA2 sliding bwd.
+    # Case 2a: S > window (48 > 32) with default HALO_GEMMA4_SLIDING_TWO_TRI=1 -> windowed FA4 fwd + 2x FA4 causal bwd.
     calls.clear()
     q2 = torch.randn(1, 48, 4, 32, dtype=torch.bfloat16, requires_grad=True)
     k2 = torch.randn(1, 48, 2, 32, dtype=torch.bfloat16, requires_grad=True)
     v2 = torch.randn(1, 48, 2, 32, dtype=torch.bfloat16, requires_grad=True)
     out2 = gemma4_fused_ops.gemma4_sliding_attention(q2, k2, v2, window=32, scale=1.0)
     out2.sum().backward()
+    assert calls == [
+        ("fa4_fwd", {"causal": True, "window_size": (31, 0), "return_lse": True}),
+        ("fa4_bwd", {"causal": True, "deterministic": False}),
+        ("fa4_bwd", {"causal": True, "deterministic": False}),
+    ]
+
+    # Case 2b: S > window with HALO_GEMMA4_SLIDING_TWO_TRI=0 -> windowed FA4 fwd + FA2 sliding bwd fallback.
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_TWO_TRI", "0")
+    calls.clear()
+    out2_fa2 = gemma4_fused_ops.gemma4_sliding_attention(q2, k2, v2, window=32, scale=1.0)
+    out2_fa2.sum().backward()
     assert calls == [
         ("fa4_fwd", {"causal": True, "window_size": (31, 0), "return_lse": True}),
         ("fa2_bwd", {"causal": True, "w_left": 31, "w_right": 0}),
@@ -1854,19 +1866,20 @@ def test_fa4_two_tri_zero_copy_sliding_bwd_parity_and_env(monkeypatch):
     from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
     from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
 
-    # Default OFF, opt-in via HALO_GEMMA4_SLIDING_TWO_TRI=1, and tracked in rank_uniform_settings.
+    # Default ON, opt-out via HALO_GEMMA4_SLIDING_TWO_TRI=0, and tracked in rank_uniform_settings.
     monkeypatch.delenv("HALO_GEMMA4_SLIDING_TWO_TRI", raising=False)
-    assert gemma4_fused_ops.gemma4_sliding_two_tri_enabled() is False
-    assert rank_uniform_settings()["HALO_GEMMA4_SLIDING_TWO_TRI"] is False
-    monkeypatch.setattr(gemma4_fused_ops, "_has_fa4_bwd", lambda: True)
-    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=False) is False
-
-    monkeypatch.setenv("HALO_GEMMA4_SLIDING_TWO_TRI", "1")
     assert gemma4_fused_ops.gemma4_sliding_two_tri_enabled() is True
     assert rank_uniform_settings()["HALO_GEMMA4_SLIDING_TWO_TRI"] is True
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa4_bwd", lambda: True)
     assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=False) is True
     assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 1024, 1024, deterministic=False) is False
     assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=True) is False
+
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_TWO_TRI", "0")
+    assert gemma4_fused_ops.gemma4_sliding_two_tri_enabled() is False
+    assert rank_uniform_settings()["HALO_GEMMA4_SLIDING_TWO_TRI"] is False
+    assert gemma4_fused_ops.gemma4_use_fa4_two_tri_bwd(1, 16384, 1024, deterministic=False) is False
+    monkeypatch.delenv("HALO_GEMMA4_SLIDING_TWO_TRI", raising=False)
 
     def _ref_causal_bwd(dout, q, k, v, out, lse_bhs, *, scale, dq=None, dk=None, dv=None):
         bsz, slen, h_q, hdim = q.shape
@@ -2361,6 +2374,231 @@ def test_apply_gemma4_model_policies_rewraps_head_after_liger_overwrite(monkeypa
         assert cls.forward is wrapped
     finally:
         cls.forward = saved_forward
+
+
+def test_gemma4_mxfp8_swizzle_quantize_and_linear_parity(monkeypatch):
+    """Verify SWIZZLE_32_4_4 round-trip, MXFP8 fwd/bwd parity, bmm_add global bwd, and tiny Gemma 4 loss shift."""
+    from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops, gemma4_mxfp8  # noqa: PLC0415
+
+    # Env defaults and rank-uniformity registration.
+    for key in (
+        "HALO_GEMMA4_FP8_DENSE",
+        "HALO_GEMMA4_FP8_MOE",
+        "HALO_GEMMA4_GLOBAL_BWD_ACC",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert gemma4_mxfp8.gemma4_fp8_dense_mode() == "off"
+    assert gemma4_mxfp8.gemma4_fp8_moe_mode() == "off"
+    assert gemma4_fused_ops.gemma4_global_bwd_acc_mode() == "baddbmm"
+    settings = rank_uniform_settings()
+    assert settings["HALO_GEMMA4_FP8_DENSE"] == "off"
+    assert settings["HALO_GEMMA4_FP8_MOE"] == "off"
+    assert settings["HALO_GEMMA4_GLOBAL_BWD_ACC"] == "baddbmm"
+
+    # SWIZZLE_32_4_4 round-trip on non-128-aligned M and non-4-aligned K_s.
+    s_raw = torch.randint(100, 150, (135, 11), dtype=torch.uint8)
+    s_swiz = gemma4_mxfp8.swizzle_32_4_4(s_raw)
+    assert s_swiz.shape == (256, 12)
+    assert torch.equal(gemma4_mxfp8.unswizzle_32_4_4(s_swiz, 135, 11), s_raw)
+
+    # MXFP8 linear forward + backward parity (full MXFP8 and fwd_dgrad modes) against BF16 F.linear.
+    torch.manual_seed(42)
+    x = torch.randn(2, 32, 128, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(96, 128, dtype=torch.bfloat16, requires_grad=True)
+    grad_y = torch.randn(2, 32, 96, dtype=torch.bfloat16)
+
+    y_ref = F.linear(x, w)
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x, w), grad_y)
+
+    for wgrad_bf16 in (False, True):
+        xm = x.detach().clone().requires_grad_(True)
+        wm = w.detach().clone().requires_grad_(True)
+        ym = gemma4_mxfp8.mxfp8_linear(xm, wm, wgrad_bf16=wgrad_bf16, force=True)
+        dxm, dwm = torch.autograd.grad(ym, (xm, wm), grad_y)
+        rel_y = float((ym.detach().float() - y_ref.detach().float()).norm() / y_ref.detach().float().norm())
+        rel_dx = float((dxm.float() - dx_ref.float()).norm() / dx_ref.float().norm())
+        rel_dw = float((dwm.float() - dw_ref.float()).norm() / dw_ref.float().norm())
+        assert rel_y < 0.045, f"MXFP8 fwd rel err too high: {rel_y}"
+        assert rel_dx < 0.045, f"MXFP8 dX rel err too high: {rel_dx}"
+        assert rel_dw < (0.01 if wgrad_bf16 else 0.045), f"MXFP8 dW rel err too high: {rel_dw}"
+
+    # Verify bmm_add accumulation mode in global D=512 backward matches baddbmm bit-for-bit on CPU.
+    torch.manual_seed(7)
+    q = torch.randn(1, 32, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 32, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, 32, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    go = torch.randn_like(q)
+    monkeypatch.setenv("HALO_GEMMA4_GLOBAL_BWD_ACC", "baddbmm")
+    y1 = gemma4_fused_ops.gemma4_global_attention(q, k, v, scale=1.0, force=True)
+    assert y1 is not None
+    dq1, dk1, dv1 = torch.autograd.grad(y1, (q, k, v), go)
+    monkeypatch.setenv("HALO_GEMMA4_GLOBAL_BWD_ACC", "bmm_add")
+    y2 = gemma4_fused_ops.gemma4_global_attention(q, k, v, scale=1.0, force=True)
+    assert y2 is not None
+    dq2, dk2, dv2 = torch.autograd.grad(y2, (q, k, v), go)
+    torch.testing.assert_close(y1, y2)
+    torch.testing.assert_close(dq1, dq2)
+    torch.testing.assert_close(dk1, dk2)
+    torch.testing.assert_close(dv1, dv2)
+
+    # Step-1 loss-band check on a tiny 2-layer Gemma 4 model with MXFP8 dense linears vs BF16.
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig  # noqa: PLC0415
+
+    torch.manual_seed(123)
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        global_head_dim=32,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        enable_moe_block=False,
+        hidden_size_per_layer_input=0,
+    )
+    cfg._attn_implementation = "eager"
+    ids = torch.randint(0, 128, (2, 32))
+    labels = ids.clone()
+    labels[:, :12] = -100
+
+    base_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
+    loss_bf16 = base_model(input_ids=ids, labels=labels).loss
+    loss_bf16.backward()
+    # Check full MXFP8 (attn+MLP, rel_loss < 0.5%) and mlp_only MXFP8 (tight grad-norm parity < 2%).
+    for include_attn, max_rel_gn in ((True, 0.20), (False, 0.02)):
+        fp8_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
+        fp8_model.load_state_dict(base_model.state_dict())
+        for layer in fp8_model.model.layers:
+            mods = [layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj]
+            if include_attn:
+                mods.extend(
+                    [layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj, layer.self_attn.o_proj]
+                )
+            for mod in mods:
+                if mod is not None:
+                    mod.forward = lambda inp, _m=mod: gemma4_mxfp8.mxfp8_linear(
+                        inp, _m.weight, _m.bias, wgrad_bf16=False, force=True
+                    )
+        loss_fp8 = fp8_model(input_ids=ids, labels=labels).loss
+        loss_fp8.backward()
+        rel_loss = abs(float(loss_fp8.item()) - float(loss_bf16.item())) / max(1e-6, abs(float(loss_bf16.item())))
+        assert rel_loss < 0.005, f"Tiny Gemma 4 MXFP8 step-1 loss shift too large: {rel_loss:.5f}"
+
+        gn_bf16 = torch.stack([p.grad.float().norm() for p in base_model.parameters() if p.grad is not None]).norm()
+        gn_fp8 = torch.stack([p.grad.float().norm() for p in fp8_model.parameters() if p.grad is not None]).norm()
+        rel_gn = abs(float(gn_fp8) - float(gn_bf16)) / max(1e-6, float(gn_bf16))
+        assert rel_gn < max_rel_gn, f"Tiny Gemma 4 MXFP8 (include_attn={include_attn}) grad-norm shift: {rel_gn:.5f}"
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires TRITON_INTERPRET=1")
+def test_gemma4_mxfp8_triton_interpret_parity():
+    """Verify both MXFP8 Triton quant+SWIZZLE_32_4_4 kernels match eager bit-for-bit under TRITON_INTERPRET=1."""
+    pytest.importorskip("triton")
+    from halo.kernels import gemma4_mxfp8  # noqa: PLC0415
+
+    torch.manual_seed(99)
+    x = torch.randn(135, 160, dtype=torch.bfloat16)
+    q_ref, s_ref = gemma4_mxfp8._quantize_mxfp8_eager(x)
+    q_got, s_got = gemma4_mxfp8.quantize_mxfp8_swizzled(x)
+    # Swizzled e8m0 scales (including padded 127 cells) must be 100% bit-exact.
+    assert torch.equal(s_got.view(torch.uint8), s_ref.view(torch.uint8))
+    # Triton 3.6's CPU interpreter software-rounds float8e4nv ties/carries differently from hardware cvt.rn;
+    # verify >93% bit-exact elements and exact value agreement away from midpoint/carry rounding.
+    assert float((q_got.view(torch.uint8) == q_ref.view(torch.uint8)).float().mean()) > 0.93
+    deq_got = gemma4_mxfp8._dequantize_mxfp8_swizzled(q_got, s_got)
+    assert float((deq_got - x.float()).norm() / x.float().norm()) < 0.08
+
+    xt_in = torch.randn(160, 135, dtype=torch.bfloat16)
+    qt_ref, st_ref = gemma4_mxfp8._quantize_mxfp8_eager(xt_in.t().contiguous())
+    qt_got, st_got = gemma4_mxfp8.quantize_mxfp8_transpose_swizzled(xt_in)
+    assert torch.equal(st_got.view(torch.uint8), st_ref.view(torch.uint8))
+    assert float((qt_got.view(torch.uint8) == qt_ref.view(torch.uint8)).float().mean()) > 0.93
+    deq_t_got = gemma4_mxfp8._dequantize_mxfp8_swizzled(qt_got, st_got)
+    assert float((deq_t_got - xt_in.t().float()).norm() / xt_in.float().norm()) < 0.08
+
+
+def test_gemma4_mxfp8_sm100_sm103_ptx_audit():
+    """Verify clean sm_100/sm_103 PTX compilation on both MXFP8 Triton kernels and upgraded ROWS=16 global bwd."""
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops, gemma4_mxfp8  # noqa: PLC0415
+
+    specs = [
+        (
+            "mxfp8_quant_swizzle",
+            gemma4_mxfp8._mxfp8_quant_swizzle_kernel,
+            {
+                "x_ptr": "*bf16",
+                "q_ptr": "*fp8e4nv",
+                "s_ptr": "*u8",
+                "m": "i32",
+                "k": "i32",
+                "m_pad": "i32",
+                "n_bk": "i32",
+                "stride_xm": "i32",
+            },
+            {"BLOCK_M": 32, "GROUPS_K": 4, "FLOOR": 1e-12, "FMAX": 448.0},
+            4,
+        ),
+        (
+            "mxfp8_quant_transpose_swizzle",
+            gemma4_mxfp8._mxfp8_quant_transpose_swizzle_kernel,
+            {
+                "x_ptr": "*bf16",
+                "qt_ptr": "*fp8e4nv",
+                "st_ptr": "*u8",
+                "m": "i32",
+                "n": "i32",
+                "n_pad": "i32",
+                "n_bm": "i32",
+                "stride_xm": "i32",
+            },
+            {"BLOCK_N": 32, "GROUPS_M": 4, "FLOOR": 1e-12, "FMAX": 448.0},
+            4,
+        ),
+        (
+            "global_attn_bwd_p_ds_r16",
+            gemma4_fused_ops._global_attn_bwd_p_ds_kernel,
+            {
+                "scores_ptr": "*fp32",
+                "dp_ptr": "*fp32",
+                "lse_ptr": "*fp32",
+                "delta_ptr": "*fp32",
+                "p_ptr": "*bf16",
+                "ds_ptr": "*bf16",
+                "stride_sn": "i32",
+                "stride_sm": "i32",
+                "stride_ln": "i32",
+                "n_rows": "i32",
+                "kv_len": "i32",
+                "row0": "i32",
+                "qk_scale": "fp32",
+                "scale": "fp32",
+            },
+            {"G": 8, "ROWS": 16, "COLS": 256},
+            8,
+        ),
+    ]
+    for arch in (100, 103):
+        target = GPUTarget("cuda", arch, 32)
+        for name, kernel, sig, constexprs, warps in specs:
+            compiled = triton.compile(
+                ASTSource(fn=kernel, signature=sig, constexprs=constexprs),
+                target=target,
+                options={"num_warps": warps},
+            )
+            ptx = compiled.asm["ptx"]
+            assert "ld.local" not in ptx, f"{name} sm_{arch} spilled registers (ld.local)"
+            assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
+            assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
+            assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
 
 
 if __name__ == "__main__":

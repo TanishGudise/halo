@@ -28,11 +28,19 @@ from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels.gemma4_fused_ops import (
     GEMMA4_GLOBAL_BACKEND_ENV,
+    GEMMA4_GLOBAL_BWD_ACC_ENV,
     GEMMA4_SLIDING_BACKEND_ENV,
     GEMMA4_SLIDING_TWO_TRI_ENV,
     gemma4_global_backend,
+    gemma4_global_bwd_acc_mode,
     gemma4_sliding_backend,
     gemma4_sliding_two_tri_enabled,
+)
+from halo.kernels.gemma4_mxfp8 import (
+    GEMMA4_FP8_DENSE_ENV,
+    GEMMA4_FP8_MOE_ENV,
+    gemma4_fp8_dense_mode,
+    gemma4_fp8_moe_mode,
 )
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
@@ -75,6 +83,9 @@ def rank_uniform_settings() -> dict[str, object]:
         GEMMA4_SLIDING_BACKEND_ENV: gemma4_sliding_backend(),
         GEMMA4_SLIDING_TWO_TRI_ENV: gemma4_sliding_two_tri_enabled(),
         GEMMA4_GLOBAL_BACKEND_ENV: gemma4_global_backend(),
+        GEMMA4_GLOBAL_BWD_ACC_ENV: gemma4_global_bwd_acc_mode(),
+        GEMMA4_FP8_DENSE_ENV: gemma4_fp8_dense_mode(),
+        GEMMA4_FP8_MOE_ENV: gemma4_fp8_moe_mode(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),

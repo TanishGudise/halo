@@ -14,7 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import env_flag, env_str
-from halo.kernels.fp32_matmul import bmm_fp32
+from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, wide_dtype
+from halo.kernels.gemma4_mxfp8 import gemma4_fp8_dense_mode, mxfp8_linear
 
 try:
     import triton
@@ -35,6 +36,7 @@ GEMMA4_SLIDING_TWO_TRI_ENV = "HALO_GEMMA4_SLIDING_TWO_TRI"
 GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
 GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "stock")
 _GEMMA4_GLOBAL_DEFAULT = "block_mm"
+GEMMA4_GLOBAL_BWD_ACC_ENV = "HALO_GEMMA4_GLOBAL_BWD_ACC"
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
 _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
@@ -45,7 +47,7 @@ _GLOBAL_BLOCK_SCORE_BUDGET_BYTES = 1 << 30
 _GLOBAL_SAVED_BYTES_PER_SCORE = 6
 _GLOBAL_SOFTMAX_ROWS = 8
 _GLOBAL_SOFTMAX_BLOCK_K = 512
-_GLOBAL_BWD_ROWS = 8
+_GLOBAL_BWD_ROWS = 16
 _GLOBAL_BWD_BLOCK_K = 256
 _GLOBAL_DELTA_ROWS = 4
 _GLOBAL_DELTA_BLOCK_D = 128
@@ -220,6 +222,10 @@ class _FusedGateUpLinear(torch.autograd.Function):
 
 
 def fused_gate_up_linear(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
+    fp8_mode = gemma4_fp8_dense_mode()
+    if fp8_mode != "off":
+        w_cat = torch.cat((w_gate, w_up), dim=0)
+        return mxfp8_linear(x, w_cat, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return _FusedGateUpLinear.apply(x, w_gate, w_up)
 
 
@@ -261,6 +267,9 @@ def fused_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` via one fused gate+up GEMM, packed tanh-GeGLU, and ``down_proj``."""
     gate_up = fused_gate_up_linear(x, mlp.gate_proj.weight, mlp.up_proj.weight)
     activated = _packed_gelu_tanh(gate_up)
+    fp8_mode = gemma4_fp8_dense_mode()
+    if fp8_mode != "off":
+        return mxfp8_linear(activated, mlp.down_proj.weight, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return F.linear(activated, mlp.down_proj.weight)
 
 
@@ -462,6 +471,10 @@ def fused_qkv_linear(
     w_k: torch.Tensor,
     w_v: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    fp8_mode = gemma4_fp8_dense_mode()
+    if fp8_mode not in ("off", "mlp_only"):
+        w_cat = torch.cat((w_q, w_k), dim=0) if w_v is None else torch.cat((w_q, w_k, w_v), dim=0)
+        return mxfp8_linear(x, w_cat, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return _FusedQKVLinear.apply(x, w_q, w_k, w_v)
 
 
@@ -1198,8 +1211,19 @@ def _use_triton(tensor: torch.Tensor) -> bool:
 
 
 def gemma4_sliding_two_tri_enabled() -> bool:
-    """Opt-in zero-copy diagonal + fused-cross FA4 two-triangle sliding backward (default off until B300 check)."""
-    return env_flag(GEMMA4_SLIDING_TWO_TRI_ENV, False)
+    """Zero-copy diagonal + fused-cross FA4 two-triangle sliding backward (default on; set 0 for FA2 fallback)."""
+    return env_flag(GEMMA4_SLIDING_TWO_TRI_ENV, True)
+
+
+def gemma4_global_bwd_acc_mode() -> str:
+    """Global ``D=512`` backward ``dK``/``dV`` accumulation mode: ``baddbmm`` (default) or ``bmm_add``."""
+    raw = (env_str(GEMMA4_GLOBAL_BWD_ACC_ENV) or "baddbmm").strip().lower()
+    if raw in ("", "baddbmm"):
+        return "baddbmm"
+    if raw == "bmm_add":
+        return "bmm_add"
+    logger.warning(f"Ignoring invalid {GEMMA4_GLOBAL_BWD_ACC_ENV}={raw!r}; using 'baddbmm'.")
+    return "baddbmm"
 
 
 def gemma4_use_fa4_causal_bwd(batch: int, seq: int, window: int, deterministic: bool = False) -> bool:
@@ -2006,22 +2030,45 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         dv_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_v else None
         qk_scale = scale * _LOG2_E
         stride_ln = seq * group
+        cuda_half = gemm_dtype(q_bk) != torch.float32
+        wide = wide_dtype(q_bk.dtype)
+        use_bmm_add = gemma4_global_bwd_acc_mode() == "bmm_add"
+        acc_buf = (
+            torch.empty((bk, seq, head_dim), device=q_bk.device, dtype=wide)
+            if (use_bmm_add and (dk_f32 is not None or dv_f32 is not None))
+            else None
+        )
+
+        # Pre-allocate flat reusable scratch buffers sized to the largest chunk so the loop triggers zero
+        # caching-allocator churn (same peak VRAM as the final q1 == seq chunk).
+        max_chunk_elems = bk * min(bq, seq) * group * seq
+        scores_buf = torch.empty((max_chunk_elems,), device=q_bk.device, dtype=wide) if cuda_half else None
+        dp_buf = torch.empty((max_chunk_elems,), device=q_bk.device, dtype=wide) if cuda_half else None
+        p_buf = torch.empty((max_chunk_elems,), device=q_bk.device, dtype=q_bk.dtype) if use_triton else None
+        ds_buf = torch.empty((max_chunk_elems,), device=q_bk.device, dtype=q_bk.dtype) if use_triton else None
 
         for q0 in range(0, seq, bq):
             q1 = min(q0 + bq, seq)
             ql = q1 - q0
             n_rows = ql * group
+            chunk_elems = bk * n_rows * q1
             q_c = q_bk[:, q0:q1].view(bk, n_rows, head_dim)
             do_c = do_bk[:, q0:q1].view(bk, n_rows, head_dim)
             k_s = k_bk[:, :q1, :]
             v_s = v_bk[:, :q1, :]
 
-            scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
-            dp = bmm_fp32(do_c, v_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+            if scores_buf is not None and dp_buf is not None:
+                scores = scores_buf[:chunk_elems].view(bk, n_rows, q1)
+                dp = dp_buf[:chunk_elems].view(bk, n_rows, q1)
+                torch.bmm(q_c, k_s.transpose(1, 2), out_dtype=wide, out=scores)
+                torch.bmm(do_c, v_s.transpose(1, 2), out_dtype=wide, out=dp)
+            else:
+                scores = bmm_fp32(q_c, k_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
+                dp = bmm_fp32(do_c, v_s.transpose(1, 2))  # [BK, ql*G, q1] fp32
 
-            if use_triton:
-                p_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
-                ds_bf16 = torch.empty(scores.shape, device=q_bk.device, dtype=q_bk.dtype)
+            if use_triton and p_buf is not None and ds_buf is not None:
+                p_bf16 = p_buf[:chunk_elems].view(bk, n_rows, q1)
+                ds_bf16 = ds_buf[:chunk_elems].view(bk, n_rows, q1)
                 _global_attn_bwd_p_ds_kernel[
                     (triton.cdiv(n_rows, _GLOBAL_BWD_ROWS), triton.cdiv(q1, _GLOBAL_BWD_BLOCK_K), bk)
                 ](
@@ -2042,7 +2089,7 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
                     G=group,
                     ROWS=_GLOBAL_BWD_ROWS,
                     COLS=_GLOBAL_BWD_BLOCK_K,
-                    num_warps=4,
+                    num_warps=8,
                 )
             else:
                 s4 = scores.view(bk, ql, group, q1)
@@ -2054,16 +2101,35 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
                 ds4 = p4 * (dp4 - delta[:, q0:q1, :].unsqueeze(-1)) * scale
                 p_bf16 = p4.to(q_bk.dtype).view(bk, n_rows, q1)
                 ds_bf16 = ds4.to(q_bk.dtype).view(bk, n_rows, q1)
-            del scores, dp
 
             if dv_f32 is not None:
-                bmm_fp32(p_bf16.transpose(1, 2), do_c, out=dv_f32[:, :q1, :])
-            del p_bf16
+                if acc_buf is not None:
+                    dv_chunk = acc_buf[:, :q1, :]
+                    if cuda_half:
+                        torch.bmm(p_bf16.transpose(1, 2), do_c, out_dtype=wide, out=dv_chunk)
+                    else:
+                        dv_chunk.copy_(bmm_fp32(p_bf16.transpose(1, 2), do_c))
+                    dv_f32[:, :q1, :].add_(dv_chunk)
+                elif q0 == 0 and cuda_half:
+                    torch.bmm(p_bf16.transpose(1, 2), do_c, out_dtype=wide, out=dv_f32[:, :q1, :])
+                else:
+                    bmm_fp32(p_bf16.transpose(1, 2), do_c, out=dv_f32[:, :q1, :])
             if dq_bk is not None:
                 torch.bmm(ds_bf16, k_s, out=dq_bk[:, q0:q1].view(bk, n_rows, head_dim))
             if dk_f32 is not None:
-                bmm_fp32(ds_bf16.transpose(1, 2), q_c, out=dk_f32[:, :q1, :])
-            del ds_bf16
+                if acc_buf is not None:
+                    dk_chunk = acc_buf[:, :q1, :]
+                    if cuda_half:
+                        torch.bmm(ds_bf16.transpose(1, 2), q_c, out_dtype=wide, out=dk_chunk)
+                    else:
+                        dk_chunk.copy_(bmm_fp32(ds_bf16.transpose(1, 2), q_c))
+                    dk_f32[:, :q1, :].add_(dk_chunk)
+                elif q0 == 0 and cuda_half:
+                    torch.bmm(ds_bf16.transpose(1, 2), q_c, out_dtype=wide, out=dk_f32[:, :q1, :])
+                else:
+                    bmm_fp32(ds_bf16.transpose(1, 2), q_c, out=dk_f32[:, :q1, :])
+
+        del scores_buf, dp_buf, p_buf, ds_buf, acc_buf
 
         dq = (
             dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)

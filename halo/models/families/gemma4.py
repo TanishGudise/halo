@@ -27,6 +27,7 @@ from halo.kernels.gemma4_fused_ops import (
     join_fused_mlp_fwd_from_side,
     start_fused_mlp_fwd_on_side,
 )
+from halo.kernels.gemma4_mxfp8 import gemma4_fp8_dense_mode, maybe_gemma4_mxfp8_linear
 from halo.kernels.gemma4_norms import (
     fused_post_attn_add_tri_norm,
     fused_post_ffn_dual_norm_residual,
@@ -305,6 +306,15 @@ def _can_use_fused_qkv(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
     return not (v_proj is not None and v_proj.weight.shape[0] != k_proj.weight.shape[0])
 
 
+def _run_unfused_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run unfused dense MLP, routing gate/up/down through MXFP8 when ``HALO_GEMMA4_FP8_DENSE`` is enabled."""
+    if gemma4_fp8_dense_mode() == "off" or _has_hooks(mlp):
+        return mlp(x)
+    gate = maybe_gemma4_mxfp8_linear(mlp.gate_proj, x)
+    up = maybe_gemma4_mxfp8_linear(mlp.up_proj, x)
+    return maybe_gemma4_mxfp8_linear(mlp.down_proj, mlp.act_fn(gate) * up)
+
+
 def _segment_a(
     layer: nn.Module,
     hidden_states: torch.Tensor,
@@ -340,7 +350,11 @@ def _segment_a(
         float(router.scalar_root_size),
         float(layer.post_attention_layernorm.eps),
     )
-    mlp_out = fused_gemma4_mlp(layer.mlp, h_mlp) if _can_use_fused_mlp(layer.mlp, h_mlp) else layer.mlp(h_mlp)
+    mlp_out = (
+        fused_gemma4_mlp(layer.mlp, h_mlp)
+        if _can_use_fused_mlp(layer.mlp, h_mlp)
+        else _run_unfused_mlp(layer.mlp, h_mlp)
+    )
     # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
     expert_scores = router.proj(h_router_flat)
     top_k_weights, top_k_index = fused_gemma4_router_gate(
@@ -504,7 +518,7 @@ def _decoder_layer_forward(upstream):
                 experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
                 mlp_out = exit_mlp_overlap_stream(mlp_out_side, side)
             else:
-                mlp_out = fused_gemma4_mlp(self.mlp, h_mlp) if use_fused_mlp else self.mlp(h_mlp)
+                mlp_out = fused_gemma4_mlp(self.mlp, h_mlp) if use_fused_mlp else _run_unfused_mlp(self.mlp, h_mlp)
                 # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
                 expert_scores = router.proj(h_router_flat)
                 top_k_weights, top_k_index = fused_gemma4_router_gate(
@@ -711,7 +725,8 @@ def _attention_forward(upstream):
         use_fused_qkv = _can_use_fused_qkv(self, hidden_states)
         use_fast_sliding = _can_use_fast_sliding_attn(self, hidden_states, attention_mask, cache, kwargs)
         use_fast_global = _can_use_fast_global_attn(self, hidden_states, attention_mask, cache, kwargs)
-        if not (use_fused_qkv or use_fast_sliding or use_fast_global):
+        use_fp8_dense = gemma4_fp8_dense_mode() not in ("off", "mlp_only") and hidden_states.is_cuda
+        if not (use_fused_qkv or use_fast_sliding or use_fast_global or use_fp8_dense):
             return upstream(
                 self,
                 hidden_states,
@@ -751,7 +766,7 @@ def _attention_forward(upstream):
             query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
             key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
         else:
-            query_states = self.q_proj(hidden_states).view(hidden_shape)
+            query_states = maybe_gemma4_mxfp8_linear(self.q_proj, hidden_states, is_attention=True).view(hidden_shape)
             query_states = self.q_norm(query_states)
             query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
             if self.is_kv_shared_layer:
@@ -759,8 +774,14 @@ def _attention_forward(upstream):
                 key_states = key_bhs.transpose(1, 2)
                 value_states = value_bhs.transpose(1, 2)
             else:
-                key_states = self.k_proj(hidden_states).view(hidden_shape)
-                value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+                key_states = maybe_gemma4_mxfp8_linear(self.k_proj, hidden_states, is_attention=True).view(
+                    hidden_shape
+                )
+                value_states = (
+                    maybe_gemma4_mxfp8_linear(self.v_proj, hidden_states, is_attention=True).view(hidden_shape)
+                    if self.v_proj is not None
+                    else key_states
+                )
                 key_states = self.k_norm(key_states)
                 key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
                 value_states = self.v_norm(value_states)
@@ -780,7 +801,7 @@ def _attention_forward(upstream):
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                attn_output = self.o_proj(attn_output)
+                attn_output = maybe_gemma4_mxfp8_linear(self.o_proj, attn_output, is_attention=True)
                 return attn_output, None
 
         if use_fast_global and query_states.shape[1] == key_states.shape[1]:
@@ -796,7 +817,7 @@ def _attention_forward(upstream):
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                attn_output = self.o_proj(attn_output)
+                attn_output = maybe_gemma4_mxfp8_linear(self.o_proj, attn_output, is_attention=True)
                 return attn_output, None
 
         # Fallback / global D=512 path: [B, H, S, D] layout into ALL_ATTENTION_FUNCTIONS (sdpa_flex_sliding / sdpa).
@@ -825,7 +846,7 @@ def _attention_forward(upstream):
         )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
+        attn_output = maybe_gemma4_mxfp8_linear(self.o_proj, attn_output, is_attention=True)
         return attn_output, attn_weights
 
     return forward
