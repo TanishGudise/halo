@@ -46,9 +46,27 @@ _GRAPH_CAPTURE_WARMUP_ITERS = 2
 _SOFTCAP_TYPES = (Inkling2LoopSoftcap, Inkling2Softcap, nn.Identity)
 
 _fused_head_logged = False
-_adaptive_gc_logged_shapes: set[tuple[int, int, int, bool]] = set()
+_adaptive_gc_logged_shapes: set[tuple[int, int, int, bool, str]] = set()
 _graph_active_logged_models: set[int] = set()
 _graph_fallback_logged: set[tuple[int, int]] = set()
+_graph_refusal_logged: set[tuple[int, str]] = set()
+
+
+def _log_graph_refusal_once(model_id: int, reason: str, detail: str = "") -> None:
+    """Emit one INFO line per (model, reason) when a decoder layer skips CUDA graph capture."""
+    key = (model_id, reason)
+    if key not in _graph_refusal_logged and is_global_main_process():
+        _graph_refusal_logged.add(key)
+        suffix = f" ({detail})" if detail else ""
+        logger.info("[inkling2] whole-layer CUDA graph skipped: reason=%s%s", reason, suffix)
+
+
+def _first_hooked_submodule(module: nn.Module) -> str | None:
+    for name, sub in module.named_modules():
+        if _has_hooks(sub):
+            return name or type(sub).__name__
+    return None
+
 
 _plan_state = threading.local()
 # Static canonical position_ids ([1, seq_len]) per (device, seq_len) so warmup populates BlockMask and crossing_taps
@@ -95,10 +113,6 @@ def _has_hooks(module: nn.Module) -> bool:
         or getattr(module, "_backward_hooks", None)
         or getattr(module, "_backward_pre_hooks", None)
     )
-
-
-def _has_hooks_recursive(module: nn.Module) -> bool:
-    return any(_has_hooks(sub) for sub in module.modules())
 
 
 def _is_fsdp_module(module: nn.Module) -> bool:
@@ -649,7 +663,16 @@ class _ModelGraphState:
         if cache_key in self.failed:
             return None
 
-        if _has_hooks_recursive(layer) or _is_fsdp_module(layer) or _layer_has_stateful_moe_tracking(layer):
+        if (hooked := _first_hooked_submodule(layer)) is not None:
+            _log_graph_refusal_once(model_id, f"hooks:{hooked}", f"call_idx={call_idx}, layer={type(layer).__name__}")
+            return None
+        if _is_fsdp_module(layer):
+            _log_graph_refusal_once(model_id, "fsdp_module", f"call_idx={call_idx}, layer={type(layer).__name__}")
+            return None
+        if _layer_has_stateful_moe_tracking(layer):
+            _log_graph_refusal_once(
+                model_id, "stateful_moe_tracking", f"call_idx={call_idx}, layer={type(layer).__name__}"
+            )
             return None
 
         trainable_ptrs = tuple(p.data_ptr() for p in layer.parameters() if p.requires_grad)
@@ -789,40 +812,51 @@ def _build_step_plan(
 
     # Allow 1-GPU whole-layer graphs only when every call skips GC, VRAM comfortably fits private graph pools,
     # no cache/extra outputs are requested, and position_ids is canonical single-document 0..S-1.
-    graph_candidate = (
-        cuda_graphs_enabled()
-        and len(skip_gc_calls) == total_calls
-        and n_tokens <= graph_max_tokens()
-        and avail_gib >= graph_vram_needed
-        and cache is None
-        and not use_cache
-        and not isinstance(attention_mask, dict)
-        and not kwargs.get("output_attentions", False)
-        and not kwargs.get("output_hidden_states", False)
-        and not kwargs.get("output_router_logits", False)
-        and not torch.cuda.is_current_stream_capturing()
-    )
+    graph_reason = "ok"
+    if not cuda_graphs_enabled():
+        graph_reason = "disabled"
+    elif len(skip_gc_calls) != total_calls:
+        graph_reason = f"partial_gc({len(skip_gc_calls)}/{total_calls})"
+    elif n_tokens > graph_max_tokens():
+        graph_reason = f"tokens>{graph_max_tokens()}"
+    elif avail_gib < graph_vram_needed:
+        graph_reason = f"vram({avail_gib:.1f}<{graph_vram_needed:.1f}GiB)"
+    elif cache is not None or use_cache:
+        graph_reason = "cache_active"
+    elif isinstance(attention_mask, dict):
+        graph_reason = "dict_attention_mask"
+    elif (
+        kwargs.get("output_attentions", False)
+        or kwargs.get("output_hidden_states", False)
+        or kwargs.get("output_router_logits", False)
+    ):
+        graph_reason = "extra_outputs"
+    elif torch.cuda.is_current_stream_capturing():
+        graph_reason = "already_capturing"
+    elif not _position_ids_are_canonical(position_ids, seq_len, device):
+        graph_reason = "non_canonical_position_ids"
+
     static_pos: torch.Tensor | None = None
     replacement_pos = position_ids
-    graph_eligible = False
-    if graph_candidate and _position_ids_are_canonical(position_ids, seq_len, device):
+    graph_eligible = graph_reason == "ok"
+    if graph_eligible:
         static_pos = _get_canonical_position_ids(device, seq_len)
         # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
         replacement_pos = static_pos
-        graph_eligible = True
 
-    log_key = (n_tokens, len(skip_gc_calls), total_calls, graph_eligible)
+    log_key = (n_tokens, len(skip_gc_calls), total_calls, graph_eligible, graph_reason)
     if log_key not in _adaptive_gc_logged_shapes and is_global_main_process():
         _adaptive_gc_logged_shapes.add(log_key)
         logger.info(
-            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, graph_eligible=%s "
-            "(alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
+            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, graph_eligible=%s (reason=%s, "
+            "alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
             n_tokens,
             batch_size,
             seq_len,
             len(skip_gc_calls),
             total_calls,
             graph_eligible,
+            graph_reason,
             alloc_bytes / float(1 << 30),
             total_mem_bytes / float(1 << 30),
             safety_gib,
@@ -898,16 +932,24 @@ def wrap_text_model_forward(upstream):
     return forward
 
 
-def _extra_kwargs_allow_graph(kwargs: dict[str, Any]) -> bool:
-    """Reject graph capture if caller passed non-trivial extra kwargs (e.g. tensors or output flags)."""
+def _extra_kwargs_graph_refusal(kwargs: dict[str, Any]) -> str | None:
+    """Return refusal reason if caller passed non-trivial extra kwargs (e.g. tensors or output flags), else ``None``."""
     for key, value in kwargs.items():
-        if key in ("attention_mask", "relative_distance", "conv_mask", "cache", "cache_offset", "position_ids"):
+        if key in (
+            "attention_mask",
+            "relative_distance",
+            "conv_mask",
+            "cache",
+            "cache_offset",
+            "position_ids",
+            "num_items_in_batch",
+        ):
             continue
         if isinstance(value, torch.Tensor):
-            return False
+            return f"tensor_kwarg:{key}"
         if key in ("output_attentions", "output_router_logits", "use_cache") and value:
-            return False
-    return True
+            return f"flag_kwarg:{key}"
+    return None
 
 
 def _run_checkpointed(layer: nn.Module, inner_forward, args: tuple, kwargs: dict[str, Any]):
@@ -950,30 +992,35 @@ def wrap_decoder_layer_with_wave1(inner_forward):
             return _run_checkpointed(self, inner_forward, args, kwargs)
 
         # Try 1-GPU whole-layer CUDA graph when eligible (all calls skip GC, canonical unpadded single-doc sequence).
-        if (
-            plan.graph_eligible
-            and plan.graph_state is not None
-            and plan.static_position_ids is not None
-            and kwargs.get("attention_mask") is None
-            and kwargs.get("conv_mask") is None
-            and kwargs.get("cache") is None
-            and len(args) in (2, 3)
-            and all(isinstance(arg, torch.Tensor) and arg.is_cuda for arg in args)
-            and _extra_kwargs_allow_graph(kwargs)
-        ):
-            cache_offset = kwargs.get("cache_offset") if "cache_offset" in kwargs else None
-            graphed_out = plan.graph_state.run_or_capture(
-                call_idx=call_idx,
-                layer=self,
-                inner_forward=inner_forward,
-                dynamic_tensors=args,
-                static_position_ids=plan.static_position_ids,
-                seq_len=plan.seq_len,
-                cache_offset=cache_offset,
-                model_id=plan.model_id,
-            )
-            if graphed_out is not None:
-                return graphed_out
+        if plan.graph_eligible and plan.graph_state is not None and plan.static_position_ids is not None:
+            refusal: str | None = None
+            if kwargs.get("attention_mask") is not None:
+                refusal = "attention_mask_present"
+            elif kwargs.get("conv_mask") is not None:
+                refusal = "conv_mask_present"
+            elif kwargs.get("cache") is not None:
+                refusal = "cache_present"
+            elif len(args) not in (2, 3) or not all(isinstance(arg, torch.Tensor) and arg.is_cuda for arg in args):
+                refusal = f"unsupported_args(len={len(args)})"
+            else:
+                refusal = _extra_kwargs_graph_refusal(kwargs)
+
+            if refusal is not None:
+                _log_graph_refusal_once(plan.model_id, refusal, f"call_idx={call_idx}, layer={type(self).__name__}")
+            else:
+                cache_offset = kwargs.get("cache_offset") if "cache_offset" in kwargs else None
+                graphed_out = plan.graph_state.run_or_capture(
+                    call_idx=call_idx,
+                    layer=self,
+                    inner_forward=inner_forward,
+                    dynamic_tensors=args,
+                    static_position_ids=plan.static_position_ids,
+                    seq_len=plan.seq_len,
+                    cache_offset=cache_offset,
+                    model_id=plan.model_id,
+                )
+                if graphed_out is not None:
+                    return graphed_out
 
         return inner_forward(self, *args, **kwargs)
 

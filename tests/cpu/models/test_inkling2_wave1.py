@@ -449,5 +449,43 @@ def test_model_graph_state_ordinal_isolation_and_fallback(monkeypatch):
     assert any(key[0] == 99 for key in state.failed)
 
 
+def test_graph_refusal_logging_once_and_extra_kwargs_allow_num_items(caplog):
+    """Refusal reasons log once at INFO; ``num_items_in_batch`` tensor is allowed while unexpected tensors name themselves."""
+    assert wave1._extra_kwargs_graph_refusal({"num_items_in_batch": torch.tensor(1024)}) is None
+    assert wave1._extra_kwargs_graph_refusal({"custom_mask": torch.zeros(1)}) == "tensor_kwarg:custom_mask"
+    assert wave1._extra_kwargs_graph_refusal({"output_router_logits": True}) == "flag_kwarg:output_router_logits"
+
+    class _HookedLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = nn.Linear(4, 4)
+            self.mlp.register_forward_hook(lambda *_a: None)
+
+    layer = _HookedLayer().train()
+    state = wave1._ModelGraphState()
+    static_pos = torch.arange(4).unsqueeze(0)
+    x = torch.randn(1, 4, 4, requires_grad=True)
+    b = torch.zeros(1, 4, 1, 4)
+
+    wave1._graph_refusal_logged.clear()
+    with caplog.at_level("INFO", logger=wave1.logger.name):
+        for _ in range(2):
+            assert (
+                state.run_or_capture(
+                    call_idx=0,
+                    layer=layer,
+                    inner_forward=lambda *_a, **_kw: x,
+                    dynamic_tensors=(x, b),
+                    static_position_ids=static_pos,
+                    seq_len=4,
+                    cache_offset=None,
+                    model_id=777,
+                )
+                is None
+            )
+    matching = [r.message for r in caplog.records if "whole-layer CUDA graph skipped: reason=hooks:mlp" in r.message]
+    assert len(matching) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
