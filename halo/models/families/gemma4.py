@@ -418,7 +418,7 @@ def _decoder_layer_forward(upstream):
                 cos, sin = position_embeddings
                 spec, kwarg_tensors = flatten_kwargs(kwargs)
                 inputs = (hidden_states, cos, sin, attention_mask, position_ids, *kwarg_tensors)
-            if graphable and not has_ple and whole_layer_graphable(self):
+            if graphable and not has_ple and whole_layer_graphable(self, hidden_states.shape[:-1].numel()):
                 return run_segment(
                     self,
                     "layer",

@@ -68,6 +68,9 @@ def _train(graphed: bool) -> tuple[list[float], list[torch.Tensor], list[float],
         torch.cuda.synchronize()
         times.append((time.perf_counter() - start) * 1e3)
         losses.append(loss.item())
+        # As HF's Trainer does (it returns loss.detach()): a loss kept into the next step keeps its graph, and every
+        # parameter's AccumulateGrad node made on the default stream, alive through that step's capture.
+        del loss
     weights = [p.detach().float().clone() for p in model.parameters()]
     return losses, weights, times, graphs.captured_segments(model)
 

@@ -187,6 +187,43 @@ def test_a_micro_batch_past_the_capacity_raises_before_any_collective(monkeypatc
         )
 
 
+def test_the_layer_takes_the_exchange_up_to_its_token_cap_and_deepep_past_it(monkeypatch):
+    """One run covers every point: past HALO_EP2_SYNC_FREE_TOKENS (default 1024) the layer takes DeepEP instead of
+    raising, after the ranks' counts are checked equal for that count."""
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    checked = []
+    monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: checked.append(n))
+    fields = {
+        "ep_size": 2,
+        "expert_tp_size": 1,
+        "_use_grouped_mm": True,
+        "dispatcher": SimpleNamespace(dispatch_group=None),
+    }
+    layer = SimpleNamespace(**fields)
+    takes = layer_module.EPMoELayerBase.takes_sync_free_exchange
+    assert sync_free_ep2.ep2_sync_free_tokens() == 1024
+    assert takes(layer, 1024) and not takes(layer, 1025) and checked == [1024, 1025]
+    assert takes(layer), "without a count, eligibility alone"
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, "4096")
+    assert takes(layer, 2048)
+
+
+def test_the_equal_count_check_runs_once_per_token_count(monkeypatch):
+    """A new count is checked on every rank before the cap decides the exchange, so all ranks decide alike."""
+    gathered = []
+
+    def all_gather_object(out, obj, group=None):
+        gathered.append(obj)
+        out[:] = [obj, obj]
+
+    monkeypatch.setattr(sync_free_ep2.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(sync_free_ep2.dist, "all_gather_object", all_gather_object)
+    sync_free_ep2._checked_groups.clear()
+    for n in (1024, 1024, 2048, 1024, 2048):
+        sync_free_ep2._check_equal_tokens(n, None)
+    assert gathered == [1024, 2048]
+
+
 def test_the_layer_takes_the_exchange_only_where_every_rank_can(monkeypatch):
     def takes(**overrides) -> bool:
         fields = {"ep_size": 2, "expert_tp_size": 1, "_use_grouped_mm": True, **overrides}
