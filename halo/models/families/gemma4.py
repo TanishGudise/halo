@@ -410,9 +410,8 @@ def _decoder_layer_forward(upstream):
                     kwargs,
                 )
             experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
-            hidden_states = run_segment(
-                self, "b", _segment_b, (mlp_out, experts_out, residual), graphable=graphable and not has_ple
-            )
+            # Eager: one fused kernel each way, which a replay would launch anyway, after copying its three inputs.
+            hidden_states = _segment_b(self, mlp_out, experts_out, residual)
         else:
             if dense_graphs_enabled():
                 log_eager("the MLP-overlap streams (HALO_GEMMA4_MLP_OVERLAP / _FWD)")
