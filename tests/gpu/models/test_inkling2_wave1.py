@@ -102,8 +102,10 @@ def check_adaptive_gc_and_cuda_graph_parity() -> None:
         env_pinned("HALO_INKLING2_CUDA_GRAPHS", "0"),
     ):
         model_ref.zero_grad(set_to_none=True)
-        loss_ref = model_ref(input_ids=input_ids, labels=labels).loss
-        loss_ref.backward()
+        loss = model_ref(input_ids=input_ids, labels=labels).loss
+        loss.backward()
+        loss_ref = loss.detach()
+        del loss
         ref_grads = {n: p.grad.detach().clone() for n, p in model_ref.named_parameters() if p.grad is not None}
 
     # Wave 1: run 4 steps (2 warmup + 1 capture + 1 replay) without stepping weights so replay matches ref exactly.
@@ -116,8 +118,12 @@ def check_adaptive_gc_and_cuda_graph_parity() -> None:
     ):
         for step in range(4):
             model_opt.zero_grad(set_to_none=True)
-            loss_opt = model_opt(input_ids=input_ids, labels=labels).loss
-            loss_opt.backward()
+            loss = model_opt(input_ids=input_ids, labels=labels).loss
+            loss.backward()
+            # Keep no graph into the next step, as HF's Trainer does: a live one holds its parameters'
+            # AccumulateGrad nodes, made on the default stream, and invalidates the next step's graph capture.
+            loss_opt = loss.detach()
+            del loss
 
     graph_state = wave1._get_model_graph_state(text_model)
     expected_calls = len(wave1._build_call_schedule(text_model))

@@ -5,6 +5,7 @@ CUDA graphs (P0)."""
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import math
 import threading
@@ -44,8 +45,10 @@ _DEFAULT_GC_SAFETY_GIB = 28.0
 _ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.367
 # What a step holds per 1k tokens with every call checkpointed: the 48 calls' inputs (hidden, block and message states)
 # and one call's recompute and backward. The unfused head's base at db5cca3f2 grows 4.4 GiB per 1k tokens, about 3 of
-# them its fp32 logits, which the fused head does not keep.
-_CHECKPOINTED_GIB_PER_1K_TOK = 1.6
+# them its fp32 logits, which the fused head does not keep. Raised from 1.6 on the 55976fef gate (HF job 6b1668a6):
+# 4096x5 peaked at 115.2 GiB and 1024x16 at 113.6, planned at 4/48 and 6/48 uncheckpointed from 49.3 GiB, then
+# re-planned at 3/48 and 5/48 from 50.1 after step 1. 2.15 covers each peak under either plan.
+_CHECKPOINTED_GIB_PER_1K_TOK = 2.15
 # Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 57 KiB per token
 # measured on Mini's dims on CPU, 0.055 GiB per 1k tokens, raised half again for what the GPU path may keep beside it.
 _SAC_GIB_PER_1K_TOK_PER_CALL = 0.085
@@ -722,6 +725,8 @@ class _ModelGraphState:
     warmups: dict[tuple[int, tuple], int] = field(default_factory=dict)
     entries: dict[tuple[int, tuple], _GraphEntry] = field(default_factory=dict)
     failed: set[tuple[int, tuple]] = field(default_factory=set)
+    # Step geometries (seq_len, training, autocast) a garbage collection has run before capturing.
+    collected: set[tuple] = field(default_factory=set)
 
     def run_or_capture(
         self,
@@ -777,6 +782,14 @@ class _ModelGraphState:
             self.warmups[cache_key] = seen + 1
             return None
 
+        # A graph a reference cycle holds (an autograd Function keeping a tensor on its ctx) outlives its loss. Its
+        # parameters' AccumulateGrad nodes, made on the default stream, would then take the captured backward's
+        # gradients and invalidate the capture. Collect once per step geometry, before its first capture.
+        collect_key = (seq_len, layer.training, ac_enabled, ac_dtype)
+        if collect_key not in self.collected:
+            self.collected.add(collect_key)
+            gc.collect()
+
         # Capture in its own private graph pool (pool=None) so disjoint call ordinals (including passes 0/1/2 of
         # looped layers) NEVER overwrite one another's saved-for-backward buffers before backward replays.
         adapter = _GraphedLayerAdapter(layer, inner_forward, static_position_ids, seq_len, cache_offset)
@@ -821,6 +834,20 @@ class _ModelGraphState:
 _model_graph_states: weakref.WeakKeyDictionary[nn.Module, _ModelGraphState] = weakref.WeakKeyDictionary()
 # Training forwards each text model has planned, to hold selective checkpointing off its first.
 _training_forwards: weakref.WeakKeyDictionary[nn.Module, int] = weakref.WeakKeyDictionary()
+# Allocated bytes each text model's plan reads per (batch, seq_len), on that geometry's first training forward.
+_plan_alloc_bytes: weakref.WeakKeyDictionary[nn.Module, dict[tuple[int, int], int]] = weakref.WeakKeyDictionary()
+
+
+def _plan_time_alloc_bytes(text_model: nn.Module, device: torch.device, batch_size: int, seq_len: int) -> int:
+    """What the plan for this geometry counts as allocated: read on its first training forward, then kept, so one
+    geometry plans the same way every step. A later read also counts the step's own leftovers, the graphs' static
+    buffers among them. On the 55976fef gate, 2048x1 re-planned on step 3 from 59.1 GiB instead of 49.2, dropped the
+    graphs it had captured for VRAM and ran eager: 476 ms a step against 380 at c014dd7a."""
+    per_geometry = _plan_alloc_bytes.setdefault(text_model, {})
+    key = (batch_size, seq_len)
+    if key not in per_geometry:
+        per_geometry[key] = int(torch.cuda.memory_allocated(device))
+    return per_geometry[key]
 
 
 def _get_model_graph_state(text_model: nn.Module) -> _ModelGraphState:
@@ -888,7 +915,7 @@ def _build_step_plan(
         return None, position_ids
 
     total_mem_bytes = int(torch.cuda.get_device_properties(device).total_memory)
-    alloc_bytes = int(torch.cuda.memory_allocated(device))
+    alloc_bytes = _plan_time_alloc_bytes(text_model, device, batch_size, seq_len)
     safety_gib = gc_safety_gib()
     skip_gc_calls, sac_calls = _select_gc_tiers(
         is_full_flags,
