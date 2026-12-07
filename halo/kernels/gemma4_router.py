@@ -1,11 +1,5 @@
-"""Fused Triton Gemma-4 MoE router gate (bit-exact softmax/top-k + fused renorm/scale + atomic-free backward).
-
-Preserves stock ``Gemma4TextRouter.forward``'s exact ``F.softmax`` + ``torch.topk`` selection (0% flipped
-experts on exact bf16 rank-k/k+1 ties), fuses the post-topk renorm and ``per_expert_scale`` gather into one
-Triton launch, and replaces the severely contended bf16 atomic ``index_add_`` backward on
-``per_expert_scale[top_k_index]`` (where 131,072 token-expert slots collide on 128 elements per layer) with a
-single-pass persistent Triton kernel that accumulates ``d_per_expert_scale`` atomic-free in registers.
-"""
+"""Fused Triton Gemma-4 MoE router gate: bit-exact softmax/top-k selection, fused renorm + ``per_expert_scale`` gather,
+and single-pass atomic-free backward for ``d_per_expert_scale``."""
 
 from __future__ import annotations
 

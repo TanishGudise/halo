@@ -1,19 +1,5 @@
-"""Fused Gemma 4 dense MLP, QKV/QK projection, strided QKV-RMSNorm, and EP side-stream overlap ops.
-
-Designed for zero conflict with ``halo/model_loading/liger/*``, ``sdpa_flex_sliding.py``, and
-``rotate_half_rotary.py``:
-
-1. ``fused_gate_up_linear`` / ``fused_gemma4_mlp``: combines ``gate_proj`` + ``up_proj`` into one
-   cuBLAS GEMM (zero extra weight VRAM saved for backward), feeds packed tanh-GeGLU in place, and
-   eliminates the ``dx_gate + dx_up`` HBM add pass (276 MB/layer = 8.3 GB/step at 16k).
-2. ``fused_qkv_linear`` + ``fused_qkv_rms_norm``: combines ``q_proj`` + ``k_proj`` (+ ``v_proj`` on
-   sliding layers) into one GEMM and runs a single strided Triton RMSNorm pass for Q/K/V directly
-   off the packed QKV buffer (with shared ``rstd`` when ``k_eq_v=True`` on global layers, and
-   zero-copy strided ``dv`` reads in backward).
-3. ``enter_mlp_overlap_stream`` / ``exit_mlp_overlap_stream``: autograd-safe stream handoff so
-   Gemma 4's parallel dense MLP runs concurrently with ``EPGemma4MoELayer``'s DeepEP all-to-all
-   dispatch/combine in both forward and backward without racing FSDP2's post-backward hooks.
-"""
+"""Fused Gemma 4 dense MLP, QKV/QK projection, strided QKV-RMSNorm, sliding/global attention fast paths,
+fused LM-head cross-entropy, and EP side-stream overlap ops."""
 
 from __future__ import annotations
 
@@ -1466,13 +1452,17 @@ def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: in
     return max(1, (vocab_size + hidden_size * desired_chunks - 1) // (hidden_size * desired_chunks))
 
 
-def _log_fused_head_active_once(n_total: int, n_valid: int, vocab: int, chunk_mem_const: int) -> None:
+def _log_fused_head_active_once(
+    n_total: int, n_valid: int, vocab: int, chunk_mem_const: int, softcap: float | None, dtype: torch.dtype
+) -> None:
+    """Emit a single per-rank INFO line the first time the Gemma 4 fused LM-head CE fast path executes."""
     global _fused_head_active_logged
     if not _fused_head_active_logged:
         _fused_head_active_logged = True
         logger.info(
             f"[gemma4] fused LM-head CE active: valid={n_valid}/{n_total} vocab={vocab} "
-            f"chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()}"
+            f"softcap={softcap} chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()} "
+            f"dtype={dtype}"
         )
 
 
@@ -1523,7 +1513,7 @@ def fused_gemma4_lm_head_ce(
         t_valid = shift_flat.index_select(0, valid_idx)
 
     chunk_mem_const = _gemma4_flce_chunk_mem_const(n_valid, hidden_size, vocab_size, gemma4_flce_chunk_tokens())
-    _log_fused_head_active_once(n_total, n_valid, vocab_size, chunk_mem_const)
+    _log_fused_head_active_once(n_total, n_valid, vocab_size, chunk_mem_const, softcap, lm_head_weight.dtype)
     reduction = "sum" if num_items_in_batch is not None else "mean"
     result = liger_fused_linear_cross_entropy(
         h_valid,

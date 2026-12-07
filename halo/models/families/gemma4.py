@@ -1,10 +1,4 @@
-"""Gemma 4 decoder-layer norm-chain, router-gate, dense MLP, QKV+norm, and RMSNorm fusions.
-
-Installed through :func:`apply_gemma4_patches` (class-level decoder layer and attention forwards) and
-:func:`apply_gemma4_model_policies` (post-Liger instance binding on ``Gemma4RMSNorm`` so every norm, including
-``input_layernorm`` and fallback Q/K/V norms, runs the single-pass Triton kernel without touching
-``halo/model_loading/liger`` or ``sdpa_flex_sliding.py`` or ``rotate_half_rotary.py``).
-"""
+"""Gemma 4 decoder-layer norm-chain, router-gate, dense MLP, QKV+norm, attention, fused LM-head, and RMSNorm patches."""
 
 from __future__ import annotations
 
