@@ -50,6 +50,12 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 LAYERS_PER_UNIT_ENV = "HALO_FSDP_LAYERS_PER_UNIT"
+# A micro-batch of at most this many tokens per rank is host-bound, and fewer groups' hooks and collectives repay the
+# wider unit (Gate B4, Gemma 4 26B-A4B at EP2 on 2x B300: 2048x1 189-199 ms at 10 against 287 ms at 2, 4096x1 268
+# against 297 ms; 1024x16 561 ms at 2 against 581 ms at 10).
+SMALL_BATCH_TOKENS = 4096
+SMALL_BATCH_LAYERS_PER_UNIT = 10
+_batch_tokens: int | None = None
 
 # Explicit forward prefetching overlaps unit i+1's all-gather with unit i's compute even when DeepEP's per-layer
 # host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching from firing.
@@ -227,11 +233,32 @@ def _layer_units(
     return units
 
 
+def set_batch_tokens(tokens: int | None) -> None:
+    """The run's tokens per rank per micro-batch, from its config, so every rank picks the same unit size."""
+    global _batch_tokens
+    _batch_tokens = tokens if tokens is None or tokens > 0 else None
+
+
+def config_batch_tokens(args) -> int | None:
+    """``max_length * per_device_train_batch_size`` when the config sets both (SFT), else ``None``."""
+    length = getattr(args, "max_length", None)
+    batch = getattr(args, "per_device_train_batch_size", None)
+    if isinstance(length, int) and isinstance(batch, int) and length > 0 and batch > 0:
+        return length * batch
+    return None
+
+
 def zero2_layers_per_unit() -> int:
-    """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer groups' hooks, collectives
-    and copies per step on a host-bound small batch, and holds up to one more decoder layer's gathered weights,
+    """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`SMALL_BATCH_LAYERS_PER_UNIT` for a micro-batch of at most
+    :data:`SMALL_BATCH_TOKENS` tokens (:func:`set_batch_tokens`), else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer
+    groups' hooks, collectives and copies per step, and holds up to one more decoder layer's gathered weights,
     unreduced gradients and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
-    return env_non_negative_int(LAYERS_PER_UNIT_ENV, 0) or LAYERS_PER_UNIT
+    explicit = env_non_negative_int(LAYERS_PER_UNIT_ENV, 0)
+    if explicit:
+        return explicit
+    if _batch_tokens is not None and _batch_tokens <= SMALL_BATCH_TOKENS:
+        return SMALL_BATCH_LAYERS_PER_UNIT
+    return LAYERS_PER_UNIT
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
