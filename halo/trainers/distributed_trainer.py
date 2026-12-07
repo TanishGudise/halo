@@ -673,6 +673,12 @@ class DistributedTrainerMixin(
             is_training=model.training,
         ):
             return None
+        num_tokens = prepared["input_ids"].numel()
+        ep_layers = self._ep_layers()
+        if ep_layers and not all(layer.takes_sync_free_exchange(num_tokens) for layer in ep_layers):
+            return None
+        if any(getattr(m, "gradient_checkpointing", False) for m in top_model.modules()):
+            return None
 
         current_step = next((st["step"] for st in raw_opt.state.values() if "step" in st), 0)
         lr_values = [float(g["lr"]) for g in raw_opt.param_groups]

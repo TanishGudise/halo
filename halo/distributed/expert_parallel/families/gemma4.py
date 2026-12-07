@@ -6,7 +6,11 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.distributed.expert_parallel.sync_free_ep2 import EP2_SYNC_FREE_ENV, fits_sync_free_exchange
+from halo.distributed.expert_parallel.sync_free_ep2 import (
+    EP2_SYNC_FREE_ENV,
+    ep2_sync_free_tokens,
+    fits_sync_free_exchange,
+)
 from halo.env import env_str
 from halo.kernels.lowp.mxfp8_blackwell import (
     can_run_native_mxfp8_moe,
@@ -78,9 +82,16 @@ class EPGemma4MoELayer(EPMoELayerBase):
             )
         return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
 
+    def sync_free_token_cap(self) -> int:
+        """Up to ``full_step_graph_max_tokens()`` (default 4096) when auto-enabled for full-step CUDA graphs."""
+        base_cap = ep2_sync_free_tokens()
+        if env_str(EP2_SYNC_FREE_ENV, "") == "" and full_step_graph_enabled():
+            return max(base_cap, full_step_graph_max_tokens())
+        return base_cap
+
     def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
-        """Auto-enable sync-free EP2 for Gemma 4 small batches (<=1024 tokens) when full-step CUDA graphs are enabled,
-        unless the user explicitly disabled ``HALO_EP2_SYNC_FREE=0``."""
+        """Auto-enable sync-free EP2 for Gemma 4 small/medium batches (<=4096 tokens) when full-step CUDA graphs are
+        enabled, unless the user explicitly disabled ``HALO_EP2_SYNC_FREE=0``."""
         if super().takes_sync_free_exchange(num_tokens):
             return True
         if env_str(EP2_SYNC_FREE_ENV, "") != "" or not full_step_graph_enabled():
@@ -93,8 +104,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
         )
         if not eligible or num_tokens is None:
             return eligible
-        return num_tokens <= full_step_graph_max_tokens() and fits_sync_free_exchange(
-            num_tokens, self.dispatcher.dispatch_group
+        cap = self.sync_free_token_cap()
+        return num_tokens <= cap and fits_sync_free_exchange(
+            num_tokens, self.dispatcher.dispatch_group, max_tokens=cap
         )
 
     def forward(  # type: ignore[override]

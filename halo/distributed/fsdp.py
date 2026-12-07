@@ -28,7 +28,7 @@ from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
 from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled
-from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled
+from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -383,23 +383,82 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+# Large-unit HBM guard: above this unit width (e.g. LPU=10) on tight >8192-token batches (4096x5 @ 220.7 GiB),
+# skip forward prefetching so an extra 10-layer all-gather buffer (~1.1 GiB) cannot push HBM over the ceiling.
+_WIDE_UNIT_PREFETCH_LAYER_CAP = 4
+_WIDE_UNIT_PREFETCH_MAX_TOKENS = 8192
+
+
+def _should_pin_unsharded_storage(
+    model: nn.Module,
+    *,
+    reshard_after_forward: bool,
+    batch_tokens: int | None = None,
+) -> bool:
+    """Pin ZeRO-2 unsharded parameter storage only when CUDA graphs can capture this batch size.
+
+    Skips pinning on large batches (e.g. ``4096x5`` at ``220.7 GiB``) where full-step graphs never run, saving
+    ~4.8 GiB of persistent HBM on Gemma 4 26B-A4B.
+    """
+    if reshard_after_forward:
+        return False
+    if dense_graphs_enabled():
+        return True
+    if not (full_step_graph_enabled() and model_type_matches(getattr(model, "config", None), "gemma4")):
+        return False
+    tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
+    return tokens is None or tokens <= full_step_graph_max_tokens()
+
+
+def _resolve_fsdp_prefetch_depths(
+    units: list[list[int]],
+    *,
+    reshard_after_forward: bool,
+    batch_tokens: int | None = None,
+) -> tuple[int, int]:
+    """Return ``(forward_depth, backward_depth)`` in ``{0, 1}`` adapted to unit width (``LPU=2`` vs ``LPU=10``),
+    ZeRO-2 vs ZeRO-3, and large-batch HBM headroom (protecting ``4096x5`` at ``220.7 GiB``)."""
+    if not units:
+        return 0, 0
+    tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
+    max_unit_layers = max(len(unit) for unit in units)
+
+    fwd_depth = 1 if fsdp_forward_prefetch_enabled() else 0
+    if (
+        fwd_depth > 0
+        and max_unit_layers > _WIDE_UNIT_PREFETCH_LAYER_CAP
+        and tokens is not None
+        and tokens > _WIDE_UNIT_PREFETCH_MAX_TOKENS
+    ):
+        fwd_depth = 0
+
+    # Under ZeRO-2 (reshard_after_forward=False), units stay unsharded into backward so backward prefetch is a no-op
+    # that would only add per-unit record_function overhead; wire backward prefetch only when units reshard.
+    bwd_depth = 1 if (fsdp_backward_prefetch_enabled() and reshard_after_forward) else 0
+    return fwd_depth, bwd_depth
+
+
 def _install_fsdp_prefetch(
     model: nn.Module,
     embed_backbone: nn.Module,
     units: list[list[int]],
     layers: Sequence[nn.Module],
     splits: list[list[nn.Module]],
+    *,
+    reshard_after_forward: bool = True,
+    batch_tokens: int | None = None,
 ) -> tuple[int, int]:
     """Wire PyTorch FSDP2's explicit ``set_modules_to_forward_prefetch`` and ``set_modules_to_backward_prefetch``.
 
     DeepEP's per-layer dispatch synchronizes the host CPU, which stalls FSDP2's implicit CPU-runahead prefetching
     and exposes every unit's ``all_gather``. Wiring both chains directly on the ``FSDPModule`` states overlaps
-    unit ``i+1``'s forward all-gather (and unit ``i-1``'s backward all-gather under FULL_SHARD or recompute) with
-    unit ``i``'s compute without adding extra Python hooks per layer.
+    unit ``i+1``'s forward all-gather (and unit ``i-1``'s backward all-gather under FULL_SHARD) with unit ``i``'s
+    compute, while adapting depth to ``LPU`` and HBM headroom so wide units never OOM on ``4096x5``.
     """
-    fwd_on = fsdp_forward_prefetch_enabled()
-    bwd_on = fsdp_backward_prefetch_enabled()
-    if not units or not (fwd_on or bwd_on):
+    fwd_depth, bwd_depth = _resolve_fsdp_prefetch_depths(
+        units, reshard_after_forward=reshard_after_forward, batch_tokens=batch_tokens
+    )
+    if not units or not (fwd_depth or bwd_depth):
         return 0, 0
 
     def _unit_fsdp_modules(unit: list[int]) -> list[FSDPModule]:
@@ -423,7 +482,7 @@ def _install_fsdp_prefetch(
     fwd_wired = 0
     bwd_wired = 0
 
-    if fwd_on:
+    if fwd_depth:
         if model is not embed_backbone and isinstance(model, FSDPModule) and isinstance(embed_backbone, FSDPModule):
             model.set_modules_to_forward_prefetch([embed_backbone])
             fwd_wired += 1
@@ -441,7 +500,7 @@ def _install_fsdp_prefetch(
                 src.set_modules_to_forward_prefetch(dst)
                 fwd_wired += 1
 
-    if bwd_on:
+    if bwd_depth:
         for i in range(len(units) - 1, 0, -1):
             src = layers[units[i][0]]
             dst = _unit_fsdp_modules(units[i - 1])
@@ -501,10 +560,7 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
-    pin_storage = not reshard_after_forward and (
-        dense_graphs_enabled()
-        or (full_step_graph_enabled() and model_type_matches(getattr(model, "config", None), "gemma4"))
-    )
+    pin_storage = _should_pin_unsharded_storage(model, reshard_after_forward=reshard_after_forward)
     units: list[list[int]] = []
     splits: list[list[nn.Module]] = []
     linear_stack = False
@@ -554,7 +610,14 @@ def apply_fsdp2_per_layer(
 
     # Only chain linear (non-looped) stacks so every prefetched unit is guaranteed to run next.
     if layers is not None and dp_mesh is not None and dp_mesh.size() > 1 and linear_stack:
-        _install_fsdp_prefetch(model, embed_backbone, units, layers, splits)
+        _install_fsdp_prefetch(
+            model,
+            embed_backbone,
+            units,
+            layers,
+            splits,
+            reshard_after_forward=reshard_after_forward,
+        )
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

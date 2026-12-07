@@ -22,6 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.expert_parallel.sync_free_ep2 import (
     ep2_sync_free_enabled,
+    ep2_sync_free_tokens,
     fits_sync_free_exchange,
     sync_free_expert_exchange,
 )
@@ -346,6 +347,7 @@ class EPMoELayerBase(
                     experts_per_rank=self.experts_per_rank,
                     expert_ffn=lambda tokens, offs, ids: self._sync_free_ffn(tokens, offs, ids, input_dtype),
                     out_dtype=input_dtype,
+                    max_tokens=self.sync_free_token_cap(),
                 )
 
         with self._perf("ep.dispatch"):
@@ -367,6 +369,10 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def sync_free_token_cap(self) -> int:
+        """Maximum per-rank tokens this EP layer accepts on the sync-free exchange."""
+        return ep2_sync_free_tokens()
 
     def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
         """Whether this layer exchanges tokens through :func:`sync_free_expert_exchange` instead of DeepEP: under

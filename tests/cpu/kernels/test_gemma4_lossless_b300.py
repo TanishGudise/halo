@@ -15,6 +15,12 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from halo.kernels import grad_norm
+from halo.kernels.moe_tail_mask import (
+    _TAIL_MASK_BLOCK_H,
+    _zero_tail_rows_kernel,
+    mask_past_end,
+    mask_past_end_backward,
+)
 from halo.models.families import gemma4_full_step_graph as fsg
 from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
@@ -162,10 +168,52 @@ def test_fsdp2_native_forward_and_backward_prefetch_wiring(monkeypatch):
     monkeypatch.setenv(fsdp_mod.FSDP_BACKWARD_PREFETCH_ENV, "1")
     root2, embed2 = _FakeFSDPModule("root"), _FakeFSDPModule("embed")
     layers2 = [_FakeFSDPModule(f"l{i}") for i in range(4)]
-    fwd_n2, bwd_n2 = fsdp_mod._install_fsdp_prefetch(root2, embed2, units, layers2, splits)
+    fwd_n2, bwd_n2 = fsdp_mod._install_fsdp_prefetch(root2, embed2, units, layers2, splits, reshard_after_forward=True)
     assert fwd_n2 == 0 and bwd_n2 == 2
     assert root2.fwd_prefetch == [] and embed2.fwd_prefetch == []
     assert layers2[2].bwd_prefetch == [layers2[0]] and layers2[0].bwd_prefetch == [embed2]
+
+
+def test_fsdp2_prefetch_and_pinning_adapt_to_lpu10_lpu2_and_4096x5_hbm(monkeypatch):
+    pytest.importorskip("peft")
+    from halo.distributed import fsdp as fsdp_mod  # noqa: PLC0415
+
+    monkeypatch.setenv(fsdp_mod.FSDP_FORWARD_PREFETCH_ENV, "1")
+    monkeypatch.setenv(fsdp_mod.FSDP_BACKWARD_PREFETCH_ENV, "1")
+    monkeypatch.setenv(fsg.FULL_STEP_GRAPH_ENV, "1")
+    monkeypatch.setenv(fsg.FULL_STEP_GRAPH_MAX_TOKENS_ENV, "4096")
+
+    gemma_model = nn.Module()
+    gemma_model.config = SimpleNamespace(model_type="gemma4")
+    units_lpu10 = [list(range(0, 10)), list(range(10, 20)), list(range(20, 30))]
+    units_lpu2 = [list(range(i, i + 2)) for i in range(0, 30, 2)]
+
+    # LPU=10 on 2048x1 / 4096x1 (ZeRO-2, 110-170 GiB free): fwd prefetch ON, bwd no-op OFF, pin storage ON.
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu10, reshard_after_forward=False, batch_tokens=4096) == (
+        1,
+        0,
+    )
+    assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=4096) is True
+
+    # LPU=2 on 4096x5 (20480 tok, 220.7 GiB): fwd prefetch ON (2-layer ~220 MB), bwd OFF, pin storage OFF (saves 4.8 GiB).
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu2, reshard_after_forward=False, batch_tokens=20480) == (
+        1,
+        0,
+    )
+    assert (
+        fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=20480) is False
+    )
+
+    # Explicit LPU=10 on 4096x5 (20480 tok): wide-unit HBM guard disables fwd prefetch (prevents 1.1 GiB spike).
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu10, reshard_after_forward=False, batch_tokens=20480) == (
+        0,
+        0,
+    )
+
+    # ZeRO-3 (reshard_after_forward=True): both forward and backward prefetch ON, storage pinning OFF.
+    units_lpu1 = [[i] for i in range(30)]
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu1, reshard_after_forward=True, batch_tokens=20480) == (1, 1)
+    assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=True, batch_tokens=1024) is False
 
 
 def test_grad_norm_device_index_cache_reuses_same_layout(monkeypatch):
@@ -387,21 +435,133 @@ def test_full_step_graph_zero_grad_guard_and_auto_sync_free_ep2(monkeypatch):
     assert multimodal.text.weight.grad is not None
     assert multimodal.vision.weight.grad is None
 
-    # EPGemma4MoELayer auto-enables sync-free EP2 at <=1024 tokens unless HALO_EP2_SYNC_FREE=0.
+    # EPGemma4MoELayer auto-enables sync-free EP2 up to 4096 tokens (1024x1, 2048x1, 4096x1) unless HALO_EP2_SYNC_FREE=0.
     monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_ENV, raising=False)
     monkeypatch.setenv(fsg.FULL_STEP_GRAPH_ENV, "1")
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_MAX_TOKENS_ENV, raising=False)
     monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: None)
     dummy_ep = object.__new__(EPGemma4MoELayer)
     dummy_ep.ep_size = 2
     dummy_ep.expert_tp_size = 1
     dummy_ep._use_grouped_mm = True
     dummy_ep.dispatcher = SimpleNamespace(dispatch_group=None)
+    assert dummy_ep.sync_free_token_cap() == 4096
     assert dummy_ep.takes_sync_free_exchange(1024) is True
-    assert dummy_ep.takes_sync_free_exchange(2048) is False
+    assert dummy_ep.takes_sync_free_exchange(2048) is True
+    assert dummy_ep.takes_sync_free_exchange(4096) is True
+    assert dummy_ep.takes_sync_free_exchange(8192) is False
 
     # Explicit HALO_EP2_SYNC_FREE=0 overrides auto-enable.
     monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "0")
     assert dummy_ep.takes_sync_free_exchange(1024) is False
+    assert dummy_ep.takes_sync_free_exchange(2048) is False
+
+
+@pytest.mark.parametrize("arch", [100, 103], ids=["sm_100", "sm_103"])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp32"])
+def test_moe_tail_mask_kernel_compiles_clean_ptx(arch, dtype):
+    sig = {
+        "x_ptr": f"*{dtype}",
+        "end_ptr": "*i32",
+        "hidden_size": "i32",
+        "stride_row": "i32",
+        "BLOCK_H": "constexpr",
+    }
+    asm = triton.compile(
+        ASTSource(fn=_zero_tail_rows_kernel, signature=sig, constexprs={"BLOCK_H": _TAIL_MASK_BLOCK_H}),
+        target=GPUTarget("cuda", arch, 32),
+        options={"num_warps": 4},
+    ).asm
+    ptx = asm["ptx"]
+    assert f'ttg.target = "cuda:{arch}"' in asm["ttgir"]
+    for forbidden in ("ld.local", "st.local", "rsqrt.approx", "fma.rn.bf16"):
+        assert forbidden not in ptx, f"sm_{arch} {dtype} PTX contains {forbidden}"
+
+
+_TAIL_MASK_MARKER = "TAIL_MASK_FINDINGS:"
+_TAIL_MASK_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels.moe_tail_mask import _zero_tail_rows_kernel, _TAIL_MASK_BLOCK_H
+
+findings = []
+torch.manual_seed(7)
+x = torch.randn(32, 704, dtype=torch.bfloat16)
+x[19:] = float("nan")
+ref = x.clone()
+ref[19:] = 0
+end_row = torch.tensor(19, dtype=torch.int32)
+_zero_tail_rows_kernel[(x.shape[0],)](x, end_row, x.shape[1], x.stride(0), BLOCK_H=_TAIL_MASK_BLOCK_H, num_warps=4)
+if not torch.equal(x, ref):
+    findings.append("interpreted _zero_tail_rows_kernel mismatch vs reference (including NaN sentinel rows)")
+print({_TAIL_MASK_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_moe_tail_mask_is_bit_exact_interpreted():
+    assert probe_findings(_TAIL_MASK_PROBE, _TAIL_MASK_MARKER) == []
+
+
+def test_moe_tail_mask_autograd_and_chunked_capture_ce_parity():
+    from halo.kernels.gemma4_fused_ops import capture_safe_chunked_lm_head_ce  # noqa: PLC0415
+
+    # 1. mask_past_end + mask_past_end_backward match torch.where on forward and backward (including NaN tails).
+    torch.manual_seed(11)
+    end_row = torch.tensor(7, dtype=torch.int32)
+    x1 = torch.randn(12, 16, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    raw_out = torch.randn(12, 16)
+    raw_out[7:] = float("nan")
+    y_fast = mask_past_end(mask_past_end_backward(x1, end_row) + torch.nan_to_num(raw_out), end_row)
+    rows = torch.arange(12)
+    in_group = (rows < end_row).unsqueeze(-1)
+    y_ref = torch.where(in_group, torch.where(in_group, x2, 0.0) + torch.nan_to_num(raw_out), 0.0)
+    assert torch.equal(y_fast, y_ref)
+    g = torch.randn_like(y_fast)
+    y_fast.backward(g)
+    y_ref.backward(g)
+    assert torch.equal(x1.grad, x2.grad)
+
+    # 2. capture_safe_chunked_lm_head_ce matches exact F.linear -> tanh softcap -> F.cross_entropy across chunks.
+    h_ref = torch.randn(40, 32, dtype=torch.float32, requires_grad=True)
+    w_ref = torch.randn(64, 32, dtype=torch.float32, requires_grad=True)
+    h_chk = h_ref.detach().clone().requires_grad_(True)
+    w_chk = w_ref.detach().clone().requires_grad_(True)
+    labels = torch.randint(0, 64, (40,))
+    labels[::3] = -100
+    softcap = 30.0
+
+    logits_ref = torch.tanh(torch.nn.functional.linear(h_ref, w_ref) / softcap) * softcap
+    loss_ref = torch.nn.functional.cross_entropy(logits_ref, labels, ignore_index=-100, reduction="mean")
+    loss_ref.backward()
+
+    loss_chk, acc_chk = capture_safe_chunked_lm_head_ce(
+        h_chk, w_chk, labels, softcap=softcap, ignore_index=-100, return_token_accuracy=True, chunk_size=13
+    )
+    loss_chk.backward()
+
+    torch.testing.assert_close(loss_chk, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_chk.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w_chk.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+    valid = labels != -100
+    expected_acc = ((logits_ref.detach().argmax(dim=-1) == labels) & valid).sum(dtype=torch.float32) / valid.sum(
+        dtype=torch.float32
+    )
+    assert acc_chk is not None
+    torch.testing.assert_close(acc_chk, expected_acc, rtol=1e-6, atol=1e-6)
+
+    # All-ignored labels must produce exact finite 0.0 loss and 0.0 gradients (zero NaN).
+    h_zero = torch.randn(8, 32, dtype=torch.float32, requires_grad=True)
+    w_zero = torch.randn(64, 32, dtype=torch.float32, requires_grad=True)
+    all_ignored = torch.full((8,), -100, dtype=torch.long)
+    loss_z, acc_z = capture_safe_chunked_lm_head_ce(
+        h_zero, w_zero, all_ignored, softcap=softcap, ignore_index=-100, return_token_accuracy=True, chunk_size=4
+    )
+    loss_z.backward()
+    assert loss_z.item() == 0.0 and acc_z is not None and acc_z.item() == 0.0
+    assert torch.equal(h_zero.grad, torch.zeros_like(h_zero))
+    assert torch.equal(w_zero.grad, torch.zeros_like(w_zero))
 
 
 if __name__ == "__main__":

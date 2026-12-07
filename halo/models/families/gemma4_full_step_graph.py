@@ -1,6 +1,6 @@
-"""Full-step static CUDA graph capture for small-batch Gemma 4 training (``HALO_GEMMA4_FULL_STEP_GRAPH``, on by
-default): captures FSDP2 all-gathers, all 30 layers (with sync-free EP2), capture-safe LM-head CE, backward,
-FSDP2 reduce-scatters, coalesced grad-norm, and GPU-step ``AdamWBF16`` into one graph at <=1024 tokens/rank."""
+"""Full-step static CUDA graph capture for small/medium-batch Gemma 4 training (``HALO_GEMMA4_FULL_STEP_GRAPH``, on
+by default): captures FSDP2 all-gathers, all 30 layers (with sync-free EP2), chunked capture-safe LM-head CE,
+backward, FSDP2 reduce-scatters, coalesced grad-norm, and GPU-step ``AdamWBF16`` into one graph at <=4096 tok/rank."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 FULL_STEP_GRAPH_ENV = "HALO_GEMMA4_FULL_STEP_GRAPH"
 FULL_STEP_GRAPH_MAX_TOKENS_ENV = "HALO_GEMMA4_FULL_STEP_GRAPH_MAX_TOKENS"
-DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS = 1024
+DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS = 4096
 # Eager warmup steps before capturing the whole training step so Triton/FA/NCCL/optimizer states stabilize.
 FULL_STEP_WARMUP_STEPS = 2
 
@@ -37,7 +37,7 @@ def full_step_graph_enabled() -> bool:
 
 
 def full_step_graph_max_tokens() -> int:
-    """Maximum per-rank token count eligible for full-step CUDA graph capture (default 1024)."""
+    """Maximum per-rank token count eligible for full-step CUDA graph capture (default 4096)."""
     return env_positive_int(FULL_STEP_GRAPH_MAX_TOKENS_ENV, DEFAULT_FULL_STEP_GRAPH_MAX_TOKENS)
 
 
