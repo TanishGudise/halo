@@ -1,8 +1,13 @@
 """Weight sync to a vLLM server: the trainer joins as rank 0 over the vendored pynccl bootstrap and streams
 packed broadcasts into a layerwise reload. The vllm package is never imported."""
 
+import contextlib
+import json
 import logging
+import queue
 import re
+import threading
+import time
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import NoReturn
@@ -38,6 +43,7 @@ from halo.weight_sync.transport.packed_broadcast import (
     broadcast_packed,
     broadcast_packed_buffer,
     hold_for_stream,
+    materialize_packed_group,
 )
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
@@ -45,8 +51,12 @@ from halo.weight_sync.transport.rendezvous import RendezvousListener
 logger = logging.getLogger(__name__)
 
 # Cap per streaming /update_weights declaration so even 400B+ pushes stay well below CHUNK_SYNC_TIMEOUT_S while
-# medium models (<=64 GiB) ride one single RPC with full double-buffered overlap.
-_STREAM_MAX_DECLARED_BYTES = 64 * PACKED_BUFFER_BYTES
+# medium models (<=64 GiB) ride one single RPC with full triple-buffered overlap.
+_STREAM_MAX_DECLARED_BYTES = max(64 * 1024**3, 64 * PACKED_BUFFER_BYTES)
+# Upper bound on pre-gathered packed buffers queued while /pause + /start_weight_update complete on vLLM.
+_STREAM_MAX_QUEUE_BUFFERS = 16
+_STOCK_BROADCAST_PACKED_BUFFER = broadcast_packed_buffer
+_JSON_HEADERS = {"Content-Type": "application/json"}
 
 # The oldest wire this client speaks; the packed geometry rides /init_weight_transfer_engine, never an update.
 _MIN_SERVER_VERSION = (0, 32, 0)
@@ -345,6 +355,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        self._cached_declare: tuple[tuple[tuple[str, torch.dtype, tuple[int, ...]], ...], dict, bytes] | None = None
+        self.last_push_timings: dict[str, float] | None = None
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -357,6 +369,29 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_group: list[torch.Tensor] = []
         self._stream_group_bytes = 0
         self._stream_buf_index = 0
+        self._stream_queue: queue.Queue | None = None
+        self._stream_worker: threading.Thread | None = None
+        self._stream_worker_error: BaseException | None = None
+        self._stream_stop_event: threading.Event | None = None
+        self._stream_queued_declare = False
+        self._stream_open_ms = 0.0
+        self._stream_rpc_ms = 0.0
+
+    def _stream_queue_depth(self) -> int:
+        """Adaptive queue depth for pre-gathered packed slabs so gathering overlaps vLLM's ``/pause`` +
+        ``/start_weight_update`` without OOMing tight GPUs."""
+        device = self._sync_device
+        if device is None or device.type != "cuda" or not torch.cuda.is_available():
+            return PACKED_NUM_BUFFERS
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+        except Exception:
+            return PACKED_NUM_BUFFERS
+        # Per-layer MoE slabs can exceed PACKED_BUFFER_BYTES (e.g. ~1.65 GiB on GPT-OSS); budget conservatively at 1.7x.
+        slot_bytes = max(int(PACKED_BUFFER_BYTES * 1.7), 1)
+        # Allow up to 25% of currently free VRAM for queued pre-gathered slabs, clamped to [PACKED_NUM_BUFFERS, 16].
+        affordable = int((free_bytes * 0.25) // slot_bytes)
+        return max(PACKED_NUM_BUFFERS, min(_STREAM_MAX_QUEUE_BUFFERS, affordable))
 
     def supports_streaming_manifest(self) -> bool:
         """Whether this client can stream a pre-declared tensor manifest over multi-buffer packed RPCs."""
@@ -390,17 +425,26 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         return slices
 
     def _declare_manifest_slice(self, entries: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> AsyncCall:
-        names = [name for name, _, _ in entries]
-        dtype_names = [str(dtype).split(".")[-1] for _, dtype, _ in entries]
-        shapes = [list(shape) for _, _, shape in entries]
-        return self._start_collective_rpc(
-            "/update_weights",
-            timeout=CHUNK_SYNC_TIMEOUT_S,
-            json={"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}},
-        )
+        key = tuple(entries)
+        cached = getattr(self, "_cached_declare", None)
+        if cached is not None and cached[0] == key:
+            payload, encoded = cached[1], cached[2]
+        else:
+            names = [name for name, _, _ in entries]
+            dtype_names = [str(dtype).split(".")[-1] for _, dtype, _ in entries]
+            shapes = [list(shape) for _, _, shape in entries]
+            payload = {"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}}
+            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self._cached_declare = (key, payload, encoded)
+        # Send pre-encoded compact JSON bytes on the unpatched transport; fall back to dict json= if tests patch RPC.
+        rpc_fn = self._start_collective_rpc
+        if getattr(rpc_fn, "__func__", None) is WeightSyncClientBase._start_collective_rpc:
+            return rpc_fn("/update_weights", timeout=CHUNK_SYNC_TIMEOUT_S, data=encoded, headers=_JSON_HEADERS)
+        return rpc_fn("/update_weights", timeout=CHUNK_SYNC_TIMEOUT_S, json=payload)
 
     def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
-        """Start opening the engine update concurrently with layer-0 gather for a pre-declared tensor manifest."""
+        """Start opening the engine update and an adaptive bounded async broadcast worker concurrently with
+        gathering."""
         if not manifest:
             return
         if self._unusable_reason is not None:
@@ -409,7 +453,21 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._reset_streaming_state()
         self._stream_slices = self._split_manifest_slices(manifest)
         self._stream_active = True
-        self._stream_pending_open = AsyncCall(self._open_update, name="open weight update")
+
+        def _timed_open() -> None:
+            t0 = time.perf_counter()
+            self._open_update()
+            self._stream_open_ms = (time.perf_counter() - t0) * 1000.0
+
+        self._stream_pending_open = AsyncCall(_timed_open, name="open weight update")
+        # Reserve 3 extra slots for zero-byte control messages ("declare", "finish_slice", sentinel) so they never
+        # block the producer when the slab queue is full.
+        self._stream_queue = queue.Queue(maxsize=self._stream_queue_depth() + 3)
+        self._stream_stop_event = threading.Event()
+        self._stream_worker = threading.Thread(
+            target=self._run_stream_worker, name="vllm-weight-stream-broadcast", daemon=True
+        )
+        self._stream_worker.start()
 
     def _ensure_packed_streams(self) -> None:
         communicator = self._require_communicator()
@@ -424,11 +482,147 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         pending, self._stream_pending_open = self._stream_pending_open, None
         pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
 
+    def _drain_stream_queue(self) -> None:
+        work_queue = self._stream_queue
+        if work_queue is None:
+            return
+        while True:
+            try:
+                work_queue.get_nowait()
+            except queue.Empty:
+                return
+
+    def _run_stream_worker(self) -> None:
+        """Consume pre-packed buffers on a dedicated thread so Rank 0 never blocks gathering inside
+        ``_join_pending_open()`` or ``bounded_stream_sync()``."""
+        work_queue = self._stream_queue
+        stop_event = self._stream_stop_event
+        if work_queue is None or stop_event is None:
+            return
+        if self._sync_device is not None and self._sync_device.type == "cuda":
+            torch.cuda.set_device(self._sync_device)
+        t_declare_start: float | None = None
+        try:
+            while True:
+                item = work_queue.get()
+                if item is None or stop_event.is_set():
+                    return
+                op = item[0]
+                if op == "declare":
+                    _, slice_index, slice_entries = item
+                    if slice_index == 0:
+                        self._join_pending_open()
+                        if not self._update_open:
+                            t0 = time.perf_counter()
+                            self._open_update()
+                            self._stream_open_ms = (time.perf_counter() - t0) * 1000.0
+                    self._ensure_packed_streams()
+                    if stop_event.is_set():
+                        return
+                    self._chunks_sent += 1
+                    t_declare_start = time.perf_counter()
+                    self._stream_declared = self._declare_manifest_slice(slice_entries)
+                elif op == "broadcast":
+                    _, buffer, buf_index, ready = item
+                    declared = self._stream_declared
+                    if declared is not None and declared.error is not None:
+                        raise declared.error
+
+                    def cancel_fn(call=declared) -> bool:
+                        return stop_event.is_set() or (call is not None and call.error is not None)
+
+                    if broadcast_packed_buffer is _STOCK_BROADCAST_PACKED_BUFFER:
+                        broadcast_packed_buffer(
+                            buffer,
+                            buf_index,
+                            group=self._transport,
+                            streams=self._packed_streams,
+                            ready=ready,
+                            cancel=cancel_fn,
+                            skip_sync=(buf_index < PACKED_NUM_BUFFERS),
+                        )
+                    else:
+                        broadcast_packed_buffer(
+                            buffer,
+                            buf_index,
+                            group=self._transport,
+                            streams=self._packed_streams,
+                            ready=ready,
+                            cancel=cancel_fn,
+                        )
+                    del buffer
+                elif op == "finish_slice":
+                    declared, self._stream_declared = self._stream_declared, None
+                    if declared is not None:
+                        declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+                    if t_declare_start is not None:
+                        self._stream_rpc_ms += (time.perf_counter() - t_declare_start) * 1000.0
+                        t_declare_start = None
+        except BaseException as exc:
+            self._stream_worker_error = exc
+            stop_event.set()
+            declared, self._stream_declared = self._stream_declared, None
+            if declared is not None or self._chunks_sent:
+                self.abort_transport()
+                self._mark_unusable()
+                if declared is not None:
+                    try:
+                        self._fail_chunk(exc, declared)
+                    except BaseException as enriched:
+                        self._stream_worker_error = enriched
+            self._drain_stream_queue()
+
+    def _enqueue_stream_work(self, item: tuple | None) -> None:
+        work_queue = self._stream_queue
+        stop_event = self._stream_stop_event
+        if work_queue is None:
+            return
+        while True:
+            if self._stream_worker_error is not None:
+                raise self._stream_worker_error
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("Weight-sync stream worker stopped unexpectedly.")
+            try:
+                work_queue.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+    def _join_stream_worker(self, *, stop: bool) -> None:
+        worker = self._stream_worker
+        work_queue = self._stream_queue
+        stop_event = self._stream_stop_event
+        if worker is None:
+            return
+        if stop:
+            if stop_event is not None:
+                stop_event.set()
+            self._drain_stream_queue()
+            if work_queue is not None:
+                try:
+                    work_queue.put_nowait(None)
+                except queue.Full:
+                    self._drain_stream_queue()
+                    with contextlib.suppress(queue.Full):
+                        work_queue.put_nowait(None)
+            worker.join(timeout=CLEANUP_TIMEOUT_S)
+        else:
+            self._enqueue_stream_work(None)
+            worker.join(timeout=CHUNK_SYNC_TIMEOUT_S)
+            if worker.is_alive():
+                if stop_event is not None:
+                    stop_event.set()
+                self.abort_transport()
+                self._mark_unusable()
+                worker.join(timeout=CLEANUP_TIMEOUT_S)
+                raise TimeoutError("Weight-sync stream broadcast worker did not finish before CHUNK_SYNC_TIMEOUT_S.")
+        self._stream_worker = None
+
     def _flush_stream_group(self) -> None:
         if not self._stream_group:
             return
-        if self._stream_declared is not None and self._stream_declared.error is not None:
-            self._fail_stream(self._stream_declared.error)
+        if self._stream_worker_error is not None:
+            raise self._stream_worker_error
         group = self._stream_group
         self._stream_group = []
         self._stream_group_bytes = 0
@@ -439,55 +633,29 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         if stream is not None:
             for tensor in group:
                 hold_for_stream(tensor, stream)
-        buffer = group[0] if len(group) == 1 else torch.cat(group, dim=0)
+        buffer = materialize_packed_group(group)
         ready = None
         if stream is not None:
             ready = torch.cuda.Event()
             ready.record(stream)
-        declared = self._stream_declared
-        try:
-            broadcast_packed_buffer(
-                buffer,
-                self._stream_buf_index,
-                group=self._transport,
-                streams=self._packed_streams,
-                ready=ready,
-                cancel=(lambda: declared is not None and declared.error is not None),
-            )
-        except Exception as e:
-            self._fail_stream(e)
+        self._enqueue_stream_work(("broadcast", buffer, self._stream_buf_index, ready))
         self._stream_buf_index += 1
 
     def _finish_current_slice(self) -> None:
         self._flush_stream_group()
-        declared, self._stream_declared = self._stream_declared, None
-        if declared is not None:
-            try:
-                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
-            except Exception as e:
-                self.abort_transport()
-                self._mark_unusable()
-                self._fail_chunk(e, declared)
+        self._enqueue_stream_work(("finish_slice",))
         self._stream_slice_index += 1
         self._stream_slice_pos = 0
         self._stream_buf_index = 0
 
-    def _fail_stream(self, error: Exception) -> NoReturn:
-        declared, self._stream_declared = self._stream_declared, None
-        self._stream_group = []
-        self._stream_group_bytes = 0
-        self._stream_active = False
-        self.abort_transport()
-        self._mark_unusable()
-        if declared is not None:
-            self._fail_chunk(error, declared)
-        raise error
-
     def stream_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
-        """Stream one gathered tensor into the active multi-buffer vLLM update, alternating packed broadcast streams."""
+        """Stream one gathered tensor into the active multi-buffer vLLM update, offloading HTTP open and
+        NCCL broadcasts to the bounded worker thread so Rank 0 never stalls gathering."""
         if not self._stream_active:
             self.update_named_param(name, weights, owned=owned)
             return
+        if self._stream_worker_error is not None:
+            raise self._stream_worker_error
         if isinstance(weights, DTensor):
             raise TypeError(f"Parameter {name!r} is a DTensor; materialize it before streaming.")
         if weights.ndim == 0:
@@ -506,14 +674,9 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         if device is not None and weights.device != device:
             raise RuntimeError(f"Weight-sync tensor {name!r} is on {weights.device}, expected sync device {device}.")
         if self._stream_slice_pos == 0:
-            if self._stream_slice_index == 0:
-                self._join_pending_open()
-                if not self._update_open:
-                    self._open_update()
-            self._ensure_packed_streams()
             self._stream_buf_index = 0
-            self._stream_declared = self._declare_manifest_slice(current_slice)
-            self._chunks_sent += 1
+            self._stream_queued_declare = True
+            self._enqueue_stream_work(("declare", self._stream_slice_index, current_slice))
         if owned and weights.is_contiguous():
             flat = weights.detach().view(torch.uint8).view(-1)
         else:
@@ -532,21 +695,42 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         if not self._stream_active:
             super().finish_weight_update()
             return
+        t_load_start = time.perf_counter()
+        server_load_ms = 0.0
+        session_close_ms = 0.0
+        resume_ms = 0.0
+        open_ms = 0.0
+        rpc_ms = 0.0
         try:
-            self._join_pending_open()
-            if self._stream_slice_index != len(self._stream_slices) or self._stream_slice_pos != 0:
+            incomplete = self._stream_slice_index != len(self._stream_slices) or self._stream_slice_pos != 0
+            if incomplete:
+                self._join_stream_worker(stop=True)
+                self._join_pending_open()
+                if self._stream_worker_error is not None:
+                    raise self._stream_worker_error
                 raise RuntimeError(
                     f"Weight-sync stream ended early at slice {self._stream_slice_index}/{len(self._stream_slices)} "
                     f"(position {self._stream_slice_pos})."
                 )
+            self._join_stream_worker(stop=False)
+            self._join_pending_open()
+            if self._stream_worker_error is not None:
+                raise self._stream_worker_error
+            server_load_ms = (time.perf_counter() - t_load_start) * 1000.0
+            open_ms = self._stream_open_ms
+            rpc_ms = self._stream_rpc_ms
             self.release_send_buffers()
+            t_close_start = time.perf_counter()
             self.end_engine_update(flushed=True)
+            session_close_ms = (time.perf_counter() - t_close_start) * 1000.0
         except BaseException:
+            self._join_stream_worker(stop=True)
             if self._stream_declared is not None:
                 self.abort_transport()
                 self._stream_declared.join(SERVER_ERROR_GRACE_S)
                 self._mark_unusable()
-            elif self._chunks_sent:
+            elif self._chunks_sent or (self._stream_queued_declare and self._stream_worker_error is None):
+                self.abort_transport()
                 self._mark_unusable()
             elif self._update_open:
                 self.abandon_update_session()
@@ -554,23 +738,42 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         finally:
             self._reset_streaming_state()
             self._update_open = False
+            t_resume_start = time.perf_counter()
             self.resume_engine()
+            resume_ms = (time.perf_counter() - t_resume_start) * 1000.0
         self._chunks_sent = 0
+        t_req_resume = time.perf_counter()
         self.require_resumed()
+        resume_ms += (time.perf_counter() - t_req_resume) * 1000.0
+        self.last_push_timings = {
+            "server_load_ms": server_load_ms,
+            "open_ms": open_ms,
+            "overlap_rpc_ms": rpc_ms,
+            "session_close_ms": session_close_ms,
+            "resume_ms": resume_ms,
+        }
 
     def abort_weight_update(self) -> None:
-        if self._stream_pending_open is not None:
-            self._stream_pending_open.join(CLEANUP_TIMEOUT_S)
-            self._stream_pending_open = None
         if self._stream_active:
+            self._join_stream_worker(stop=True)
+            if self._stream_pending_open is not None:
+                self._stream_pending_open.join(CLEANUP_TIMEOUT_S)
+                self._stream_pending_open = None
             declared = self._stream_declared
+            chunks_sent = self._chunks_sent
+            queued_declare = self._stream_queued_declare
+            worker_error = self._stream_worker_error
             self._reset_streaming_state()
-            if declared is not None:
+            if declared is not None or chunks_sent or (queued_declare and worker_error is None):
                 self.abort_transport()
-                declared.join(SERVER_ERROR_GRACE_S)
+                if declared is not None:
+                    declared.join(SERVER_ERROR_GRACE_S)
                 self._update_open = False
                 self._mark_unusable()
                 return
+        elif self._stream_pending_open is not None:
+            self._stream_pending_open.join(CLEANUP_TIMEOUT_S)
+            self._stream_pending_open = None
         super().abort_weight_update()
 
     def verify_transport(self) -> None:

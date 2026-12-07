@@ -226,13 +226,14 @@ def test_plan_streaming_manifest_returns_none_on_cpu_and_predicts_interleaved_sh
     layer = _PlanStubLayer()
     # Non-CUDA sync device cleanly declines streaming.
     assert plan_streaming_manifest({"mlp": layer}, [], None, peft_prefix=None, sync_device=torch.device("cpu")) is None
-    # Directly verify shape prediction helper against INTERLEAVED_GLU layout (EP=2 doubles experts 4 -> 8).
+    # Directly verify shape prediction helper against INTERLEAVED_GLU layout (EP=2 doubles experts 4 -> 8);
+    # down_proj precedes the 2x larger gate_up_proj so layer slabs flush cleanly at the layer boundary.
     predicted = weight_gather._predict_ep_layer_manifest(
         "mlp", layer, peft_prefix=None, sync_device=torch.device("cpu")
     )
     assert predicted == [
-        ("mlp.experts.gate_up_proj", torch.bfloat16, (8, 6, 16)),
         ("mlp.experts.down_proj", torch.bfloat16, (8, 8, 6)),
+        ("mlp.experts.gate_up_proj", torch.bfloat16, (8, 6, 16)),
     ]
 
 

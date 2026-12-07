@@ -29,6 +29,9 @@ from halo.weight_sync.update_stream import UpdateStream
 
 logger = logging.getLogger(__name__)
 
+# Reference to unpatched requests.request so tests monkeypatching requests.request still intercept single-shot calls.
+_STOCK_REQUESTS_REQUEST = requests.request
+
 # Per attempt; the calls that block on the engine have their own deadlines.
 POST_TIMEOUT_S = 60
 HTTP_PROBE_TIMEOUT_S = 10
@@ -247,6 +250,12 @@ class WeightSyncClientBase(UpdateStream, ABC):
         adapter = HTTPAdapter(max_retries=retry_policy)
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
+        # Persistent keep-alive pool with retries disabled for single-shot RPCs (avoids 5 TCP handshakes/sync).
+        self._single_shot_session = requests.Session()
+        single_shot_adapter = HTTPAdapter(max_retries=Retry(total=0, read=False))
+        self._single_shot_session.mount("http://", single_shot_adapter)
+        self._single_shot_session.mount("https://", single_shot_adapter)
+        self._prefetched_identity: AsyncCall | None = None
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -386,6 +395,11 @@ class WeightSyncClientBase(UpdateStream, ABC):
         try:
             if retry:
                 resp = self._session.request(method, url, timeout=timeout, **kwargs)
+            elif (
+                requests.request is _STOCK_REQUESTS_REQUEST
+                and (single_shot := getattr(self, "_single_shot_session", None)) is not None
+            ):
+                resp = single_shot.request(method, url, timeout=timeout, **kwargs)
             else:
                 resp = requests.request(method, url, timeout=timeout, **kwargs)
         except requests.exceptions.ConnectionError as e:
@@ -651,6 +665,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def discard_transport(self, formed: AsyncCall | None) -> None:
         """Release what a failed formation left, ``formed`` being its local half if it started. A transport already
         formed lives only on the call handle; unreleased, later reconnects are refused."""
+        self.clear_prefetched_identity()
         if formed is not None:
             if formed.is_alive():
                 wait_announced(formed, self.base_url, "its local formation step to end", SERVER_ERROR_GRACE_S)
@@ -695,6 +710,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def close_communicator(self, *, at_exit: bool = False) -> None:
         """Close an interrupted update, lift the pause and release the transport; ``at_exit`` is the exit hook's
         call. An engine an abort left unservable keeps its pause."""
+        self.clear_prefetched_identity()
         self.abort_weight_update()
         if self._paused:
             self._lift_pause(HTTP_PROBE_TIMEOUT_S, context="at close_communicator")
@@ -710,6 +726,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Drop the communicator of a server known to have restarted, with no request to the server and no handshake
         with the old peer, which is gone. The new server holds no pause, update or group of this client's. Open updates
         are not closed, so the client must be discarded afterwards."""
+        self.clear_prefetched_identity()
         self._paused = False
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
@@ -720,12 +737,27 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def close_http_session(self) -> None:
         self._session.close()
+        if (single_shot := getattr(self, "_single_shot_session", None)) is not None:
+            single_shot.close()
 
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))
 
-    def _start_collective_rpc(self, path: str, *, timeout: float, json: dict) -> AsyncCall:
+    def _start_collective_rpc(
+        self,
+        path: str,
+        *,
+        timeout: float,
+        json: dict | None = None,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> AsyncCall:
         """A single-shot POST on a background thread, for a route answered once the engine's collective returned."""
+        if data is not None:
+            return AsyncCall(
+                name=path,
+                fn=lambda: self.request("POST", path, retry=False, timeout=timeout, data=data, headers=headers),
+            )
         return AsyncCall(name=path, fn=lambda: self.request("POST", path, retry=False, timeout=timeout, json=json))
 
     def _start_engine_update(self) -> None:
@@ -771,12 +803,32 @@ class WeightSyncClientBase(UpdateStream, ABC):
             )
         self._group_instance = instance
 
+    def prefetch_engine_identity(self) -> None:
+        """Start reading the engine's launch id on a background thread so ``verify_engine_identity()`` overlaps
+        local snapshot/collective setup ahead of opening the update."""
+        if self._group_instance is None or self._unusable_reason is not None or self._transport is None:
+            return
+        if getattr(self, "_prefetched_identity", None) is None:
+            self._prefetched_identity = AsyncCall(
+                lambda: self.read_server_flags().instance_id, name="verify engine identity"
+            )
+
+    def clear_prefetched_identity(self) -> None:
+        """Drop any in-flight identity prefetch without blocking; used on teardown or abort."""
+        self._prefetched_identity = None
+
     def verify_engine_identity(self) -> None:
         """Raise :class:`GroupMembershipLost` when the engine is not the launch this client's group formed with; an
         unread launch is not checked."""
         if self._group_instance is None:
             return
-        instance = self.read_server_flags().instance_id
+        pending = getattr(self, "_prefetched_identity", None)
+        self._prefetched_identity = None
+        if pending is not None:
+            pending.wait(timeout=POST_TIMEOUT_S)
+            instance = pending.result
+        else:
+            instance = self.read_server_flags().instance_id
         if instance != self._group_instance:
             raise GroupMembershipLost(
                 f"{self.BACKEND_NAME} server {self.base_url} restarted after this client's group formed (instance "

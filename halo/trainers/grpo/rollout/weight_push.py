@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from functools import partial
 from typing import Protocol
 
 import torch
+import torch.distributed as dist
 from accelerate.utils import is_peft_model
 from transformers.core_model_loading import rename_source_key
 
@@ -39,7 +41,7 @@ from halo.models.moe.balancing import (
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
-from halo.runtime.collectives import collective_side_stream
+from halo.runtime.collectives import collective_device, collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
@@ -51,7 +53,10 @@ from halo.trainers.grpo.rollout.weight_dirty_tracker import (
     session_rotated_during_sync,
 )
 from halo.trainers.grpo.rollout.weight_gather import (
+    _DENSE_GATHER_BATCH_BYTES,
+    gather_layer_dense_buckets,
     iter_gathered_dense_weights,
+    partition_dense_by_ep_layer,
     plan_streaming_manifest,
     start_fast_ep_gather,
     supports_fast_ep_gather,
@@ -83,10 +88,11 @@ def _dense_params(
     """All but the EP experts and the hand-sliced TP shards, which are not DTensors and go gathered through the
     drain."""
     hand_sliced = hand_sliced_suffixes(model)
+    ep_prefixes = tuple((f"{root}.", len(root) + 1, layer) for root, layer in ep_layers.items())
     for name, param in model.named_parameters():
         expert = any(
-            name.startswith(root + ".") and layer.is_expert_param(name[len(root) + 1 :])
-            for root, layer in ep_layers.items()
+            name.startswith(prefix) and layer.is_expert_param(name[prefix_len:])
+            for prefix, prefix_len, layer in ep_prefixes
         )
         if expert or (hand_sliced and name.endswith(hand_sliced)):
             continue
@@ -651,6 +657,160 @@ def _send_dense_weights(
         forwarder.flush()
 
 
+def _send_interleaved_ep_and_dense(
+    model: torch.nn.Module,
+    ep_layers: dict[str, EPMoELayerBase],
+    dense_items: list[tuple[str, torch.nn.Parameter]],
+    forwarder: _HubForwarder | None,
+    folds: LoraFolds,
+    model_config,
+    guard: DeferredRankFailure,
+    *,
+    all_ep_layers: dict[str, EPMoELayerBase],
+    all_dense_ids: set[int],
+    peft_prefix: str | None,
+    buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
+    forwarding_rank: int = FORWARDING_RANK,
+) -> None:
+    """COLLECTIVE. Layer-interleaved streaming schedule: push large global dense params first (zero-copy), then chunk
+    EP decoder layers so each chunk's ``Shard(0)`` dense weights coalesce into a single FSDP2 collective (never
+    fragmenting on replicated ``sinks``) and pack directly at the front of each layer's EP expert wire slab. Hides
+    vLLM's per-layer Python layerwise-reload CPU overhead inside the multi-stream expert NVLink broadcasts."""
+    resolved_buffers = (
+        buffer_entries
+        if buffer_entries is not None
+        else [
+            (layer_name, layer, attr)
+            for layer_name, layer in ep_layers.items()
+            for attr in _engine_loaded_buffer_attrs(layer, model_config)
+        ]
+    )
+    partition = partition_dense_by_ep_layer(ep_layers, dense_items, resolved_buffers)
+    stream = collective_side_stream()
+
+    if partition.large_global_dense:
+        for name, data, is_owned in iter_gathered_dense_weights(
+            partition.large_global_dense,
+            folds,
+            dst=forwarding_rank,
+            retain=(forwarder is not None),
+            stream=stream,
+            guard=guard,
+        ):
+            if forwarder is not None and data is not None:
+                forwarder.send(name, data, owned=is_owned)
+            del data
+
+    if partition.extra_buffers:
+        _send_engine_loaded_buffers(ep_layers, forwarder, model_config, buffer_entries=partition.extra_buffers)
+
+    # Chunk EP layers deterministically across all ranks so pre-gathered dense buckets stay <= 1 GiB peak VRAM.
+    layer_list = list(ep_layers.items())
+    layer_chunks: list[list[tuple[str, EPMoELayerBase]]] = []
+    cur_chunk: list[tuple[str, EPMoELayerBase]] = []
+    cur_bytes = 0
+    for layer_name, layer in layer_list:
+        l_bytes = sum(
+            param.numel() * param.dtype.itemsize
+            if not hasattr(param.data, "_local_tensor")
+            else int(torch.Size(param.shape).numel()) * param.dtype.itemsize
+            for _, param in partition.layer_dense[layer_name]
+        )
+        if cur_chunk and cur_bytes + l_bytes > _DENSE_GATHER_BATCH_BYTES:
+            layer_chunks.append(cur_chunk)
+            cur_chunk, cur_bytes = [], 0
+        cur_chunk.append((layer_name, layer))
+        cur_bytes += l_bytes
+    if cur_chunk:
+        layer_chunks.append(cur_chunk)
+
+    ahead = weight_sync_gather_ahead()
+    ep_stream = stream if ahead else None
+
+    for chunk in layer_chunks:
+        retain_dense = forwarder is not None and guard.reason is None
+        dense_buckets = gather_layer_dense_buckets(
+            [(lname, partition.layer_dense[lname]) for lname, _ in chunk],
+            folds,
+            dst=forwarding_rank,
+            retain=retain_dense,
+            stream=stream,
+            guard=guard,
+            peft_prefix=peft_prefix,
+            ep_layers=all_ep_layers,
+        )
+        # Materialize any per-layer engine-loaded buffers collectively and append after layer dense weights.
+        for lname, _ in chunk:
+            for buf_layer_name, buf_layer, attr in partition.layer_buffers[lname]:
+                buf = _engine_loaded_buffer(buf_layer, attr)
+                data = materialize_dtensor(buf)
+                if retain_dense:
+                    full_name = f"{buf_layer_name}.{attr}"
+                    keep = True
+                    if peft_prefix is not None:
+                        hub_name = f"{buf_layer_name}.{buf_layer.FAMILY.to_hub_key(attr)}"
+                        keep = plain_peft_param_name(hub_name, peft_prefix) is not None
+                    if keep:
+                        dense_buckets[lname].append((full_name, data))
+                del data
+
+        issued: deque = deque()
+
+        def issue_layer(idx: int, _chunk=chunk, _buckets=dense_buckets, _issued=issued) -> None:
+            retain = forwarder is not None and guard.reason is None
+            lname, layer = _chunk[idx]
+            prefix = _buckets.pop(lname, []) if retain else []
+            layer_device = next((p.device for p in layer.parameters()), torch.device("cuda"))
+            gather = partial(
+                start_fast_ep_gather,
+                layer,
+                device=layer_device,
+                merge_lora=True,
+                retain=retain,
+                dst=forwarding_rank,
+                stream=ep_stream,
+                prefix_tensors=prefix,
+            )
+            _issued.append(guard.run(gather) if retain else gather())
+            del prefix
+
+        for idx in range(min(ahead, len(chunk))):
+            issue_layer(idx)
+        for idx, (layer_name, _) in enumerate(chunk):
+            if idx + ahead < len(chunk):
+                issue_layer(idx + ahead)
+            pending = issued.popleft()
+            if forwarder is not None and pending is not None:
+                finished = guard.run(pending.finish_with_prefix)
+                if finished is None:
+                    prefix_views, gathered, owned_keys = [], None, frozenset()
+                else:
+                    prefix_views, gathered, owned_keys = finished
+            else:
+                if pending is not None:
+                    pending.finish()
+                prefix_views, gathered, owned_keys = [], None, frozenset()
+            del pending
+            if forwarder is not None and (prefix_views or gathered):
+                for pname, pview in prefix_views:
+                    forwarder.send(pname, pview, bounded=False, owned=True)
+                if gathered:
+                    for param_name, param_data in gathered.items():
+                        forwarder.send(
+                            f"{layer_name}.{param_name}",
+                            param_data,
+                            bounded=False,
+                            owned=param_name in owned_keys,
+                        )
+                forwarder.flush()
+            del prefix_views, gathered
+        dense_buckets.clear()
+
+    _reject_unpushed_folds(model, folds, all_dense_ids)
+    if forwarder is not None:
+        forwarder.flush()
+
+
 def _try_begin_streaming_update(
     sender: WeightSyncSender,
     forwarder: _HubForwarder,
@@ -662,13 +822,14 @@ def _try_begin_streaming_update(
     *,
     all_ep_layers: dict[str, EPMoELayerBase] | None = None,
     buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
-) -> None:
+    interleave_dense: bool = False,
+) -> bool:
     """Enable overlapped multi-buffer vLLM streaming when the sender supports it and the manifest is static."""
     if forwarder.has_conversions or hand_sliced_suffixes(model):
-        return
+        return False
     checker = getattr(sender, "supports_streaming_manifest", None)
     if not (callable(checker) and checker()):
-        return
+        return False
     manifest = plan_streaming_manifest(
         ep_layers,
         dense_items,
@@ -677,10 +838,13 @@ def _try_begin_streaming_update(
         sync_device=getattr(sender, "sync_device", None),
         all_ep_layers=all_ep_layers,
         buffer_entries=buffer_entries,
+        interleave_dense=interleave_dense,
     )
     if manifest:
         sender.begin_streaming_update(manifest)
         forwarder.enable_streaming()
+        return True
+    return False
 
 
 def gather_and_send_weights(
@@ -750,8 +914,10 @@ def gather_and_send_weights(
             guard.reject()
             return plan
 
+    can_interleave = bool(active_ep) and fp8_plan is None and not hand_sliced_suffixes(model)
+    interleaved_streaming = False
     if forwarder is not None and sender is not None and fp8_plan is None:
-        guard.run(
+        started = guard.run(
             partial(
                 _try_begin_streaming_update,
                 sender,
@@ -763,19 +929,42 @@ def gather_and_send_weights(
                 peft_prefix,
                 all_ep_layers=ep_layers,
                 buffer_entries=active_buffers,
+                interleave_dense=can_interleave,
             )
         )
-    _send_ep_expert_weights(active_ep, forwarder, guard)
-    _send_engine_loaded_buffers(active_ep, forwarder, model_config, buffer_entries=active_buffers)
-    _send_dense_weights(
-        model,
-        active_ep,
-        forwarder,
-        folds,
-        dense_items=active_dense,
-        all_dense_ids=all_dense_ids,
-        guard=guard,
-    )
+        interleaved_streaming = bool(started) and can_interleave
+
+    if can_interleave and dist.is_initialized() and dist.get_world_size() > 1:
+        flag = torch.tensor([1 if interleaved_streaming else 0], dtype=torch.uint8, device=collective_device())
+        dist.broadcast(flag, src=FORWARDING_RANK)
+        interleaved_streaming = bool(flag.item())
+
+    if interleaved_streaming:
+        _send_interleaved_ep_and_dense(
+            model,
+            active_ep,
+            active_dense,
+            forwarder,
+            folds,
+            model_config,
+            guard,
+            all_ep_layers=ep_layers,
+            all_dense_ids=all_dense_ids,
+            peft_prefix=peft_prefix,
+            buffer_entries=active_buffers,
+        )
+    else:
+        _send_ep_expert_weights(active_ep, forwarder, guard)
+        _send_engine_loaded_buffers(active_ep, forwarder, model_config, buffer_entries=active_buffers)
+        _send_dense_weights(
+            model,
+            active_ep,
+            forwarder,
+            folds,
+            dense_items=active_dense,
+            all_dense_ids=all_dense_ids,
+            guard=guard,
+        )
     guard.reject()
     return plan
 
@@ -797,6 +986,16 @@ def _reject_missing_client() -> None:
     )
 
 
+def _sender_needs_co_load_scope(sender: object) -> bool:
+    clients = getattr(sender, "_clients", None)
+    if clients is not None:
+        return any(_sender_needs_co_load_scope(client) for client in clients)
+    members = getattr(sender, "_members", None)
+    if members is not None:
+        return any(_sender_needs_co_load_scope(member) for member in members)
+    return bool(getattr(sender, "CO_LOADED_PARAM_GROUPS", ()))
+
+
 def sync_weights_to_client(
     model: torch.nn.Module,
     client: WeightSyncSender | None,
@@ -816,10 +1015,16 @@ def sync_weights_to_client(
     if forwarding and client is None:
         flush.run(_reject_missing_client)
     if sender is not None:
-        sender.scope_co_load_groups(name for name, _ in model.named_modules())
+        # Overlap engine identity HTTP probe (GET /server_info) with FSDP2 reshard + dirty snapshot + consensus.
+        prefetch = getattr(sender, "prefetch_engine_identity", None)
+        if callable(prefetch):
+            prefetch()
+        if _sender_needs_co_load_scope(sender):
+            sender.scope_co_load_groups(name for name, _ in model.named_modules())
     if not fold_adapters or precision != "bf16":
         # Non-folded base pushes or quantized pushes replace engine state outside the bf16 folded incremental baseline.
         clear_confirmed_sync_state(model)
+    t_sync_start = time.perf_counter()
     try:
         plan = gather_and_send_weights(
             model, sender, fold_adapters=fold_adapters, precision=precision, incremental=incremental
@@ -828,17 +1033,48 @@ def sync_weights_to_client(
         clear_confirmed_sync_state(model)
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
+            clear_prefetched = getattr(sender, "clear_prefetched_identity", None)
+            if callable(clear_prefetched):
+                clear_prefetched()
             sender.abort_weight_update()
         raise
+    trainer_gather_ms = (time.perf_counter() - t_sync_start) * 1000.0
     # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
     sent_any = plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
     if sender is not None and sent_any:
+        t_finish_start = time.perf_counter()
         flush.run(partial(_finish_and_close, sender))
+        finish_wall_ms = (time.perf_counter() - t_finish_start) * 1000.0
+    else:
+        finish_wall_ms = 0.0
     try:
         flush.reject()
     except BaseException:
         clear_confirmed_sync_state(model)
         raise
+
+    if sender is not None and sent_any:
+        total_ms = (time.perf_counter() - t_sync_start) * 1000.0
+        timings = getattr(sender, "last_push_timings", None)
+        if isinstance(timings, dict):
+            server_load_ms = timings.get("server_load_ms", 0.0)
+            open_ms = timings.get("open_ms", 0.0)
+            overlap_rpc_ms = timings.get("overlap_rpc_ms", 0.0)
+            session_close_ms = timings.get("session_close_ms", 0.0)
+            resume_ms = timings.get("resume_ms", 0.0)
+            logger.info(
+                f"Weight sync phases (total={total_ms:.1f}ms): "
+                f"trainer_gather={trainer_gather_ms:.1f}ms, "
+                f"server_load={server_load_ms:.1f}ms (open={open_ms:.1f}ms, overlap_rpc={overlap_rpc_ms:.1f}ms), "
+                f"session_close={session_close_ms:.1f}ms, "
+                f"resume={resume_ms:.1f}ms"
+            )
+        else:
+            logger.info(
+                f"Weight sync phases (total={total_ms:.1f}ms): "
+                f"trainer_gather={trainer_gather_ms:.1f}ms, "
+                f"server_load=0.0ms, session_close={finish_wall_ms:.1f}ms, resume=0.0ms"
+            )
 
     if (
         _allow_rotated_retry

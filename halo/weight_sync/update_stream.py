@@ -72,6 +72,9 @@ class UpdateStream(ABC):
 
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow the co-load groups to the members the pushed model's modules declare."""
+        if not self.CO_LOADED_PARAM_GROUPS:
+            self._co_load_groups = ()
+            return
         self._co_load_groups = declared_co_load_groups(self.CO_LOADED_PARAM_GROUPS, module_names)
 
     def buffer_param(self, name: str, snapshot: torch.Tensor) -> None:

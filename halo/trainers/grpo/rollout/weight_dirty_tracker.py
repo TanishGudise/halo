@@ -60,13 +60,27 @@ class IncrementalSyncPlan:
     start_session_id: object
 
 
-# Lowercase mutable module state: model -> last confirmed sync state on this rank.
+@dataclass(frozen=True)
+class _StaticSyncLayout:
+    """Cached per-model hub naming and atomic-reload-group layout; invalidated if parameter structure changes."""
+
+    key: tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, str], ...], str | None]
+    combined_hub_names: tuple[str | None, ...]
+    combined_group_keys: tuple[str | None, ...]
+    emitted_dense_total: int
+    coload_key: tuple[tuple[str, ...], ...] = ()
+    members_by_coload: tuple[tuple[int, ...], ...] = ()
+
+
+# Lowercase mutable module state: model -> last confirmed sync state / static layout cache on this rank.
 _confirmed_sync_state: weakref.WeakKeyDictionary[torch.nn.Module, _ConfirmedSyncState] = weakref.WeakKeyDictionary()
+_static_sync_layout: weakref.WeakKeyDictionary[torch.nn.Module, _StaticSyncLayout] = weakref.WeakKeyDictionary()
 
 
 def clear_confirmed_sync_state(model: torch.nn.Module) -> None:
     """Drop any confirmed incremental sync state for ``model``, forcing a 100% full push on the next sync."""
     _confirmed_sync_state.pop(model, None)
+    _static_sync_layout.pop(model, None)
 
 
 def record_confirmed_sync_state(model: torch.nn.Module, snapshot: ModelWeightSnapshot, *, session_id: object) -> None:
@@ -222,25 +236,85 @@ def _atomic_reload_group_key(hub_name: str, container_paths: set[str]) -> str:
     return ".".join(parts[:-1])
 
 
+def _build_members_by_coload(
+    hub_names: Sequence[str | None],
+    co_load_groups: Sequence[Sequence[str]],
+) -> tuple[tuple[int, ...], ...]:
+    if not co_load_groups:
+        return ()
+    members: dict[tuple[int, str], list[int]] = {}
+    for idx, hub_name in enumerate(hub_names):
+        if hub_name is None:
+            continue
+        for group_idx, suffixes in enumerate(co_load_groups):
+            for suffix in suffixes:
+                if hub_name == suffix or hub_name.endswith("." + suffix):
+                    prefix = hub_name[: len(hub_name) - len(suffix)]
+                    members.setdefault((group_idx, prefix), []).append(idx)
+                    break
+    return tuple(tuple(indices) for indices in members.values() if len(indices) > 1)
+
+
+def _get_static_sync_layout(
+    model: torch.nn.Module,
+    ep_layers: Mapping[str, EPMoELayerBase],
+    dense_items: Sequence[tuple[str, torch.nn.Parameter]],
+    buffer_entries: Sequence[BufferEntry],
+    snapshot: ModelWeightSnapshot,
+    peft_prefix: str | None,
+    co_load_groups: tuple[tuple[str, ...], ...],
+) -> _StaticSyncLayout:
+    key = (snapshot.dense_keys, snapshot.ep_keys, snapshot.buffer_keys, peft_prefix)
+    cached = _static_sync_layout.get(model)
+    if cached is not None and cached.key == key:
+        if cached.coload_key == co_load_groups:
+            return cached
+        updated = _StaticSyncLayout(
+            key=cached.key,
+            combined_hub_names=cached.combined_hub_names,
+            combined_group_keys=cached.combined_group_keys,
+            emitted_dense_total=cached.emitted_dense_total,
+            coload_key=co_load_groups,
+            members_by_coload=_build_members_by_coload(cached.combined_hub_names, co_load_groups),
+        )
+        _static_sync_layout[model] = updated
+        return updated
+
+    base = base_transformers_model(model)
+    containers = _module_list_ancestors(base)
+    dense_hub_names = [_hub_dense_name(name, ep_layers, peft_prefix) for name, _ in dense_items]
+    buf_hub_names = [
+        _hub_buffer_name(layer_name, layer, attr, peft_prefix) for layer_name, layer, attr in buffer_entries
+    ]
+    combined_hub_names = (*dense_hub_names, *buf_hub_names)
+    combined_group_keys = tuple(
+        _atomic_reload_group_key(hub_name, containers) if hub_name is not None else None
+        for hub_name in combined_hub_names
+    )
+    layout = _StaticSyncLayout(
+        key=key,
+        combined_hub_names=combined_hub_names,
+        combined_group_keys=combined_group_keys,
+        emitted_dense_total=sum(1 for hub_name in dense_hub_names if hub_name is not None),
+        coload_key=co_load_groups,
+        members_by_coload=_build_members_by_coload(combined_hub_names, co_load_groups),
+    )
+    _static_sync_layout[model] = layout
+    return layout
+
+
 def _expand_dirty_closure(
     hub_names: Sequence[str | None],
     group_keys: Sequence[str | None],
     dirty: list[int],
     co_load_groups: Sequence[Sequence[str]],
+    *,
+    members_by_coload: Sequence[Sequence[int]] | None = None,
 ) -> list[int]:
     """Run atomic-reload-group and ``CO_LOADED_PARAM_GROUPS`` dirty propagation to a fixed point."""
-    members_by_coload: dict[tuple[int, str], list[int]] = {}
-    if co_load_groups:
-        for idx, hub_name in enumerate(hub_names):
-            if hub_name is None:
-                continue
-            for group_idx, suffixes in enumerate(co_load_groups):
-                for suffix in suffixes:
-                    if hub_name == suffix or hub_name.endswith("." + suffix):
-                        prefix = hub_name[: len(hub_name) - len(suffix)]
-                        members_by_coload.setdefault((group_idx, prefix), []).append(idx)
-                        break
-
+    coload_sets = (
+        members_by_coload if members_by_coload is not None else _build_members_by_coload(hub_names, co_load_groups)
+    )
     expanded = [flag if hub_name is not None else 0 for flag, hub_name in zip(dirty, hub_names, strict=True)]
     while True:
         changed = False
@@ -249,7 +323,7 @@ def _expand_dirty_closure(
             if not expanded[idx] and key is not None and key in dirty_groups:
                 expanded[idx] = 1
                 changed = True
-        for indices in members_by_coload.values():
+        for indices in coload_sets:
             if any(expanded[i] for i in indices):
                 for i in indices:
                     if not expanded[i]:
@@ -338,7 +412,9 @@ def plan_incremental_sync(
             and prev.session_id == start_session_id
         )
 
-    flags: list[int] = [0 if local_ready else 1]
+    co_load_groups = _sender_co_load_groups(sender)
+    # flags[0]: any rank requires full push; flags[1]: forwarding rank carries CO_LOADED_PARAM_GROUPS.
+    flags: list[int] = [0 if local_ready else 1, 1 if co_load_groups else 0]
     if local_ready and prev is not None:
         prev_dense = prev.snapshot.dense
         prev_folds = prev.snapshot.folds
@@ -378,9 +454,10 @@ def plan_incremental_sync(
             start_session_id=start_session_id,
         )
 
-    dense_end = 1 + len(dense_items)
+    has_coload = flags[1] != 0
+    dense_end = 2 + len(dense_items)
     ep_end = dense_end + len(ep_layers)
-    dense_dirty = flags[1:dense_end]
+    dense_dirty = flags[2:dense_end]
     ep_dirty = flags[dense_end:ep_end]
     buf_dirty = flags[ep_end:]
 
@@ -393,29 +470,39 @@ def plan_incremental_sync(
 
     # Run atomic-group + co-load fixed-point closure jointly over dense params and EP buffers so co-located pairs
     # (such as ``gate.weight`` beside ``gate.expert_bias`` on vLLM's ``GateLinear``) always push together.
-    base = base_transformers_model(model)
-    containers = _module_list_ancestors(base)
-    dense_hub_names = [_hub_dense_name(name, ep_layers, peft_prefix) for name, _ in dense_items]
-    buf_hub_names = [
-        _hub_buffer_name(layer_name, layer, attr, peft_prefix) for layer_name, layer, attr in buffer_entries
-    ]
-    combined_hub_names = [*dense_hub_names, *buf_hub_names]
-    combined_group_keys = [
-        _atomic_reload_group_key(hub_name, containers) if hub_name is not None else None
-        for hub_name in combined_hub_names
-    ]
+    # When no sender declares ``CO_LOADED_PARAM_GROUPS`` (e.g. vLLM), every rank holds identical inputs and computes
+    # the exact closure locally without a second collective.
+    layout = _get_static_sync_layout(
+        model,
+        ep_layers,
+        dense_items,
+        buffer_entries,
+        snapshot,
+        peft_prefix,
+        co_load_groups if (sender is not None or not distributed) else (),
+    )
     combined_dirty = [*dense_dirty, *buf_dirty]
-    if sender is not None or not distributed:
+    if not has_coload:
         combined_dirty = _expand_dirty_closure(
-            combined_hub_names,
-            combined_group_keys,
+            layout.combined_hub_names,
+            layout.combined_group_keys,
             combined_dirty,
-            _sender_co_load_groups(sender),
+            (),
+            members_by_coload=(),
         )
-    if distributed and combined_dirty:
-        combined_tensor = torch.tensor(combined_dirty, dtype=torch.uint8, device=collective_device())
-        dist.broadcast(combined_tensor, src=forwarding_rank)
-        combined_dirty = combined_tensor.tolist()
+    else:
+        if sender is not None or not distributed:
+            combined_dirty = _expand_dirty_closure(
+                layout.combined_hub_names,
+                layout.combined_group_keys,
+                combined_dirty,
+                co_load_groups,
+                members_by_coload=layout.members_by_coload,
+            )
+        if distributed and combined_dirty:
+            combined_tensor = torch.tensor(combined_dirty, dtype=torch.uint8, device=collective_device())
+            dist.broadcast(combined_tensor, src=forwarding_rank)
+            combined_dirty = combined_tensor.tolist()
 
     n_dense = len(dense_items)
     dense_dirty = combined_dirty[:n_dense]
@@ -443,13 +530,12 @@ def plan_incremental_sync(
                 start_session_id=start_session_id,
             )
 
-    emitted_dense_total = sum(1 for hub_name in dense_hub_names if hub_name is not None)
     return IncrementalSyncPlan(
         incremental=True,
         dirty_dense=dirty_dense,
         dirty_ep=dirty_ep,
         dirty_buffers=dirty_buffers,
-        skipped_dense=max(0, emitted_dense_total - len(dirty_dense)),
+        skipped_dense=max(0, layout.emitted_dense_total - len(dirty_dense)),
         skipped_ep=len(ep_layers) - len(dirty_ep),
         snapshot=snapshot,
         start_session_id=start_session_id,

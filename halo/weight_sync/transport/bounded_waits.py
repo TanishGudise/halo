@@ -22,9 +22,9 @@ def _aborting_on_failure(abort: Callable[[], None]) -> Iterator[None]:
         raise
 
 
-# Adaptive poll floor/ceiling for bounded_event_sync: avoids 1 ms quantization on fast NVLink buffers while yielding.
+# Adaptive poll floor/ceiling for bounded_event_sync: avoids quantization bubbles on fast NVLink buffers while yielding.
 _POLL_INITIAL_S = 0.00005
-_POLL_MAX_S = 0.001
+_POLL_MAX_S = 0.0001
 
 
 def bounded_event_sync(

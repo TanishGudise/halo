@@ -40,6 +40,7 @@ from halo.weight_sync.transport.packed_broadcast import (
     PACKED_BUFFER_BYTES,
     broadcast_packed_buffer,
     hold_for_stream,
+    materialize_packed_group,
 )
 from halo.weight_sync.transport.rendezvous import is_local_address, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
@@ -152,7 +153,7 @@ class WeightSyncGroup(UpdateStream):
         if stream is not None:
             for tensor in group:
                 hold_for_stream(tensor, stream)
-        buffer = group[0] if len(group) == 1 else torch.cat(group, dim=0)
+        buffer = materialize_packed_group(group)
         ready = None
         if stream is not None:
             ready = torch.cuda.Event()
