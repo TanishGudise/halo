@@ -1,7 +1,7 @@
 """A sync-free expert exchange for two-rank EP on small batches (``HALO_EP2_SYNC_FREE``, off by default): each rank
 all-gathers both ranks' tokens and routing, runs its own experts' slots through the grouped FFN with every shape fixed
 and nothing read back to the host, and reduce-scatters the weighted sums, so an EP layer can sit inside a CUDA graph.
-Both ranks hold the same token count, at most ``HALO_EP2_SYNC_FREE_TOKENS``. Design and numerics:
+Both ranks hold the same token count; above ``HALO_EP2_SYNC_FREE_TOKENS`` the layer takes DeepEP. Design and numerics:
 agent-docs/parallelism/expert-parallelism.md#sync-free-ep2-exchange."""
 
 from __future__ import annotations
@@ -17,7 +17,11 @@ from halo.kernels.moe_route_sort import sort_routing_by_expert
 
 EP2_SYNC_FREE_ENV = "HALO_EP2_SYNC_FREE"
 EP2_SYNC_FREE_TOKENS_ENV = "HALO_EP2_SYNC_FREE_TOKENS"
-_checked_groups: set[int] = set()
+# Tokens per rank up to which the exchange runs (Gate A3: 1024x1 1.82x over base, 2048x1 and 4096x1 slower than at
+# b42); a larger micro-batch takes DeepEP.
+DEFAULT_SYNC_FREE_TOKENS = 1024
+# ``(group, token count)`` pairs whose count every rank was checked to share.
+_checked_groups: set[tuple[int, int]] = set()
 
 
 def ep2_sync_free_enabled() -> bool:
@@ -25,7 +29,15 @@ def ep2_sync_free_enabled() -> bool:
 
 
 def ep2_sync_free_tokens() -> int:
-    return env_positive_int(EP2_SYNC_FREE_TOKENS_ENV, 4096)
+    return env_positive_int(EP2_SYNC_FREE_TOKENS_ENV, DEFAULT_SYNC_FREE_TOKENS)
+
+
+def fits_sync_free_exchange(num_tokens: int, group: dist.ProcessGroup) -> bool:
+    """COLLECTIVE the first time a group sees ``num_tokens``. Whether a micro-batch of ``num_tokens`` per rank takes the
+    exchange rather than DeepEP: at most :func:`ep2_sync_free_tokens`, a choice every rank makes alike once their
+    counts are checked equal (a rank on the other exchange would wait in a collective its peer never enters)."""
+    _check_equal_tokens(num_tokens, group)
+    return num_tokens <= ep2_sync_free_tokens()
 
 
 class _AllGatherRows(torch.autograd.Function):
@@ -89,9 +101,9 @@ def _gather_ids(ids: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
 
 
 def _check_equal_tokens(num_tokens: int, group: dist.ProcessGroup) -> None:
-    """Once per group: every rank's token count, gathered on the host. The exchange's collectives take equal shapes,
-    and a rank that disagreed would wait in one while its peer ran another."""
-    key = id(group)
+    """Once per group and token count: every rank's count, gathered on the host. The exchange's collectives take equal
+    shapes, and a rank that disagreed would wait in one while its peer ran another."""
+    key = (id(group), num_tokens)
     if key in _checked_groups:
         return
     counts = [None] * dist.get_world_size(group)

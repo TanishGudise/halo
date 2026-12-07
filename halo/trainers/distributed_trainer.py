@@ -37,6 +37,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.gemma4_dense_graphs import release_dense_graphs
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -692,6 +693,10 @@ class DistributedTrainerMixin(
     def cleanup_ep(self):
         """COLLECTIVE. Destroy the DeepEP buffers; call when done with the trainer, before GC tears down the CUDA
         context."""
+        # Before any teardown: a whole-layer graph holds the sync-free EP2 exchange's NCCL collectives, and a run
+        # whose graphs outlived the group hung at exit (Gate A3).
+        if (graphs := release_dense_graphs(self._top_level_model())) and is_global_main_process():
+            logger.info(f"✓ Released {graphs} Gemma 4 dense graph(s)")
         # Align first: destroy is a device-side barrier (~100 s spin), so the wait belongs under the PG timeout.
         barrier()
         count = 0

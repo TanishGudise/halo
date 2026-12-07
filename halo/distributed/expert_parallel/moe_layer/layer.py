@@ -20,7 +20,11 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
-from halo.distributed.expert_parallel.sync_free_ep2 import ep2_sync_free_enabled, sync_free_expert_exchange
+from halo.distributed.expert_parallel.sync_free_ep2 import (
+    ep2_sync_free_enabled,
+    fits_sync_free_exchange,
+    sync_free_expert_exchange,
+)
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
@@ -331,7 +335,7 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        if self.takes_sync_free_exchange():
+        if self.takes_sync_free_exchange(flat.shape[0]):
             with self._perf("ep.sync_free_exchange"):
                 return sync_free_expert_exchange(
                     flat,
@@ -364,18 +368,22 @@ class EPMoELayerBase(
 
         return combined
 
-    def takes_sync_free_exchange(self) -> bool:
+    def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
         """Whether this layer exchanges tokens through :func:`sync_free_expert_exchange` instead of DeepEP: under
         ``HALO_EP2_SYNC_FREE``, at two EP ranks without expert TP, on the grouped GEMM, outside a recompute (whose
-        replay of DeepEP's dispatch this path has no counterpart for). Every input is rank-uniform, so all ranks take
-        the same exchange."""
-        return (
+        replay of DeepEP's dispatch this path has no counterpart for), and, given ``num_tokens``, for a micro-batch
+        within ``HALO_EP2_SYNC_FREE_TOKENS`` (:func:`fits_sync_free_exchange`, collective on a new count). Every input
+        is rank-uniform, so all ranks take the same exchange."""
+        eligible = (
             ep2_sync_free_enabled()
             and self.ep_size == 2
             and self.expert_tp_size == 1
             and self._use_grouped_mm
             and active_recompute_scope() is None
         )
+        if not eligible or num_tokens is None:
+            return eligible
+        return fits_sync_free_exchange(num_tokens, self.dispatcher.dispatch_group)
 
     def _sync_free_ffn(
         self, tokens: torch.Tensor, offs: torch.Tensor, expert_ids: torch.Tensor, output_dtype: torch.dtype

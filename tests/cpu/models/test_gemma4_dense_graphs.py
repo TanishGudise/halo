@@ -7,6 +7,7 @@ address across steps (``keep_unsharded_storage``) and train bit for bit as witho
 
 import gc
 import json
+import warnings
 import weakref
 from pathlib import Path
 from unittest.mock import patch
@@ -184,6 +185,36 @@ def test_a_failed_capture_turns_every_layer_eager_and_releases_its_pool(monkeypa
     assert len(capture.calls) == 1
 
 
+def test_a_capture_failing_after_a_stale_accumulate_grad_says_what_to_drop(monkeypatch):
+    """Gate A3: torch warned that an AccumulateGrad node from an earlier step was alive (the GPU test kept its loss),
+    then the backward capture failed. The failure log names that cause."""
+
+    def capture(module, samples, **kwargs):
+        warnings.warn(
+            "The AccumulateGrad node's stream does not match the stream of the node that produced it", stacklevel=2
+        )
+        raise RuntimeError("operation failed due to a previous error during capture")
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    monkeypatch.setattr(graphs, "_release_failed_capture", lambda: None)
+    layer = _Toy()
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(layer, "a", _toy_segment, (torch.randn(3, 4), None), graphable=True)
+    assert "AccumulateGrad node made before the capture was alive" in graphs._capture_failed
+
+
+def test_the_graphs_are_released_before_teardown(fake_capture):
+    """Gate A3's whole-layer launches hung at exit while graphs holding NCCL collectives outlived the group;
+    ``cleanup_ep`` drops them first."""
+    layer = _Toy()
+    for _ in range(graphs.WARMUP_CALLS + 1):
+        graphs.run_segment(layer, "a", _toy_segment, (torch.randn(3, 4), None), graphable=True)
+    assert graphs.captured_segments(layer) == 1
+    assert graphs.release_dense_graphs(layer) == 1
+    assert graphs.captured_segments(layer) == 0 and layer._halo_dense_graphs.refused is not None
+    assert graphs.release_dense_graphs(layer) == 0
+
+
 def test_the_warmup_graph_is_gone_before_the_capture(fake_capture):
     """torch's make_graphed_callables keeps its last warm-up's outputs, and with them the AccumulateGrad nodes made on
     the warm-up stream, alive through the capture (``for v in [...]: del v``); the backward capture then waits on that
@@ -278,8 +309,9 @@ class _StaticExperts(nn.Module):
         self.takes = takes
         self._perf = torch.profiler.record_function
 
-    def takes_sync_free_exchange(self) -> bool:
-        return self.takes
+    def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
+        self.asked_tokens = num_tokens
+        return self.takes and (num_tokens is None or num_tokens <= 1024)
 
 
 def _forward_with_varlen(layer, cfg, *, seq: int = 6, max_length: int = 6):
@@ -361,6 +393,21 @@ def test_the_whole_layer_graphs_only_over_a_static_exchange():
     timed.experts = _StaticExperts()
     timed.experts._perf = lambda name: None
     assert not graphs.whole_layer_graphable(timed), "a span timer other than record_function may sync"
+    # The micro-batch's token count reaches the exchange's own cap: past it the experts take DeepEP, which a graph
+    # cannot hold.
+    capped = _Toy()
+    capped.experts = _StaticExperts()
+    assert graphs.whole_layer_graphable(capped, 1024) and capped.experts.asked_tokens == 1024
+    assert not graphs.whole_layer_graphable(capped, 2048)
+
+
+def test_the_graphs_stop_at_1024_tokens(monkeypatch):
+    """Gate A3: 1024x1 ran 1.82x over base with the graphs; 2048x1 and 4096x1 ran slower than without them."""
+    assert graphs.MAX_TOKENS == 1024
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    layer, _ = _layer()
+    assert graphs.layer_refusal(layer, _cuda_like(1, 1024, 64), None, {}) is None
+    assert "tokens" in graphs.layer_refusal(layer, _cuda_like(1, 1025, 64), None, {})
 
 
 def test_the_whole_layer_segment_captures_the_expert_banks_too(fake_capture):

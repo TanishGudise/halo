@@ -10,6 +10,7 @@ import contextlib
 import gc
 import logging
 import threading
+import warnings
 from collections.abc import Callable, Sequence
 
 import torch
@@ -20,8 +21,9 @@ from halo.env import env_flag
 logger = logging.getLogger(__name__)
 
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
-# Tokens per rank above which a step is no longer launch-bound enough to repay a graph's memory.
-MAX_TOKENS = 4096
+# Tokens per rank above which a step is no longer launch-bound enough to repay a graph's memory (Gate A3: 1024x1
+# 1.82x over base, 2048x1 and 4096x1 slower than at b42 with the graphs on).
+MAX_TOKENS = 1024
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2
@@ -110,13 +112,13 @@ def segment_parameters(layer: nn.Module, *, with_experts: bool = False) -> tuple
     )
 
 
-def whole_layer_graphable(layer: nn.Module) -> bool:
+def whole_layer_graphable(layer: nn.Module, num_tokens: int | None = None) -> bool:
     """Whether the layer's MoE can sit inside its graph: its experts exchange tokens with no host decision
     (``takes_sync_free_exchange``, ``HALO_EP2_SYNC_FREE``), carry no hook, and time their spans with the host-only
     ``record_function``."""
     experts = getattr(layer, "experts", None)
     takes = getattr(experts, "takes_sync_free_exchange", None)
-    if takes is None or not takes():
+    if takes is None or not takes(num_tokens):
         return False
     if getattr(experts, "_perf", torch.profiler.record_function) is not torch.profiler.record_function:
         return False
@@ -288,6 +290,8 @@ def _side_stream_warmup(segment: nn.Module, samples: tuple[torch.Tensor, ...]) -
                 )
                 del grads
             del outputs, needs_grad
+    # A graph a reference cycle holds (an autograd Function keeping a tensor on its ctx) survives the dels above.
+    gc.collect()
     if on_cuda:
         torch.cuda.synchronize()
 
@@ -343,13 +347,27 @@ def run_segment(
     samples = tuple(_sample(t) for t in inputs if t is not None)
     phases = _CapturePhases()
     try:
-        _side_stream_warmup(segment, samples)
-        with _thread_local_capture(phases):
-            graphed = torch.cuda.make_graphed_callables(segment, samples, num_warmup_iters=0, allow_unused_input=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _side_stream_warmup(segment, samples)
+            with _thread_local_capture(phases):
+                graphed = torch.cuda.make_graphed_callables(
+                    segment, samples, num_warmup_iters=0, allow_unused_input=True
+                )
+        for warning in caught:
+            warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
     except Exception as error:  # noqa: BLE001 - any capture failure keeps every layer eager
         global _capture_failed
         phase = phases.started[-1] if phases.started else "warm-up"
         _capture_failed = f"segment {name} {phase} capture failed: {type(error).__name__}: {error}"
+        stale = [str(w.message) for w in caught if "AccumulateGrad node's stream" in str(w.message)]
+        if stale:
+            # torch saw a gradient accumulate onto a stream outside the capture: a graph from before it (a loss the
+            # caller kept, a stashed node) is alive and holds a parameter's AccumulateGrad node.
+            _capture_failed += (
+                "; an AccumulateGrad node made before the capture was alive (a loss or autograd graph kept from an "
+                "earlier step): drop it before the next forward"
+            )
         state.refused = _capture_failed
         del segment, samples
         _release_failed_capture()
@@ -361,6 +379,25 @@ def run_segment(
         f"captured:{name}", f"Gemma 4 dense graphs: capturing segment {name} per layer at {tuple(inputs[0].shape)}"
     )
     return graphed(*(t for t in inputs if t is not None))
+
+
+def release_dense_graphs(model: nn.Module) -> int:
+    """Drop every captured graph of ``model``'s layers and return their pools to the device; returns how many. Called
+    before the process group and the EP dispatchers are torn down: a whole-layer graph captures the sync-free
+    exchange's NCCL collectives, and Gate A3's launches hung after training while those graphs outlived the group."""
+    released = 0
+    for module in model.modules():
+        state = module.__dict__.get(_STATE_ATTR)
+        if state is not None and state.graphed:
+            released += len(state.graphed)
+            state.graphed.clear()
+            state.refused = "released at the end of training"
+    if released:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    return released
 
 
 def captured_segments(model: nn.Module) -> int:
