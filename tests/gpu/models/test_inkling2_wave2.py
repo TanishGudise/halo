@@ -104,11 +104,66 @@ def check_wave2_parity_and_cuda_graph_replay() -> None:
     )
 
 
+def check_sac_parity() -> None:
+    """Every call under selective checkpointing, with Wave 2's kernels and compiled FlexAttention, against the same
+    model with no checkpointing. The plan holds selective checkpointing off the first forward, so the second is
+    compared. FlexAttention's backward accumulates the relative-bias gradient with atomics, so the two agree to
+    rounding rather than bit for bit."""
+    model_ref = _make_lora_model()
+    model_opt = _make_lora_model()
+    model_opt.load_state_dict(model_ref.state_dict())
+    model_opt.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    gen = torch.Generator(device=DEV).manual_seed(29)
+    input_ids = torch.randint(0, vocab, (1, 160), device=DEV, generator=gen)
+    labels = input_ids.clone()
+    labels[:, :64] = -100
+
+    with env_pinned("HALO_INKLING2_ADAPTIVE_GC", "0"):
+        model_ref.zero_grad(set_to_none=True)
+        loss_ref = model_ref(input_ids=input_ids, labels=labels).loss
+        loss_ref.backward()
+        ref_grads = {n: p.grad.detach().clone() for n, p in model_ref.named_parameters() if p.grad is not None}
+
+    sac_calls = {"n": 0}
+    select, runner = wave1._select_gc_tiers, wave1.run_sac_checkpointed
+
+    def every_call_selective(flags, *args, **kwargs):
+        return frozenset(), frozenset(range(len(flags)))
+
+    def counting_runner(*args, **kwargs):
+        sac_calls["n"] += 1
+        return runner(*args, **kwargs)
+
+    wave1._select_gc_tiers, wave1.run_sac_checkpointed = every_call_selective, counting_runner
+    try:
+        with env_pinned("HALO_INKLING2_ADAPTIVE_GC", "1"), env_pinned("HALO_INKLING2_CUDA_GRAPHS", "0"):
+            for _ in range(2):
+                model_opt.zero_grad(set_to_none=True)
+                loss_opt = model_opt(input_ids=input_ids, labels=labels).loss
+                loss_opt.backward()
+    finally:
+        wave1._select_gc_tiers, wave1.run_sac_checkpointed = select, runner
+
+    expected_calls = len(wave1._build_call_schedule(model_opt.base_model.model.model))
+    assert sac_calls["n"] == expected_calls, f"expected {expected_calls} selective calls, got {sac_calls['n']}"
+    torch.testing.assert_close(loss_opt.float(), loss_ref.float(), rtol=1e-3, atol=1e-3)
+    for name, ref_g in ref_grads.items():
+        opt_p = dict(model_opt.named_parameters())[name]
+        assert opt_p.grad is not None, name
+        torch.testing.assert_close(opt_p.grad.float(), ref_g.float(), rtol=2e-2, atol=2e-2)
+    log(
+        f"  sac_parity: calls={sac_calls['n']}/{expected_calls}, loss_ref={loss_ref.item():.5f}, loss_sac={loss_opt.item():.5f}"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_wave2", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     record_check(checks, "wave2_parity_and_cuda_graph_replay", check_wave2_parity_and_cuda_graph_replay)
+    record_check(checks, "sac_parity", check_sac_parity)
     return {"checks": checks}
 
 

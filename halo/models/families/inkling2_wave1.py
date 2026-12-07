@@ -23,6 +23,7 @@ except ImportError:
     _liger_functional = None
 
 from halo.env import env_flag, env_float, env_positive_int
+from halo.models.families.inkling2_sac import run_sac_checkpointed, sac_enabled
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
@@ -45,6 +46,9 @@ _ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.367
 # and one call's recompute and backward. The unfused head's base at db5cca3f2 grows 4.4 GiB per 1k tokens, about 3 of
 # them its fp32 logits, which the fused head does not keep.
 _CHECKPOINTED_GIB_PER_1K_TOK = 1.6
+# Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 57 KiB per token
+# measured on Mini's dims on CPU, 0.055 GiB per 1k tokens, raised half again for what the GPU path may keep beside it.
+_SAC_GIB_PER_1K_TOK_PER_CALL = 0.085
 # The fused head's chunk of logits and the step's other fixed scratch.
 _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
@@ -58,7 +62,7 @@ _GRAPH_CAPTURE_WARMUP_ITERS = 2
 _SOFTCAP_TYPES = (Inkling2LoopSoftcap, Inkling2Softcap, nn.Identity)
 
 _fused_head_logged = False
-_adaptive_gc_logged_shapes: set[tuple[int, int, int, bool, str]] = set()
+_adaptive_gc_logged_shapes: set[tuple[int, int, int, int, bool, str]] = set()
 _graph_active_logged_models: set[int] = set()
 _graph_fallback_logged: set[tuple[int, int]] = set()
 _graph_refusal_logged: set[tuple[int, str]] = set()
@@ -567,31 +571,81 @@ def _select_skip_gc_calls(
     safety_gib: float = _DEFAULT_GC_SAFETY_GIB,
     gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
 ) -> frozenset[int]:
-    """Select which decoder-layer call ordinals safely bypass activation checkpointing.
+    """The decoder-layer call ordinals that run uncheckpointed when no call runs under selective checkpointing: the
+    first set of :func:`_select_gc_tiers` with ``sac=False``."""
+    return _select_gc_tiers(
+        is_full_flags,
+        n_tokens,
+        total_mem_bytes,
+        alloc_bytes,
+        safety_gib=safety_gib,
+        sac=False,
+        gib_per_1k_tok_per_call=gib_per_1k_tok_per_call,
+    )[0]
 
-    Prioritizes full-attention calls (most expensive to recompute), then evenly spaced sliding calls, bounded by what
-    the step leaves free with every call checkpointed (:func:`_checkpointed_step_gib`) less ``safety_gib``, at
-    ``gib_per_1k_tok_per_call`` per 1k tokens per call.
-    """
-    total_calls = len(is_full_flags)
-    if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
-        return frozenset()
-    total_gib = total_mem_bytes / float(1 << 30)
-    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
-    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
-    budget = min(total_calls, int(avail_gib // per_call_gib))
-    if budget <= 0:
-        return frozenset()
-    if budget >= total_calls:
-        return frozenset(range(total_calls))
 
-    full_indices = [i for i, is_full in enumerate(is_full_flags) if is_full]
-    sliding_indices = [i for i, is_full in enumerate(is_full_flags) if not is_full]
-    chosen = _pick_evenly_spaced(full_indices, min(budget, len(full_indices)))
-    remaining = budget - len(chosen)
+def _pick_by_priority(is_full_flags: tuple[bool, ...], count: int, taken: frozenset[int]) -> frozenset[int]:
+    """``count`` call ordinals outside ``taken``: full-attention calls first (the dearest to recompute), then evenly
+    spaced sliding calls."""
+    full_indices = [i for i, is_full in enumerate(is_full_flags) if is_full and i not in taken]
+    sliding_indices = [i for i, is_full in enumerate(is_full_flags) if not is_full and i not in taken]
+    count = min(count, len(full_indices) + len(sliding_indices))
+    if count <= 0:
+        return frozenset()
+    chosen = _pick_evenly_spaced(full_indices, min(count, len(full_indices)))
+    remaining = count - len(chosen)
     if remaining > 0:
         chosen.extend(_pick_evenly_spaced(sliding_indices, remaining))
     return frozenset(chosen)
+
+
+def _select_gc_tiers(
+    is_full_flags: tuple[bool, ...],
+    n_tokens: int,
+    total_mem_bytes: int,
+    alloc_bytes: int,
+    *,
+    safety_gib: float = _DEFAULT_GC_SAFETY_GIB,
+    sac: bool = True,
+    gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
+    sac_gib_per_1k_tok_per_call: float = _SAC_GIB_PER_1K_TOK_PER_CALL,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """``(uncheckpointed, selective)`` call ordinals; every other call is fully checkpointed.
+
+    The budget is what the step leaves free with every call checkpointed (:func:`_checkpointed_step_gib`) less
+    ``safety_gib``. A selective call skips most of a call's recompute for a fraction of an uncheckpointed call's
+    memory, so it buys more recompute per GiB: the budget first moves calls to selective, and only once every call is
+    selective does what is left lift calls to uncheckpointed, each at the difference of the two rates.
+    """
+    total_calls = len(is_full_flags)
+    if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
+        return frozenset(), frozenset()
+    total_gib = total_mem_bytes / float(1 << 30)
+    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
+    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
+    sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
+
+    if not sac:
+        uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0
+    elif avail_gib < total_calls * sac_call_gib:
+        uncheckpointed, selective = 0, int(avail_gib // sac_call_gib)
+    else:
+        lift_gib = per_call_gib - sac_call_gib
+        lifted = total_calls if lift_gib <= 0 else int((avail_gib - total_calls * sac_call_gib) // lift_gib)
+        uncheckpointed = min(total_calls, lifted)
+        selective = total_calls - uncheckpointed
+
+    skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
+    return skip, _pick_by_priority(is_full_flags, selective, skip)
+
+
+def _hold_sac_off_first_forward(text_model: nn.Module, sac_calls: frozenset[int]) -> frozenset[int]:
+    """``sac_calls`` from a model's second training forward on, none on its first: the first launches each MoE
+    layer's expert-kernel warm-up, whose GEMMs the recompute does not replay, so they would misalign the kept
+    outputs."""
+    forwards_before = _training_forwards.get(text_model, 0)
+    _training_forwards[text_model] = forwards_before + 1
+    return sac_calls if forwards_before else frozenset()
 
 
 def _get_canonical_position_ids(device: torch.device, seq_len: int) -> torch.Tensor:
@@ -765,6 +819,8 @@ class _ModelGraphState:
 
 
 _model_graph_states: weakref.WeakKeyDictionary[nn.Module, _ModelGraphState] = weakref.WeakKeyDictionary()
+# Training forwards each text model has planned, to hold selective checkpointing off its first.
+_training_forwards: weakref.WeakKeyDictionary[nn.Module, int] = weakref.WeakKeyDictionary()
 
 
 def _get_model_graph_state(text_model: nn.Module) -> _ModelGraphState:
@@ -785,6 +841,8 @@ class _StepPlan:
     graph_state: _ModelGraphState | None
     seq_len: int
     call_idx: int = 0
+    # Calls under selective checkpointing; empty on a model's first training forward, which warms the expert kernels.
+    sac_calls: frozenset[int] = frozenset()
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -832,13 +890,15 @@ def _build_step_plan(
     total_mem_bytes = int(torch.cuda.get_device_properties(device).total_memory)
     alloc_bytes = int(torch.cuda.memory_allocated(device))
     safety_gib = gc_safety_gib()
-    skip_gc_calls = _select_skip_gc_calls(
+    skip_gc_calls, sac_calls = _select_gc_tiers(
         is_full_flags,
         n_tokens,
         total_mem_bytes,
         alloc_bytes,
         safety_gib=safety_gib,
+        sac=sac_enabled(),
     )
+    sac_calls = _hold_sac_off_first_forward(text_model, sac_calls)
 
     avail_gib, graph_vram_needed = _graph_vram_gib(total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib)
 
@@ -876,17 +936,18 @@ def _build_step_plan(
         # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
         replacement_pos = static_pos
 
-    log_key = (n_tokens, len(skip_gc_calls), total_calls, graph_eligible, graph_reason)
+    log_key = (n_tokens, len(skip_gc_calls), len(sac_calls), total_calls, graph_eligible, graph_reason)
     if log_key not in _adaptive_gc_logged_shapes and is_global_main_process():
         _adaptive_gc_logged_shapes.add(log_key)
         logger.info(
-            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, graph_eligible=%s (reason=%s, "
+            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, sac=%d, graph_eligible=%s (reason=%s, "
             "alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
             n_tokens,
             batch_size,
             seq_len,
             len(skip_gc_calls),
             total_calls,
+            len(sac_calls),
             graph_eligible,
             graph_reason,
             alloc_bytes / float(1 << 30),
@@ -902,6 +963,7 @@ def _build_step_plan(
         static_position_ids=static_pos,
         graph_state=_get_model_graph_state(text_model) if graph_eligible else None,
         seq_len=seq_len,
+        sac_calls=sac_calls,
     )
     return plan, replacement_pos
 
@@ -1021,6 +1083,8 @@ def wrap_decoder_layer_with_wave1(inner_forward):
 
         skip_gc = call_idx in plan.skip_gc_calls
         if should_checkpoint and not skip_gc:
+            if call_idx in plan.sac_calls and not _layer_has_stateful_moe_tracking(self):
+                return run_sac_checkpointed(self, inner_forward, args, kwargs)
             return _run_checkpointed(self, inner_forward, args, kwargs)
 
         # Try 1-GPU whole-layer CUDA graph when eligible (all calls skip GC, canonical unpadded single-doc sequence).
