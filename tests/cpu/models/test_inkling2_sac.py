@@ -189,11 +189,11 @@ def _run(model, input_ids, *, mode: str):
     model.zero_grad(set_to_none=True)
     if mode == "none":
         model.gradient_checkpointing_disable()
-        loss = model(input_ids=input_ids, labels=input_ids).loss
+        loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
     else:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         with _plan(model, sac_calls="all" if mode == "sac" else "none"):
-            loss = model(input_ids=input_ids, labels=input_ids).loss
+            loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
     loss.backward()
     grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
     return loss.detach(), grads
