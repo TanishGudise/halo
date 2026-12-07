@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -333,6 +334,82 @@ def test_the_stream_queue_holds_one_buffer_per_packed_stream(monkeypatch):
     assert client._stream_queue.maxsize == 3
     client.stream_named_param("w0", tensor, owned=True)
     client.finish_weight_update()
+
+
+def _engine_unpack(buffers: list[torch.Tensor], manifest, budget: int) -> list[tuple[str, torch.Tensor]]:
+    """vLLM 0.32.0's ``packed_nccl_broadcast_consumer`` without the wire: it groups the declared manifest by the same
+    budget (a buffer closes on the tensor that passes it), takes the next broadcast buffer for each group, and splits it
+    into the declared tensors in order."""
+    received, entries, index = [], iter(manifest), 0
+    pending = next(entries, None)
+    while pending is not None:
+        group, size = [], 0
+        while pending is not None:
+            name, dtype, shape = pending
+            nbytes = math.prod(shape) * dtype.itemsize
+            group.append((name, dtype, shape, nbytes))
+            size += nbytes
+            pending = next(entries, None)
+            if size > budget:
+                break
+        buffer = buffers[index]
+        assert buffer.numel() == size, f"buffer {index} holds {buffer.numel()} B, the engine expects {size}"
+        # unpack_tensor's own split and view, which needs each tensor's offset aligned to its dtype.
+        parts = buffer.split([nbytes for *_, nbytes in group])
+        received += [
+            (name, part.contiguous().view(dtype).view(shape))
+            for (name, dtype, shape, _), part in zip(group, parts, strict=True)
+        ]
+        index += 1
+    assert index == len(buffers), "the trainer sent buffers the engine never reads"
+    return received
+
+
+@pytest.mark.parametrize("budget", [16, 24, 64, 1 << 20])
+@pytest.mark.parametrize("buffers", [2, 3, 4])
+def test_the_engine_unpacks_every_streamed_tensor_bit_for_bit(monkeypatch, budget, buffers):
+    """At any packed geometry the env can set, the bytes the trainer streams are the tensors the engine loads."""
+    monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", buffers)
+    client, comm, declared = _streaming_vllm_client(monkeypatch, packed_budget=budget)
+    generator = torch.Generator().manual_seed(budget * buffers)
+    tensors = [
+        # Byte sizes that keep every offset aligned to the next tensor's dtype, as the engine's view requires.
+        ("embed", torch.randn(7, 4, generator=generator).to(torch.bfloat16)),
+        ("layers.0.q", torch.randn(5, generator=generator)),
+        ("layers.0.norm", torch.randn(2, 2, generator=generator).to(torch.bfloat16)),
+        ("layers.1.q", torch.randn(10, generator=generator).to(torch.float16)),
+        ("layers.1.bias", torch.randint(-5, 5, (3,), generator=generator, dtype=torch.int32)),
+        ("lm_head", torch.randn(4, 6, generator=generator).to(torch.bfloat16)),
+    ]
+    manifest = [(name, t.dtype, tuple(t.shape)) for name, t in tensors]
+    client.begin_streaming_update(manifest)
+    for name, tensor in tensors:
+        client.stream_named_param(name, tensor, owned=False)
+    client.finish_weight_update()
+
+    assert [body["names"] for body in declared] == [[name for name, _ in tensors]]
+    indices = [index for index, _ in comm.broadcasts]
+    assert indices == list(range(len(indices))), "each buffer takes the next slot, as the engine reads them in turn"
+    received = _engine_unpack([buffer for _, buffer in comm.broadcasts], manifest, budget)
+    for (name, want), (got_name, got) in zip(tensors, received, strict=True):
+        assert (
+            got_name == name and got.dtype == want.dtype and torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        )
+
+
+def test_a_released_transport_drops_every_packed_stream_and_no_worker_outlives_the_sync(monkeypatch):
+    monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", 3)
+    client, comm, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    client._packed_streams = [_FakeStream() for _ in range(3)]
+    tensors = [(f"w{i}", torch.arange(12, dtype=torch.bfloat16) + i) for i in range(5)]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    for name, tensor in tensors:
+        client.stream_named_param(name, tensor, owned=True)
+    client.finish_weight_update()
+    assert client._stream_worker is None and client._stream_queue is None
+    assert not [t for t in threading.enumerate() if t.name == "vllm-weight-stream-broadcast"]
+    client._release_transport(at_exit=True)
+    assert comm.aborted and client._packed_streams is None
 
 
 if __name__ == "__main__":
