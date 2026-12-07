@@ -225,36 +225,84 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
     return tuple(schedule)
 
 
+# One H200 at c014dd7a (HF job 6b165670): the card's total, what the plan saw allocated, and each launch's peak.
+_H200_TOTAL = int(139.8 * _GIB)
+_H200_PLAN_ALLOC = int(49.3 * _GIB)
+_H200_PEAK_ALL_SKIPPED = {1024: 67.7, 2048: 85.3}  # skip_gc=48/48, graphed: passed
+_H200_OOM_PLANS = {20480: 16, 16384: 21}  # 4096x5 and 1024x16: out of memory in step 1's forward
+
+
+def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
+    return wave1._checkpointed_step_gib(n_tokens, _H200_PLAN_ALLOC) + (
+        skipped * wave1._ACTIVATION_GIB_PER_1K_TOK_PER_CALL * n_tokens / 1024
+    )
+
+
+def test_gc_memory_model_matches_h200_gate():
+    """The memory model covers both measured peaks by at most 5 GiB and puts both plans that ran out of memory past the
+    card."""
+    for n_tokens, measured in _H200_PEAK_ALL_SKIPPED.items():
+        predicted = _predicted_peak_gib(n_tokens, 48)
+        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted, measured)
+    for n_tokens, skipped in _H200_OOM_PLANS.items():
+        assert _predicted_peak_gib(n_tokens, skipped) > _H200_TOTAL / _GIB, n_tokens
+
+
 def test_select_skip_gc_calls_h200_and_80gb_profiles():
-    """Verify adaptive GC bypass counts across all 9 H200 benchmark points and conservative 80 GiB fallback."""
+    """Adaptive GC bypass on the measured H200 at the row's token counts, and no bypass on an 80 GiB card."""
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
-    h200_total = 141 * _GIB
-    h200_alloc = 50 * _GIB  # weights + LoRA + AdamW
-
-    # 1k..4k: all 48/48 calls skip GC.
-    for n_tokens in (1024, 2048, 4096):
-        chosen = wave1._select_skip_gc_calls(schedule, n_tokens, h200_total, h200_alloc)
-        assert len(chosen) == 48
-
-    # 8k: 42/48 calls skip GC, all 8 full-attention calls included.
-    chosen_8k = wave1._select_skip_gc_calls(schedule, 8192, h200_total, h200_alloc)
-    assert len(chosen_8k) == 42
-    assert full_indices <= chosen_8k
-
-    # 16k (1024x16, 2048x8, 8192x2, 16384x1): 21/48 calls skip GC, all 8 full-attention calls prioritized first.
-    chosen_16k = wave1._select_skip_gc_calls(schedule, 16384, h200_total, h200_alloc)
-    assert len(chosen_16k) == 21
-    assert full_indices <= chosen_16k
-
-    # 20k (4096x5): 17/48 calls skip GC, all 8 full-attention calls prioritized first.
-    chosen_20k = wave1._select_skip_gc_calls(schedule, 20480, h200_total, h200_alloc)
-    assert len(chosen_20k) == 17
-    assert full_indices <= chosen_20k
+    safety = wave1._DEFAULT_GC_SAFETY_GIB
+    expected = {1024: 48, 2048: 48, 4096: 37, 8192: 16, 16384: 6, 20480: 4, 32768: 0}
+    for n_tokens, count in expected.items():
+        chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
+        assert len(chosen) == count, n_tokens
+        assert _predicted_peak_gib(n_tokens, count) <= _H200_TOTAL / _GIB - safety
+        if count >= len(full_indices):
+            assert full_indices <= chosen, n_tokens
+        elif count:
+            assert chosen <= full_indices, n_tokens
+    for n_tokens, skipped in _H200_OOM_PLANS.items():
+        assert expected[n_tokens] < skipped
 
     # 80 GiB card with 50 GiB allocated & 28 GiB safety margin -> 0 bypassed at 16k/20k (zero OOM risk).
     chosen_80g = wave1._select_skip_gc_calls(schedule, 16384, 80 * _GIB, 50 * _GIB)
     assert len(chosen_80g) == 0
+
+
+def test_graph_vram_gate_h200():
+    """Every call graphed at 1,024 and 2,048 tokens on the measured H200, as the gate ran, and not at 4,096."""
+    safety = wave1._DEFAULT_GC_SAFETY_GIB
+    for n_tokens, fits in ((1024, True), (2048, True), (4096, False)):
+        avail, needed = wave1._graph_vram_gib(48, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety)
+        assert (avail >= needed) is fits, (n_tokens, avail, needed)
+
+
+@pytest.mark.parametrize("flex", [False, True])
+def test_layers_get_no_mask_only_under_relative_flex(flex):
+    """The whole-layer graphs refuse a layer handed a mask. An unpadded forward hands none under the row's
+    ``inkling2_relative_flex``, and a dense causal mask under the default backend, so the GPU graph tests run on flex."""
+    from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex  # noqa: PLC0415
+
+    class _Stop(Exception):
+        pass
+
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    if flex:
+        model.config._attn_implementation = register_inkling2_relative_flex()
+    seen: dict[str, object] = {}
+
+    def _record(module, args, kwargs):
+        seen.update(attention_mask=kwargs.get("attention_mask"), conv_mask=kwargs.get("conv_mask"))
+        raise _Stop
+
+    model.model.layers[0].register_forward_pre_hook(_record, with_kwargs=True)
+    input_ids = torch.randint(0, model.config.vocab_size, (1, 160))
+    with pytest.raises(_Stop):
+        model(input_ids=input_ids, labels=input_ids)
+    assert seen["conv_mask"] is None
+    assert (seen["attention_mask"] is None) is flex
 
 
 def test_build_call_schedule_matches_tiny_inkling2_loop():

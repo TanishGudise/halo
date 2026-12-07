@@ -7,6 +7,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 
 from halo.env import env_pinned
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
 from halo.models.families import inkling2_wave1 as wave1
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -20,6 +21,8 @@ DEV = "cuda"
 def _make_lora_model():
     torch.manual_seed(0)
     base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(device=DEV, dtype=torch.bfloat16)
+    # The row's attention: its unpadded forward hands the layers no mask, so the whole-layer graphs capture.
+    base.config._attn_implementation = register_inkling2_relative_flex()
     excite_messages(base)
     lora_cfg = LoraConfig(
         r=8,
@@ -41,6 +44,7 @@ def check_wave2_parity_and_cuda_graph_replay() -> None:
     model_ref = _make_lora_model()
     model_opt = _make_lora_model()
     model_opt.load_state_dict(model_ref.state_dict())
+    assert model_opt.config._attn_implementation == INKLING2_RELATIVE_FLEX
 
     model_ref.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     model_opt.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})

@@ -33,11 +33,23 @@ _LABEL_IGNORE_INDEX = -100
 _DEFAULT_FLCE_CHUNK_TOKENS = 2048
 _DEFAULT_GRAPH_MAX_TOKENS = 4096
 _DEFAULT_GC_SAFETY_GIB = 28.0
-# Conservative saved-activation footprint per 1k tokens per uncheckpointed Inkling-2-Mini layer call (GiB):
-# covers bf16 attention/MLP/MoE top-k=8 activations + fp32 block/message residual inputs with headroom.
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.185
-# Extra per-call headroom when capturing independent per-call CUDA graphs (private pool scratch + static surfaces).
-_GRAPH_GIB_PER_1K_TOK_PER_CALL = 0.240
+# Memory model of one Inkling-2-Mini training step on one GPU, calibrated on one H200 (139.8 GiB) at c014dd7a with
+# Wave 1 and Wave 2 on (HF job 6b165670): every call uncheckpointed and graphed peaked at 67.7 GiB allocated at 1,024
+# tokens and 85.3 at 2,048, so 17.6 GiB per 1k tokens over 48 calls. The planner predicts a step's peak as what is
+# allocated, plus the fixed scratch, plus per 1k tokens the checkpointed cost and each skipped call's activations; the
+# graphs' private pools reserve their own share on top.
+# Saved activations of one uncheckpointed call per 1k tokens: the measured 17.6 / 48, the graphed pools' share
+# included, so an eager call is held to at most this.
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.367
+# What a step holds per 1k tokens with every call checkpointed: the 48 calls' inputs (hidden, block and message states)
+# and one call's recompute and backward. The unfused head's base at db5cca3f2 grows 4.4 GiB per 1k tokens, about 3 of
+# them its fp32 logits, which the fused head does not keep.
+_CHECKPOINTED_GIB_PER_1K_TOK = 1.6
+# The fused head's chunk of logits and the step's other fixed scratch.
+_STEP_FIXED_GIB = 1.0
+# Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
+_GRAPH_POOL_GIB = 4.3
+_GRAPH_POOL_GIB_PER_1K_TOK = 6.0
 # Eager warmup calls per (call_idx, geometry) before capturing a whole-layer CUDA graph so FlexAttention,
 # attention_residual, causal_conv1d, grouped_mm, and crossing_taps/BlockMask caches are all populated first.
 _GRAPH_WARMUP_CALLS = 2
@@ -525,6 +537,27 @@ def _pick_evenly_spaced(indices: list[int], count: int) -> list[int]:
     return [indices[int(j * n / count)] for j in range(count)]
 
 
+def _checkpointed_step_gib(n_tokens: int, alloc_bytes: int) -> float:
+    """Predicted peak allocated GiB of a step of ``n_tokens`` with every decoder-layer call checkpointed."""
+    return max(0, alloc_bytes) / float(1 << 30) + _STEP_FIXED_GIB + _CHECKPOINTED_GIB_PER_1K_TOK * (n_tokens / 1024.0)
+
+
+def _graph_pool_gib(n_tokens: int) -> float:
+    """Predicted GiB the per-call graphs' private pools reserve beyond what they allocate."""
+    return _GRAPH_POOL_GIB + _GRAPH_POOL_GIB_PER_1K_TOK * (n_tokens / 1024.0)
+
+
+def _graph_vram_gib(
+    total_calls: int, n_tokens: int, total_mem_bytes: int, alloc_bytes: int, safety_gib: float
+) -> tuple[float, float]:
+    """``(available, needed)`` GiB for graphing every call: graphs hold every call's activations in private pools,
+    which reserve more than they allocate."""
+    total_gib = total_mem_bytes / float(1 << 30)
+    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
+    needed_gib = total_calls * _ACTIVATION_GIB_PER_1K_TOK_PER_CALL * (n_tokens / 1024.0) + _graph_pool_gib(n_tokens)
+    return avail_gib, needed_gib
+
+
 def _select_skip_gc_calls(
     is_full_flags: tuple[bool, ...],
     n_tokens: int,
@@ -536,15 +569,15 @@ def _select_skip_gc_calls(
 ) -> frozenset[int]:
     """Select which decoder-layer call ordinals safely bypass activation checkpointing.
 
-    Prioritizes full-attention calls (most expensive to recompute), then evenly spaced sliding calls, bounded by
-    ``avail_gib = max(0, total_gib - alloc_gib - safety_gib)`` at ``gib_per_1k_tok_per_call`` per 1k tokens per call.
+    Prioritizes full-attention calls (most expensive to recompute), then evenly spaced sliding calls, bounded by what
+    the step leaves free with every call checkpointed (:func:`_checkpointed_step_gib`) less ``safety_gib``, at
+    ``gib_per_1k_tok_per_call`` per 1k tokens per call.
     """
     total_calls = len(is_full_flags)
     if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
         return frozenset()
     total_gib = total_mem_bytes / float(1 << 30)
-    alloc_gib = max(0, alloc_bytes) / float(1 << 30)
-    avail_gib = max(0.0, total_gib - alloc_gib - max(0.0, safety_gib))
+    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
     per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
     budget = min(total_calls, int(avail_gib // per_call_gib))
     if budget <= 0:
@@ -807,8 +840,7 @@ def _build_step_plan(
         safety_gib=safety_gib,
     )
 
-    avail_gib = max(0.0, (total_mem_bytes - alloc_bytes) / float(1 << 30) - safety_gib)
-    graph_vram_needed = total_calls * _GRAPH_GIB_PER_1K_TOK_PER_CALL * (n_tokens / 1024.0)
+    avail_gib, graph_vram_needed = _graph_vram_gib(total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib)
 
     # Allow 1-GPU whole-layer graphs only when every call skips GC, VRAM comfortably fits private graph pools,
     # no cache/extra outputs are requested, and position_ids is canonical single-document 0..S-1.
