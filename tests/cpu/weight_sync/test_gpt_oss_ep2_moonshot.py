@@ -358,6 +358,7 @@ def test_cached_compact_json_declare_reuses_encoded_bytes(monkeypatch):
 
 def test_prefetch_engine_identity_overlaps_probe_and_detects_restart(monkeypatch):
     client = offline_client(VLLMWeightSyncClient)
+    client._transport = _FakeCommunicator()
     client._group_instance = "inst-1"
     probe_calls = 0
     current_instance = {"id": "inst-1"}
@@ -388,12 +389,52 @@ def test_prefetch_engine_identity_overlaps_probe_and_detects_restart(monkeypatch
     client.verify_engine_identity()
     assert probe_calls == 1
 
-    # Restarted instance: prefetched probe still raises GroupMembershipLost when verified.
+    # Stale-prefetch safety: an unconsumed prefetch followed by a server restart between pushes MUST NOT be reused;
+    # the next push's prefetch_engine_identity() starts a fresh probe and catches the restart.
+    client.prefetch_engine_identity()
+    assert client._prefetched_identity is not None
+    client._prefetched_identity.wait(timeout=5.0)
+    assert probe_calls == 2
+
     current_instance["id"] = "inst-2"
     client.prefetch_engine_identity()
     with pytest.raises(GroupMembershipLost):
         client.verify_engine_identity()
-    assert probe_calls == 2
+    assert probe_calls == 3
+
+    # sync_weights_to_client always discards any unconsumed prefetch when a push finishes.
+    clear_calls = 0
+
+    class _NoVerifySender:
+        CO_LOADED_PARAM_GROUPS = ()
+
+        def prefetch_engine_identity(self) -> None:
+            return None
+
+        def clear_prefetched_identity(self) -> None:
+            nonlocal clear_calls
+            clear_calls += 1
+
+        def scope_co_load_groups(self, module_names) -> None:
+            return None
+
+        def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
+            return None
+
+        def finish_weight_update(self) -> None:
+            return None
+
+        def abort_weight_update(self) -> None:
+            return None
+
+    weight_push.sync_weights_to_client(
+        nn.Sequential(nn.Linear(2, 2, dtype=torch.bfloat16)),
+        _NoVerifySender(),
+        is_main=True,
+        is_tp_main=True,
+        incremental=False,
+    )
+    assert clear_calls == 1
 
 
 def test_single_tensor_shard0_unpack_is_zero_copy():

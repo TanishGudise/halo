@@ -1033,8 +1033,9 @@ def sync_weights_to_client(
     flush = DeferredRankFailure("weight-sync flush to the rollout engine")
     if forwarding and client is None:
         flush.run(_reject_missing_client)
+    clear_prefetched = getattr(sender, "clear_prefetched_identity", None) if sender is not None else None
     if sender is not None:
-        # Overlap engine identity HTTP probe (GET /server_info) with FSDP2 reshard + dirty snapshot + consensus.
+        # Overlap a fresh engine identity HTTP probe (GET /server_info) with FSDP2 reshard + dirty snapshot + consensus.
         prefetch = getattr(sender, "prefetch_engine_identity", None)
         if callable(prefetch):
             prefetch()
@@ -1045,32 +1046,36 @@ def sync_weights_to_client(
         clear_confirmed_sync_state(model)
     t_sync_start = time.perf_counter()
     try:
-        plan = gather_and_send_weights(
-            model, sender, fold_adapters=fold_adapters, precision=precision, incremental=incremental
+        try:
+            plan = gather_and_send_weights(
+                model, sender, fold_adapters=fold_adapters, precision=precision, incremental=incremental
+            )
+        except BaseException:
+            clear_confirmed_sync_state(model)
+            # The push opened an update mid-gather, which only the forwarding rank can close.
+            if sender is not None:
+                sender.abort_weight_update()
+            raise
+        trainer_gather_ms = (time.perf_counter() - t_sync_start) * 1000.0
+        # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
+        sent_any = (
+            plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
         )
-    except BaseException:
-        clear_confirmed_sync_state(model)
-        # The push opened an update mid-gather, which only the forwarding rank can close.
-        if sender is not None:
-            clear_prefetched = getattr(sender, "clear_prefetched_identity", None)
-            if callable(clear_prefetched):
-                clear_prefetched()
-            sender.abort_weight_update()
-        raise
-    trainer_gather_ms = (time.perf_counter() - t_sync_start) * 1000.0
-    # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
-    sent_any = plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
-    if sender is not None and sent_any:
-        t_finish_start = time.perf_counter()
-        flush.run(partial(_finish_and_close, sender))
-        finish_wall_ms = (time.perf_counter() - t_finish_start) * 1000.0
-    else:
-        finish_wall_ms = 0.0
-    try:
-        flush.reject()
-    except BaseException:
-        clear_confirmed_sync_state(model)
-        raise
+        if sender is not None and sent_any:
+            t_finish_start = time.perf_counter()
+            flush.run(partial(_finish_and_close, sender))
+            finish_wall_ms = (time.perf_counter() - t_finish_start) * 1000.0
+        else:
+            finish_wall_ms = 0.0
+        try:
+            flush.reject()
+        except BaseException:
+            clear_confirmed_sync_state(model)
+            raise
+    finally:
+        # Discard any unconsumed identity prefetch so a later push can never read a stale launch id across a restart.
+        if callable(clear_prefetched):
+            clear_prefetched()
 
     if sender is not None and sent_any:
         total_ms = (time.perf_counter() - t_sync_start) * 1000.0

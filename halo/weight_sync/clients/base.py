@@ -802,19 +802,20 @@ class WeightSyncClientBase(UpdateStream, ABC):
                 f"it could not be told from a live weight-sync group. Serve from the toolkit's image: {self.IMAGE_REMEDY}"
             )
         self._group_instance = instance
+        self._prefetched_identity = None
 
     def prefetch_engine_identity(self) -> None:
-        """Start reading the engine's launch id on a background thread so ``verify_engine_identity()`` overlaps
-        local snapshot/collective setup ahead of opening the update."""
+        """Start a fresh background read of the engine's launch id for this push so ``verify_engine_identity()``
+        overlaps local snapshot/collective setup without ever reusing a stale read from an earlier push."""
+        self._prefetched_identity = None
         if self._group_instance is None or self._unusable_reason is not None or self._transport is None:
             return
-        if getattr(self, "_prefetched_identity", None) is None:
-            self._prefetched_identity = AsyncCall(
-                lambda: self.read_server_flags().instance_id, name="verify engine identity"
-            )
+        self._prefetched_identity = AsyncCall(
+            lambda: self.read_server_flags().instance_id, name="verify engine identity"
+        )
 
     def clear_prefetched_identity(self) -> None:
-        """Drop any in-flight identity prefetch without blocking; used on teardown or abort."""
+        """Drop any unused identity prefetch without blocking; called at the end of every push, abort, or close."""
         self._prefetched_identity = None
 
     def verify_engine_identity(self) -> None:
