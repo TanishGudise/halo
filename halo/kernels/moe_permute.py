@@ -44,26 +44,28 @@ def _gather_reduce_kernel(
     tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
-@triton.jit(do_not_specialize=["n_sorted", "tokens_stride"])
+@triton.jit(do_not_specialize=["n_sorted", "tokens_stride_units"])
 def _gather_permute_kernel(
     tokens_ptr,
     token_idx_ptr,
     out_ptr,
     n_sorted,
     hidden,
-    tokens_stride,
+    tokens_stride_units,
     BLOCK_H: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
     token = tl.load(token_idx_ptr + row).to(tl.int64)
-    vals = tl.load(tokens_ptr + token * tokens_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
+    row_base = (token * tokens_stride_units) * STRIDE_SCALE
+    vals = tl.load(tokens_ptr + row_base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
     tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask, eviction_policy="evict_first")
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
-@triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
+@triton.jit(do_not_specialize=["grad_out_stride_units", "weight_grad"])
 def _weighted_unpermute_bwd_kernel(
     grad_out_ptr,
     expert_out_ptr,
@@ -72,21 +74,23 @@ def _weighted_unpermute_bwd_kernel(
     grad_expert_ptr,
     grad_weight_ptr,
     hidden,
-    grad_out_stride,
+    grad_out_stride_units,
     weight_grad,
     BLOCK_H: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(token_idx_ptr + row).to(tl.int64)
+    grad_row_base = (token * grad_out_stride_units) * STRIDE_SCALE
     weight = tl.load(weight_ptr + row).to(tl.float32)
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         mask = cols < hidden
-        grad = tl.load(
-            grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0, eviction_policy="evict_last"
-        ).to(tl.float32)
+        grad = tl.load(grad_out_ptr + grad_row_base + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(
+            tl.float32
+        )
         tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first")
         if weight_grad:
             y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
@@ -122,10 +126,17 @@ def _row_tile_for_hidden(hidden: int) -> tuple[int, int]:
 
 
 def _unpermute_bwd_tile_for_hidden(hidden: int) -> tuple[int, int]:
-    """Exact-divisor tile for ``_weighted_unpermute_bwd_kernel`` (e.g. ``2816 = 11 * 256`` -> 0% tail waste, 4x lower regs)."""
+    """128-bit ``LDG.128/STG.128`` tile for ``_weighted_unpermute_bwd_kernel`` (64 threads x 8 bf16 = 512 cols)."""
     if hidden % 1024 != 0 and hidden % 256 == 0:
-        return 256, 2
+        return 512, 2
     return _BLOCK_H, 4
+
+
+def _stride_scale_and_units(stride: int) -> tuple[int, int]:
+    """Factor out an 8-element alignment constant so Triton lowers unspecialized row strides to ``LDG.128``."""
+    if stride % 8 == 0:
+        return 8, stride // 8
+    return 1, stride
 
 
 def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
@@ -162,6 +173,7 @@ def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> tor
     if tokens.stride(-1) != 1:
         tokens = tokens.contiguous()
     block_h, num_warps = _row_tile_for_hidden(hidden)
+    stride_scale, stride_units = _stride_scale_and_units(tokens.stride(0))
     grid = (n_sorted, triton.cdiv(hidden, block_h))
     _gather_permute_kernel[grid](
         tokens,
@@ -169,8 +181,9 @@ def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> tor
         out,
         n_sorted,
         hidden,
-        tokens.stride(0),
+        stride_units,
         BLOCK_H=block_h,
+        STRIDE_SCALE=stride_scale,
         num_warps=num_warps,
     )
     return out
@@ -240,6 +253,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
             block_h, num_warps = _unpermute_bwd_tile_for_hidden(hidden)
+            stride_scale, stride_units = _stride_scale_and_units(grad_out.stride(0))
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -249,9 +263,10 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 grad_expert,
                 grad_weights,
                 hidden,
-                grad_out.stride(0),
+                stride_units,
                 int(ctx.weight_grad),
                 BLOCK_H=block_h,
+                STRIDE_SCALE=stride_scale,
                 num_warps=num_warps,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None

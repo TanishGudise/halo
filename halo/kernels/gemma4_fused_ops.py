@@ -39,6 +39,8 @@ GEMMA4_GLOBAL_BWD_ACC_ENV = "HALO_GEMMA4_GLOBAL_BWD_ACC"
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
 _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
+GEMMA4_FUSED_QKV_ROPE_ENV = "HALO_GEMMA4_FUSED_QKV_ROPE"
+GEMMA4_MLP_OVERLAP_V2_ENV = "HALO_GEMMA4_MLP_OVERLAP_V2"
 
 # Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
 _GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
@@ -391,6 +393,246 @@ def join_fused_mlp_fwd_from_side(
     return _FusedGemma4MLPFwdJoin.apply(x, w_gate, w_up, w_down, mlp_out, gate_up, activated, side)
 
 
+def gemma4_mlp_overlap_v2_enabled() -> bool:
+    """Bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap on side stream (default on at >=4096 tok, ep>1)."""
+    return env_flag(GEMMA4_MLP_OVERLAP_V2_ENV, True)
+
+
+def gemma4_fused_qkv_rope_enabled() -> bool:
+    """Single-pass fused QKV RMSNorm + rotate-half RoPE (default on; eliminates 4 full-tensor HBM passes/layer)."""
+    return env_flag(GEMMA4_FUSED_QKV_ROPE_ENV, True)
+
+
+class _MLPOverlapBwdState:
+    """Per-call state shared between ``_MLPOverlapBarrier`` and ``_MLPOverlapLaunchBwd``."""
+
+    __slots__ = ("bwd_grads", "needs_grad", "saved")
+
+    def __init__(self) -> None:
+        self.saved: tuple[torch.Tensor, ...] | None = None
+        self.needs_grad: tuple[bool, bool, bool, bool] = (False, False, False, False)
+        self.bwd_grads: tuple[torch.Tensor | None, ...] | None = None
+
+
+def _run_mlp_bwd_kernels(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    gate_up: torch.Tensor,
+    activated: torch.Tensor,
+    needs_x: bool,
+    needs_gate: bool,
+    needs_up: bool,
+    needs_down: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Compute exact dense-MLP backward ``(dx, dw_gate, dw_up, dw_down)`` inside ``torch.no_grad()``."""
+    m = w_gate.shape[0]
+    dw_down = None
+    if needs_down:
+        grad_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        act_2d = activated.reshape(-1, activated.shape[-1])
+        dw_down = torch.matmul(grad_2d.t(), act_2d)
+
+    dx = dw_gate = dw_up = None
+    if needs_x or needs_gate or needs_up:
+        grad_act = torch.matmul(grad_out, w_down)
+        grad_gate_up = _packed_gelu_tanh_bwd(gate_up, grad_act)
+        if needs_gate or needs_up:
+            gu_2d = grad_gate_up.reshape(-1, grad_gate_up.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1])
+            if needs_gate and needs_up:
+                dw_cat = torch.matmul(gu_2d.t(), x_2d)
+                dw_gate = dw_cat[:m]
+                dw_up = dw_cat[m:]
+            elif needs_gate:
+                dw_gate = torch.matmul(gu_2d[:, :m].t(), x_2d)
+            else:
+                dw_up = torch.matmul(gu_2d[:, m:].t(), x_2d)
+        if needs_x:
+            w_cat = torch.cat((w_gate, w_up), dim=0)
+            dx = torch.matmul(grad_gate_up, w_cat)
+    return dx, dw_gate, dw_up, dw_down
+
+
+class _MLPOverlapBarrier(torch.autograd.Function):
+    """Forward entry + backward barrier for bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap.
+
+    Forward launches dense MLP on ``side`` stream concurrently with router + DeepEP + experts on ``current``.
+    Backward executes ONLY AFTER both ``_MLPOverlapLaunchBwd.backward`` (which fired MLP backward on ``side``)
+    and the entire MoE backward (DeepEP combine_bwd -> experts -> dispatch_bwd on ``current``) complete, then
+    joins ``side`` onto ``current`` BEFORE returning ``(dx, dw_gate, dw_up, dw_down)`` to ``AccumulateGrad``/FSDP2.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        h_moe: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+        state: _MLPOverlapBwdState,
+        side: torch.cuda.Stream | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.state = state
+        ctx.side = side
+        needs_x, _, needs_gate, needs_up, needs_down = ctx.needs_input_grad[:5]
+        state.needs_grad = (needs_x, needs_gate, needs_up, needs_down)
+
+        if x.is_cuda and side is not None:
+            current = torch.cuda.current_stream(x.device)
+            side.wait_stream(current)
+            x.record_stream(side)
+            w_gate.record_stream(side)
+            w_up.record_stream(side)
+            w_down.record_stream(side)
+            with torch.cuda.stream(side), torch.no_grad():
+                w_cat = torch.cat((w_gate, w_up), dim=0)
+                gate_up = F.linear(x, w_cat)
+                activated = _packed_gelu_tanh(gate_up)
+                mlp_out = F.linear(activated, w_down)
+        else:
+            with torch.no_grad():
+                w_cat = torch.cat((w_gate, w_up), dim=0)
+                gate_up = F.linear(x, w_cat)
+                activated = _packed_gelu_tanh(gate_up)
+                mlp_out = F.linear(activated, w_down)
+
+        if needs_x or needs_gate or needs_up or needs_down:
+            state.saved = (x.detach(), w_gate.detach(), w_up.detach(), w_down.detach(), gate_up, activated)
+        return mlp_out, h_moe.view_as(h_moe)
+
+    @staticmethod
+    def backward(ctx, _grad_mlp_unused: torch.Tensor | None, grad_h_moe: torch.Tensor | None):
+        state: _MLPOverlapBwdState = ctx.state
+        side: torch.cuda.Stream | None = ctx.side
+        grads = state.bwd_grads
+        state.bwd_grads = None
+        state.saved = None
+
+        if grads is None:
+            return None, grad_h_moe, None, None, None, None, None
+
+        dx, dw_gate, dw_up, dw_down = grads
+        if side is not None:
+            ref = next((t for t in grads if t is not None and t.is_cuda), None)
+            if ref is not None:
+                current = torch.cuda.current_stream(ref.device)
+                current.wait_stream(side)
+                for tensor in grads:
+                    if tensor is not None:
+                        tensor.record_stream(current)
+        return dx, grad_h_moe, dw_gate, dw_up, dw_down, None, None
+
+
+class _MLPOverlapLaunchBwd(torch.autograd.Function):
+    """Forward join + backward launcher for bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap.
+
+    Backward runs right after ``post_ffn_dual_norm_residual.backward``: immediately launches the full dense
+    MLP backward on ``side`` stream and returns ``grad_experts`` on ``current`` so MoE backward runs in parallel.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        experts_out: torch.Tensor,
+        mlp_out_raw: torch.Tensor,
+        state: _MLPOverlapBwdState,
+        side: torch.cuda.Stream | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.state = state
+        ctx.side = side
+        if mlp_out_raw.is_cuda and side is not None:
+            current = torch.cuda.current_stream(mlp_out_raw.device)
+            current.wait_stream(side)
+            mlp_out_raw.record_stream(current)
+        return experts_out.view_as(experts_out), mlp_out_raw.view_as(mlp_out_raw)
+
+    @staticmethod
+    def backward(ctx, grad_experts: torch.Tensor | None, grad_mlp: torch.Tensor | None):
+        state: _MLPOverlapBwdState = ctx.state
+        side: torch.cuda.Stream | None = ctx.side
+        saved = state.saved
+        state.saved = None
+        if grad_mlp is not None and saved is not None:
+            x, w_gate, w_up, w_down, gate_up, activated = saved
+            needs_x, needs_gate, needs_up, needs_down = state.needs_grad
+            if grad_mlp.is_cuda and side is not None:
+                current = torch.cuda.current_stream(grad_mlp.device)
+                side.wait_stream(current)
+                grad_mlp.record_stream(side)
+                x.record_stream(side)
+                w_gate.record_stream(side)
+                w_up.record_stream(side)
+                w_down.record_stream(side)
+                gate_up.record_stream(side)
+                activated.record_stream(side)
+                with torch.cuda.stream(side), torch.no_grad():
+                    state.bwd_grads = _run_mlp_bwd_kernels(
+                        grad_mlp,
+                        x,
+                        w_gate,
+                        w_up,
+                        w_down,
+                        gate_up,
+                        activated,
+                        needs_x,
+                        needs_gate,
+                        needs_up,
+                        needs_down,
+                    )
+            else:
+                with torch.no_grad():
+                    state.bwd_grads = _run_mlp_bwd_kernels(
+                        grad_mlp,
+                        x,
+                        w_gate,
+                        w_up,
+                        w_down,
+                        gate_up,
+                        activated,
+                        needs_x,
+                        needs_gate,
+                        needs_up,
+                        needs_down,
+                    )
+        return grad_experts, None, None, None
+
+
+def start_fused_mlp_overlap_v2(
+    mlp: nn.Module,
+    h_mlp: torch.Tensor,
+    h_moe_flat: torch.Tensor,
+    side: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor, _MLPOverlapBwdState]:
+    """Start bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap; pair with :func:`join_fused_mlp_overlap_v2`."""
+    state = _MLPOverlapBwdState()
+    mlp_out_raw, h_moe_gated = _MLPOverlapBarrier.apply(
+        h_mlp,
+        h_moe_flat,
+        mlp.gate_proj.weight,
+        mlp.up_proj.weight,
+        mlp.down_proj.weight,
+        state,
+        side,
+    )
+    return mlp_out_raw, h_moe_gated, state
+
+
+def join_fused_mlp_overlap_v2(
+    experts_out: torch.Tensor,
+    mlp_out_raw: torch.Tensor,
+    state: _MLPOverlapBwdState,
+    side: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Join side-stream MLP forward and install the backward launcher that overlaps MLP bwd with DeepEP/MoE bwd."""
+    return _MLPOverlapLaunchBwd.apply(experts_out, mlp_out_raw, state, side)
+
+
 # ---------------------------------------------------------------------------
 # 3. Fused QKV / QK Linear Projection (0 extra weight VRAM saved)
 # ---------------------------------------------------------------------------
@@ -631,6 +873,262 @@ if triton is not None:
             tl.store(partial_dqw_ptr + pid_off, dqw_acc, mask=col_mask)
         if NEEDS_KW:
             tl.store(partial_dkw_ptr + pid_off, dkw_acc, mask=col_mask)
+
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb", "stride_cs", "eps"])
+    def _qkv_rms_norm_rope_fwd_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        rstd_ptr,
+        n_tok,
+        seq_len,
+        stride_cb,
+        stride_cs,
+        eps,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        D: tl.constexpr,
+        HALF: tl.constexpr,
+        K_EQ_V: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE on Q/K (V unrotated, zero intermediate HBM)."""
+        toks = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h_global = tl.program_id(1)
+        d = tl.arange(0, BLOCK_HALF)
+        tok_mask = toks < n_tok
+        d_mask = d < HALF
+        mask = tok_mask[:, None] & d_mask[None, :]
+        io_dtype = q_out_ptr.dtype.element_ty
+
+        total_h = H_Q + H_KV if K_EQ_V else H_Q + 2 * H_KV
+        src_off = (toks[:, None] * total_h + h_global) * D + d[None, :]
+        x_lo = tl.load(qkv_ptr + src_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x_hi = tl.load(qkv_ptr + src_off + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        var = tl.div_rn(tl.sum(x_lo * x_lo + x_hi * x_hi, axis=1), D * 1.0)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(var + eps))
+        tl.store(rstd_ptr + toks * total_h + h_global, rstd, mask=tok_mask)
+
+        norm_lo = x_lo * rstd[:, None]
+        norm_hi = x_hi * rstd[:, None]
+        if h_global < H_Q:
+            w_lo = tl.load(qw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(qw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+            a = (norm_lo * w_lo[None, :]).to(io_dtype).to(tl.float32)
+            b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
+            b_idx = toks // seq_len
+            pos = toks - b_idx * seq_len
+            c_off = b_idx[:, None] * stride_cb + pos[:, None] * stride_cs + d[None, :]
+            c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            lo = (a * c1).to(io_dtype).to(tl.float32) - (b_val * s1).to(io_dtype).to(tl.float32)
+            hi = (b_val * c2).to(io_dtype).to(tl.float32) + (a * s2).to(io_dtype).to(tl.float32)
+            out_off = (toks[:, None] * H_Q + h_global) * D + d[None, :]
+            tl.store(q_out_ptr + out_off, lo.to(io_dtype), mask=mask)
+            tl.store(q_out_ptr + out_off + HALF, hi.to(io_dtype), mask=mask)
+        elif h_global < H_Q + H_KV:
+            kh = h_global - H_Q
+            w_lo = tl.load(kw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(kw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+            a = (norm_lo * w_lo[None, :]).to(io_dtype).to(tl.float32)
+            b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
+            b_idx = toks // seq_len
+            pos = toks - b_idx * seq_len
+            c_off = b_idx[:, None] * stride_cb + pos[:, None] * stride_cs + d[None, :]
+            c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            lo = (a * c1).to(io_dtype).to(tl.float32) - (b_val * s1).to(io_dtype).to(tl.float32)
+            hi = (b_val * c2).to(io_dtype).to(tl.float32) + (a * s2).to(io_dtype).to(tl.float32)
+            out_off = (toks[:, None] * H_KV + kh) * D + d[None, :]
+            tl.store(k_out_ptr + out_off, lo.to(io_dtype), mask=mask)
+            tl.store(k_out_ptr + out_off + HALF, hi.to(io_dtype), mask=mask)
+            if K_EQ_V:
+                tl.store(v_out_ptr + out_off, norm_lo.to(io_dtype), mask=mask)
+                tl.store(v_out_ptr + out_off + HALF, norm_hi.to(io_dtype), mask=mask)
+        else:
+            vh = h_global - (H_Q + H_KV)
+            out_off = (toks[:, None] * H_KV + vh) * D + d[None, :]
+            tl.store(v_out_ptr + out_off, norm_lo.to(io_dtype), mask=mask)
+            tl.store(v_out_ptr + out_off + HALF, norm_hi.to(io_dtype), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb", "stride_cs", "num_ctas"])
+    def _qkv_rms_norm_rope_bwd_persistent_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        rstd_ptr,
+        dq_out_ptr,
+        dk_out_ptr,
+        dv_out_ptr,
+        dqkv_ptr,
+        partial_dqw_ptr,
+        partial_dkw_ptr,
+        n_tok,
+        seq_len,
+        stride_cb,
+        stride_cs,
+        dq_sb,
+        dq_ss,
+        dq_sh,
+        dk_sb,
+        dk_ss,
+        dk_sh,
+        dv_sb,
+        dv_ss,
+        dv_sh,
+        num_ctas,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        TOTAL_H: tl.constexpr,
+        D: tl.constexpr,
+        HALF: tl.constexpr,
+        K_EQ_V: tl.constexpr,
+        NEEDS_QW: tl.constexpr,
+        NEEDS_KW: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        """Persistent fused backward: in-register inverse rotate-half RoPE + QKV RMSNorm bwd into packed ``dqkv``."""
+        pid = tl.program_id(0).to(tl.int64)
+        d = tl.arange(0, BLOCK_HALF)
+        d_mask = d < HALF
+        row_offs = tl.arange(0, ROWS)
+        inv_d = 1.0 / D
+        n_tok_tiles = (n_tok + ROWS - 1) // ROWS
+        total_tiles = n_tok_tiles * TOTAL_H
+        io_dtype = dqkv_ptr.dtype.element_ty
+
+        qw_lo = tl.load(qw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+        qw_hi = tl.load(qw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+        kw_lo = tl.load(kw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+        kw_hi = tl.load(kw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+        if NEEDS_QW:
+            dqw_lo_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            dqw_hi_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+        if NEEDS_KW:
+            dkw_lo_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            dkw_hi_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+
+        tile_idx = pid
+        while tile_idx < total_tiles:
+            tok_tile = tile_idx // TOTAL_H
+            h_global = tile_idx - tok_tile * TOTAL_H
+            toks = tok_tile * ROWS + row_offs
+            tok_mask = toks < n_tok
+            mask = tok_mask[:, None] & d_mask[None, :]
+            b = toks // seq_len
+            s = toks - b * seq_len
+            row_ids = toks * TOTAL_H + h_global
+            qkv_offs = row_ids[:, None] * D + d[None, :]
+
+            x_lo = tl.load(qkv_ptr + qkv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x_hi = tl.load(qkv_ptr + qkv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            rstd = tl.load(rstd_ptr + row_ids, mask=tok_mask, other=0.0).to(tl.float32)
+
+            if h_global < H_Q:
+                dy_offs = b[:, None] * dq_sb + s[:, None] * dq_ss + h_global * dq_sh + d[None, :]
+                g_lo = tl.load(dq_out_ptr + dy_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                g_hi = tl.load(dq_out_ptr + dy_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                c_off = b[:, None] * stride_cb + s[:, None] * stride_cs + d[None, :]
+                c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                dy_lo = (
+                    ((g_lo * c1).to(io_dtype).to(tl.float32) + (g_hi * s2).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                dy_hi = (
+                    ((g_hi * c2).to(io_dtype).to(tl.float32) - (g_lo * s1).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                if NEEDS_QW:
+                    dqw_lo_acc += tl.sum(dy_lo * (x_lo * rstd[:, None]), axis=0)
+                    dqw_hi_acc += tl.sum(dy_hi * (x_hi * rstd[:, None]), axis=0)
+                gg_lo = dy_lo * qw_lo[None, :]
+                gg_hi = dy_hi * qw_hi[None, :]
+            elif h_global < H_Q + H_KV:
+                kh = h_global - H_Q
+                dk_offs = b[:, None] * dk_sb + s[:, None] * dk_ss + kh * dk_sh + d[None, :]
+                gk_lo = tl.load(dk_out_ptr + dk_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                gk_hi = tl.load(dk_out_ptr + dk_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                c_off = b[:, None] * stride_cb + s[:, None] * stride_cs + d[None, :]
+                c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                dyk_lo = (
+                    ((gk_lo * c1).to(io_dtype).to(tl.float32) + (gk_hi * s2).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                dyk_hi = (
+                    ((gk_hi * c2).to(io_dtype).to(tl.float32) - (gk_lo * s1).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                if NEEDS_KW:
+                    dkw_lo_acc += tl.sum(dyk_lo * (x_lo * rstd[:, None]), axis=0)
+                    dkw_hi_acc += tl.sum(dyk_hi * (x_hi * rstd[:, None]), axis=0)
+                gg_lo = dyk_lo * kw_lo[None, :]
+                gg_hi = dyk_hi * kw_hi[None, :]
+                if K_EQ_V:
+                    dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + kh * dv_sh + d[None, :]
+                    gg_lo = gg_lo + tl.load(
+                        dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    gg_hi = gg_hi + tl.load(
+                        dv_out_ptr + dv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+            else:
+                vh = h_global - (H_Q + H_KV)
+                dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + vh * dv_sh + d[None, :]
+                gg_lo = tl.load(dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                gg_hi = tl.load(dv_out_ptr + dv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+
+            c = tl.sum(gg_lo * x_lo + gg_hi * x_hi, axis=1) * inv_d
+            rstd2_c = rstd[:, None] * rstd[:, None] * c[:, None]
+            dx_lo = rstd[:, None] * (gg_lo - x_lo * rstd2_c)
+            dx_hi = rstd[:, None] * (gg_hi - x_hi * rstd2_c)
+            tl.store(dqkv_ptr + qkv_offs, dx_lo.to(io_dtype), mask=mask)
+            tl.store(dqkv_ptr + qkv_offs + HALF, dx_hi.to(io_dtype), mask=mask)
+            tile_idx += num_ctas
+
+        pid_off = pid.to(tl.int64) * D + d
+        if NEEDS_QW:
+            tl.store(partial_dqw_ptr + pid_off, dqw_lo_acc, mask=d_mask)
+            tl.store(partial_dqw_ptr + pid_off + HALF, dqw_hi_acc, mask=d_mask)
+        if NEEDS_KW:
+            tl.store(partial_dkw_ptr + pid_off, dkw_lo_acc, mask=d_mask)
+            tl.store(partial_dkw_ptr + pid_off + HALF, dkw_hi_acc, mask=d_mask)
 
     @triton.jit
     def _reduce_qkv_dw_kernel(partial_ptr, out_ptr, num_ctas, D: tl.constexpr, BLOCK_D: tl.constexpr):
@@ -1280,6 +1778,200 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
             )
 
         return dqkv, dqw, dkw, None, None, None, None, None
+
+
+class _FusedQKVRMSNormRoPE(torch.autograd.Function):
+    """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE (eliminates 4 full-tensor HBM passes/layer)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv: torch.Tensor,
+        q_w: torch.Tensor,
+        k_w: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        h_q: int,
+        h_kv: int,
+        head_dim: int,
+        eps: float,
+        k_eq_v: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, seq = qkv.shape[0], qkv.shape[1]
+        qkv_c = qkv.contiguous()
+        q_w_c = q_w.contiguous()
+        k_w_c = k_w.contiguous()
+        n_tok = batch * seq
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        half = head_dim // 2
+        block_half = _next_pow2(half)
+        stride_cb = cos.stride(0) if cos.shape[0] > 1 else 0
+        stride_cs = cos.stride(1)
+
+        q_out = torch.empty((batch, seq, h_q, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        k_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        v_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        rstd = torch.empty((n_tok, total_h), device=qkv_c.device, dtype=torch.float32)
+
+        _qkv_rms_norm_rope_fwd_kernel[(triton.cdiv(n_tok, _QKV_FWD_ROWS), total_h)](
+            qkv_c,
+            q_w_c,
+            k_w_c,
+            cos,
+            sin,
+            q_out,
+            k_out,
+            v_out,
+            rstd,
+            n_tok,
+            seq,
+            stride_cb,
+            stride_cs,
+            eps,
+            H_Q=h_q,
+            H_KV=h_kv,
+            D=head_dim,
+            HALF=half,
+            K_EQ_V=k_eq_v,
+            BLOCK_HALF=block_half,
+            ROWS=_QKV_FWD_ROWS,
+            num_warps=_num_warps_for_head_dim(_next_pow2(head_dim)),
+            enable_fp_fusion=False,
+        )
+        ctx.save_for_backward(qkv_c, q_w_c, k_w_c, cos, sin, rstd)
+        ctx.meta = (batch, seq, h_q, h_kv, head_dim, k_eq_v, q_w.dtype, k_w.dtype, stride_cb, stride_cs)
+        return q_out, k_out, v_out
+
+    @staticmethod
+    def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor, dv_out: torch.Tensor):
+        qkv_c, q_w_c, k_w_c, cos, sin, rstd = ctx.saved_tensors
+        batch, seq, h_q, h_kv, head_dim, k_eq_v, qw_dtype, kw_dtype, stride_cb, stride_cs = ctx.meta
+        n_tok = batch * seq
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        half = head_dim // 2
+        block_half = _next_pow2(half)
+
+        dq_4d = _as_4d_last_contig(dq_out, batch, seq, h_q, head_dim)
+        dk_4d = _as_4d_last_contig(dk_out, batch, seq, h_kv, head_dim)
+        dv_4d = _as_4d_last_contig(dv_out, batch, seq, h_kv, head_dim)
+
+        needs_qw = ctx.needs_input_grad[1]
+        needs_kw = ctx.needs_input_grad[2]
+
+        dqkv = torch.empty_like(qkv_c)
+        total_rows = n_tok * total_h
+        bwd_rows, bwd_warps = _qkv_bwd_rows_and_warps(_next_pow2(head_dim))
+        total_tiles = triton.cdiv(n_tok, bwd_rows) * total_h
+        num_ctas = max(1, min(_qkv_persistent_ctas(total_rows), total_tiles))
+
+        partial_dqw = (
+            torch.empty((num_ctas, head_dim), device=qkv_c.device, dtype=torch.float32) if needs_qw else q_w_c
+        )
+        partial_dkw = (
+            torch.empty((num_ctas, head_dim), device=qkv_c.device, dtype=torch.float32) if needs_kw else k_w_c
+        )
+
+        _qkv_rms_norm_rope_bwd_persistent_kernel[(num_ctas,)](
+            qkv_c,
+            q_w_c,
+            k_w_c,
+            cos,
+            sin,
+            rstd,
+            dq_4d,
+            dk_4d,
+            dv_4d,
+            dqkv,
+            partial_dqw,
+            partial_dkw,
+            n_tok,
+            seq,
+            stride_cb,
+            stride_cs,
+            dq_4d.stride(0),
+            dq_4d.stride(1),
+            dq_4d.stride(2),
+            dk_4d.stride(0),
+            dk_4d.stride(1),
+            dk_4d.stride(2),
+            dv_4d.stride(0),
+            dv_4d.stride(1),
+            dv_4d.stride(2),
+            num_ctas,
+            H_Q=h_q,
+            H_KV=h_kv,
+            TOTAL_H=total_h,
+            D=head_dim,
+            HALF=half,
+            K_EQ_V=k_eq_v,
+            NEEDS_QW=needs_qw,
+            NEEDS_KW=needs_kw,
+            BLOCK_HALF=block_half,
+            ROWS=bwd_rows,
+            num_warps=bwd_warps,
+            enable_fp_fusion=False,
+        )
+
+        dqw = dkw = None
+        if needs_qw:
+            dqw = torch.empty((head_dim,), device=qkv_c.device, dtype=qw_dtype)
+            _reduce_qkv_dw_kernel[(triton.cdiv(head_dim, _REDUCE_BLOCK_D),)](
+                partial_dqw, dqw, num_ctas, D=head_dim, BLOCK_D=_REDUCE_BLOCK_D, num_warps=4
+            )
+        if needs_kw:
+            dkw = torch.empty((head_dim,), device=qkv_c.device, dtype=kw_dtype)
+            _reduce_qkv_dw_kernel[(triton.cdiv(head_dim, _REDUCE_BLOCK_D),)](
+                partial_dkw, dkw, num_ctas, D=head_dim, BLOCK_D=_REDUCE_BLOCK_D, num_warps=4
+            )
+
+        return dqkv, dqw, dkw, None, None, None, None, None, None, None
+
+
+def can_fuse_qkv_rms_norm_rope(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, head_dim: int) -> bool:
+    """True when ``fused_qkv_rms_norm_rope`` can fuse RMSNorm + rotate-half RoPE bit-for-bit."""
+    if not (gemma4_fused_qkv_rope_enabled() and _use_triton(qkv)):
+        return False
+    if qkv.ndim != 3 or head_dim % 2 != 0 or qkv.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    batch, seq = qkv.shape[0], qkv.shape[1]
+    for table in (cos, sin):
+        if (
+            table.dtype != qkv.dtype
+            or table.device != qkv.device
+            or table.requires_grad
+            or table.dim() != 3
+            or table.shape[0] not in (1, batch)
+            or tuple(table.shape[1:]) != (seq, head_dim)
+            or table.stride(-1) != 1
+        ):
+            return False
+    return cos.stride() == sin.stride()
+
+
+def fused_qkv_rms_norm_rope(
+    qkv: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    h_q: int,
+    h_kv: int,
+    head_dim: int,
+    eps: float,
+    *,
+    k_eq_v: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE on Q/K (falls back cleanly off CUDA)."""
+    if can_fuse_qkv_rms_norm_rope(qkv, cos, sin, head_dim):
+        return _FusedQKVRMSNormRoPE.apply(qkv, q_w, k_w, cos, sin, h_q, h_kv, head_dim, float(eps), bool(k_eq_v))
+    from halo.kernels.rotate_half_rotary import rotate_half_rotary_eager  # noqa: PLC0415
+
+    q, k, v = _qkv_rms_norm_eager(qkv, q_w, k_w, h_q, h_kv, head_dim, float(eps), bool(k_eq_v))
+    return (
+        rotate_half_rotary_eager(q, cos, sin, unsqueeze_dim=2),
+        rotate_half_rotary_eager(k, cos, sin, unsqueeze_dim=2),
+        v,
+    )
 
 
 def gemma4_sliding_backend() -> str:

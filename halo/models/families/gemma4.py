@@ -13,19 +13,24 @@ import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
 from halo.env import env_flag, env_float
 from halo.kernels.gemma4_fused_ops import (
+    can_fuse_qkv_rms_norm_rope,
     enter_mlp_overlap_stream,
     exit_mlp_overlap_stream,
     fused_gemma4_lm_head_ce,
     fused_gemma4_mlp,
     fused_qkv_linear,
     fused_qkv_rms_norm,
+    fused_qkv_rms_norm_rope,
     gemma4_global_attention,
     gemma4_global_backend,
+    gemma4_mlp_overlap_v2_enabled,
     gemma4_sliding_attention,
     gemma4_sliding_backend,
     get_mlp_overlap_stream,
     join_fused_mlp_fwd_from_side,
+    join_fused_mlp_overlap_v2,
     start_fused_mlp_fwd_on_side,
+    start_fused_mlp_overlap_v2,
 )
 from halo.kernels.gemma4_norms import (
     fused_post_attn_add_tri_norm,
@@ -229,6 +234,29 @@ def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
     if gate.weight.shape != up.weight.shape:
         return False
     return _is_gelu_tanh_mlp(mlp)
+
+
+def _can_overlap_mlp_v2(layer: nn.Module, x: torch.Tensor) -> bool:
+    """Bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap on non-graphed large batches (``>= 4096`` tok, ``ep > 1``)."""
+    if not (gemma4_mlp_overlap_v2_enabled() and x.is_cuda):
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    if _num_tokens(x) < _FUSED_PROJ_MIN_TOKENS:
+        return False
+    if getattr(layer.experts, "ep_size", 1) <= 1:
+        return False
+    return _can_use_fused_mlp(layer.mlp, x)
+
+
+def _is_standard_rotary_fn(fn: object) -> bool:
+    """True for stock Gemma 4 ``apply_rotary_pos_emb`` or Halo's fused drop-in (never overrides custom patches)."""
+    if getattr(fn, "_halo_fused_rotary", False):
+        return True
+    return (
+        getattr(fn, "__module__", "") == "transformers.models.gemma4.modeling_gemma4"
+        and getattr(fn, "__name__", "") == "apply_rotary_pos_emb"
+    )
 
 
 def _can_overlap_mlp_fwd_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
@@ -446,6 +474,47 @@ def _decoder_layer_forward(upstream):
                     graphable=True,
                     key_extra=spec,
                 )
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+            elif _can_overlap_mlp_v2(self, hidden_states):
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+                hidden_states, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+                eps = float(self.post_attention_layernorm.eps)
+                router = self.router
+                residual, h_mlp, h_router_flat, h_moe_flat = fused_post_attn_add_tri_norm(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.pre_feedforward_layernorm.weight,
+                    router.scale,
+                    self.pre_feedforward_layernorm_2.weight,
+                    float(router.scalar_root_size),
+                    eps,
+                )
+                if not torch.is_grad_enabled() or (h_mlp.requires_grad and h_moe_flat.requires_grad):
+                    side = get_mlp_overlap_stream(h_mlp.device)
+                    mlp_out_raw, h_moe_gated, bwd_state = start_fused_mlp_overlap_v2(self.mlp, h_mlp, h_moe_flat, side)
+                    expert_scores = router.proj(h_router_flat)
+                    top_k_weights, top_k_index = fused_gemma4_router_gate(
+                        expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                    )
+                    experts_out_raw = self.experts(h_moe_gated, top_k_index, top_k_weights)
+                    experts_out, mlp_out = join_fused_mlp_overlap_v2(experts_out_raw, mlp_out_raw, bwd_state, side)
+                else:
+                    mlp_out = fused_gemma4_mlp(self.mlp, h_mlp)
+                    expert_scores = router.proj(h_router_flat)
+                    top_k_weights, top_k_index = fused_gemma4_router_gate(
+                        expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                    )
+                    experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
             else:
                 residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _segment_a(
                     self,
@@ -457,7 +526,7 @@ def _decoder_layer_forward(upstream):
                     cache,
                     kwargs,
                 )
-            experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
             # Eager: one fused kernel each way, which a replay would launch anyway, after copying its three inputs.
             hidden_states = _segment_b(self, mlp_out, experts_out, residual)
         else:
@@ -746,19 +815,35 @@ def _attention_forward(upstream):
                 self.k_proj.weight,
                 None if k_eq_v else self.v_proj.weight,
             )
-            query_states, key_states, value_states = fused_qkv_rms_norm(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                h_q,
-                h_kv,
-                head_dim,
-                float(self.q_norm.eps),
-                k_eq_v=k_eq_v,
-            )
-            # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
-            query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
-            key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
+            if can_fuse_qkv_rms_norm_rope(qkv, cos, sin, head_dim) and _is_standard_rotary_fn(
+                gemma4_modeling.apply_rotary_pos_emb
+            ):
+                query_states, key_states, value_states = fused_qkv_rms_norm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos,
+                    sin,
+                    h_q,
+                    h_kv,
+                    head_dim,
+                    float(self.q_norm.eps),
+                    k_eq_v=k_eq_v,
+                )
+            else:
+                query_states, key_states, value_states = fused_qkv_rms_norm(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    h_q,
+                    h_kv,
+                    head_dim,
+                    float(self.q_norm.eps),
+                    k_eq_v=k_eq_v,
+                )
+                # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
+                query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
+                key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
         else:
             query_states = self.q_proj(hidden_states).view(hidden_shape)
             query_states = self.q_norm(query_states)

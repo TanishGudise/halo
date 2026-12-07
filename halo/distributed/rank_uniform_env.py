@@ -27,12 +27,16 @@ from halo.distributed.fsdp import LAYERS_PER_UNIT_ENV, zero2_layers_per_unit
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels.gemma4_fused_ops import (
+    GEMMA4_FUSED_QKV_ROPE_ENV,
     GEMMA4_GLOBAL_BACKEND_ENV,
     GEMMA4_GLOBAL_BWD_ACC_ENV,
+    GEMMA4_MLP_OVERLAP_V2_ENV,
     GEMMA4_SLIDING_BACKEND_ENV,
     GEMMA4_SLIDING_TWO_TRI_ENV,
+    gemma4_fused_qkv_rope_enabled,
     gemma4_global_backend,
     gemma4_global_bwd_acc_mode,
+    gemma4_mlp_overlap_v2_enabled,
     gemma4_sliding_backend,
     gemma4_sliding_two_tri_enabled,
 )
@@ -84,6 +88,8 @@ def rank_uniform_settings() -> dict[str, object]:
         GEMMA4_SLIDING_TWO_TRI_ENV: gemma4_sliding_two_tri_enabled(),
         GEMMA4_GLOBAL_BACKEND_ENV: gemma4_global_backend(),
         GEMMA4_GLOBAL_BWD_ACC_ENV: gemma4_global_bwd_acc_mode(),
+        GEMMA4_FUSED_QKV_ROPE_ENV: gemma4_fused_qkv_rope_enabled(),
+        GEMMA4_MLP_OVERLAP_V2_ENV: gemma4_mlp_overlap_v2_enabled(),
         GEMMA4_ADAPTIVE_GC_ENV: gemma4_adaptive_gc_enabled(),
         GEMMA4_GC_SAFETY_GIB_ENV: gemma4_gc_safety_gib(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
