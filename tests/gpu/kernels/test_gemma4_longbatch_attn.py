@@ -6,11 +6,9 @@ from __future__ import annotations
 import os
 
 import torch
-import torch.nn.functional as F
 import triton
 
 from halo.kernels import gemma4_fused_ops as g4
-from halo.kernels import gemma4_mxfp8 as g4_fp8
 from tests.common.harness import gpu_test_main
 from tests.common.rank_log import log
 
@@ -51,39 +49,50 @@ def _max_abs(got: torch.Tensor, ref: torch.Tensor) -> float:
     return float((got.float() - ref.float()).abs().max().item())
 
 
-def _bench_one_global_shape(batch: int, seq: int, device: torch.device) -> dict[str, float]:
+def _bench_one_global_shape(
+    batch: int, seq: int, device: torch.device, *, backend: str = "block_mm"
+) -> dict[str, float]:
     q_b = torch.randn(batch, seq, _GLOBAL_H_Q, _GLOBAL_D, device=device, dtype=torch.bfloat16, requires_grad=True)
     k_b = torch.randn(batch, seq, _GLOBAL_H_KV, _GLOBAL_D, device=device, dtype=torch.bfloat16, requires_grad=True)
     v_b = torch.randn(batch, seq, _GLOBAL_H_KV, _GLOBAL_D, device=device, dtype=torch.bfloat16, requires_grad=True)
     g_b = torch.randn_like(q_b)
 
-    def _fwd():
-        with torch.no_grad():
-            g4.gemma4_global_attention(q_b.detach(), k_b.detach(), v_b.detach(), scale=1.0, force=True)
+    prev = os.environ.get(g4.GEMMA4_GLOBAL_BACKEND_ENV)
+    os.environ[g4.GEMMA4_GLOBAL_BACKEND_ENV] = backend
+    try:
 
-    def _fwd_bwd():
-        q_b.grad = k_b.grad = v_b.grad = None
-        y = g4.gemma4_global_attention(q_b, k_b, v_b, scale=1.0, force=True)
-        assert y is not None
-        y.backward(g_b)
+        def _fwd():
+            with torch.no_grad():
+                g4.gemma4_global_attention(q_b.detach(), k_b.detach(), v_b.detach(), scale=1.0, force=True)
 
-    _fwd_bwd()
-    torch.cuda.synchronize()
-    fwd_ms = float(triton.testing.do_bench(_fwd, warmup=3, rep=15))
-    tot_ms = float(triton.testing.do_bench(_fwd_bwd, warmup=3, rep=15))
-    bwd_ms = max(0.0, tot_ms - fwd_ms)
-    return {
-        "fwd_x5_ms": round(fwd_ms * _GLOBAL_LAYERS, 2),
-        "bwd_x5_ms": round(bwd_ms * _GLOBAL_LAYERS, 2),
-        "total_x5_ms": round(tot_ms * _GLOBAL_LAYERS, 2),
-    }
+        def _fwd_bwd():
+            q_b.grad = k_b.grad = v_b.grad = None
+            y = g4.gemma4_global_attention(q_b, k_b, v_b, scale=1.0, force=True)
+            assert y is not None
+            y.backward(g_b)
+
+        _fwd_bwd()
+        torch.cuda.synchronize()
+        fwd_ms = float(triton.testing.do_bench(_fwd, warmup=3, rep=15))
+        tot_ms = float(triton.testing.do_bench(_fwd_bwd, warmup=3, rep=15))
+        bwd_ms = max(0.0, tot_ms - fwd_ms)
+        return {
+            "fwd_x5_ms": round(fwd_ms * _GLOBAL_LAYERS, 2),
+            "bwd_x5_ms": round(bwd_ms * _GLOBAL_LAYERS, 2),
+            "total_x5_ms": round(tot_ms * _GLOBAL_LAYERS, 2),
+        }
+    finally:
+        if prev is None:
+            os.environ.pop(g4.GEMMA4_GLOBAL_BACKEND_ENV, None)
+        else:
+            os.environ[g4.GEMMA4_GLOBAL_BACKEND_ENV] = prev
 
 
 def _bench_global(device: torch.device) -> tuple[dict[str, bool], dict[str, object]]:
     checks: dict[str, bool] = {}
     metrics: dict[str, object] = {}
 
-    # 1. Parity at realistic Gemma 4 QK-norm scale (rms(Q)~1.0, rms(K)~0.0625, scale=1.0).
+    # 1. Parity at realistic Gemma 4 QK-norm scale (rms(Q)~1.0, rms(K)~0.0625, scale=1.0) for block_mm & flash_triton.
     torch.manual_seed(11)
     q = torch.randn(1, 512, _GLOBAL_H_Q, _GLOBAL_D, device=device, dtype=torch.bfloat16)
     k = (torch.randn(1, 512, _GLOBAL_H_KV, _GLOBAL_D, device=device, dtype=torch.float32) * 0.0625).to(torch.bfloat16)
@@ -91,34 +100,47 @@ def _bench_global(device: torch.device) -> tuple[dict[str, bool], dict[str, obje
     grad = torch.randn_like(q)
     ref_o, ref_dq, ref_dk, ref_dv = _fp32_causal_ref(q, k, v, grad, window=None, scale=1.0)
 
-    qg = q.detach().clone().requires_grad_(True)
-    kg = k.detach().clone().requires_grad_(True)
-    vg = v.detach().clone().requires_grad_(True)
-    out = g4.gemma4_global_attention(qg, kg, vg, scale=1.0, force=True)
-    assert out is not None
-    out.backward(grad)
-    errs = {
-        "o": _max_abs(out, ref_o),
-        "dq": _max_abs(qg.grad, ref_dq),
-        "dk": _max_abs(kg.grad, ref_dk),
-        "dv": _max_abs(vg.grad, ref_dv),
-    }
-    metrics["global_parity_s512"] = errs
-    checks["global_parity_o"] = errs["o"] <= 0.05
-    checks["global_parity_dq"] = errs["dq"] <= 0.15
-    checks["global_parity_dk"] = errs["dk"] <= 0.60
-    checks["global_parity_dv"] = errs["dv"] <= 0.25
+    for backend in ("block_mm", "flash_triton"):
+        prev = os.environ.get(g4.GEMMA4_GLOBAL_BACKEND_ENV)
+        os.environ[g4.GEMMA4_GLOBAL_BACKEND_ENV] = backend
+        try:
+            qg = q.detach().clone().requires_grad_(True)
+            kg = k.detach().clone().requires_grad_(True)
+            vg = v.detach().clone().requires_grad_(True)
+            out = g4.gemma4_global_attention(qg, kg, vg, scale=1.0, force=True)
+            assert out is not None
+            out.backward(grad)
+        finally:
+            if prev is None:
+                os.environ.pop(g4.GEMMA4_GLOBAL_BACKEND_ENV, None)
+            else:
+                os.environ[g4.GEMMA4_GLOBAL_BACKEND_ENV] = prev
+        errs = {
+            "o": _max_abs(out, ref_o),
+            "dq": _max_abs(qg.grad, ref_dq),
+            "dk": _max_abs(kg.grad, ref_dk),
+            "dv": _max_abs(vg.grad, ref_dv),
+        }
+        prefix = "global" if backend == "block_mm" else "global_flash_triton"
+        metrics[f"{prefix}_parity_s512"] = errs
+        checks[f"{prefix}_parity_o"] = errs["o"] <= 0.05
+        checks[f"{prefix}_parity_dq"] = errs["dq"] <= 0.15
+        checks[f"{prefix}_parity_dk"] = errs["dk"] <= 0.60
+        checks[f"{prefix}_parity_dv"] = errs["dv"] <= 0.25
+        log(f"  [{prefix} parity s512] {errs}")
     metrics["global_cudnn_fwd_available"] = g4._try_cudnn_causal_forward(q, k, v, 1.0) is not None
-    log(f"  [global parity s512] {errs} cudnn_fwd={metrics['global_cudnn_fwd_available']}")
 
-    # 2. 5-layer B300 timings at key long-context / high-batch shapes (both baddbmm and bmm_add at 16384x1).
+    # 2. 5-layer B300 timings at key long-context / high-batch shapes (block_mm vs flash_triton).
     for batch, seq in ((8, 2048), (1, 8192), (2, 8192), (1, 16384)):
-        row = _bench_one_global_shape(batch, seq, device)
+        row = _bench_one_global_shape(batch, seq, device, backend="block_mm")
+        row_ft = _bench_one_global_shape(batch, seq, device, backend="flash_triton")
+        row["flash_triton_bwd_x5_ms"] = row_ft["bwd_x5_ms"]
+        row["flash_triton_delta_x5_ms"] = round(row_ft["bwd_x5_ms"] - row["bwd_x5_ms"], 2)
         if batch == 1 and seq == 16384:
             prev = os.environ.get(g4.GEMMA4_GLOBAL_BWD_ACC_ENV)
             try:
                 os.environ[g4.GEMMA4_GLOBAL_BWD_ACC_ENV] = "bmm_add"
-                row_add = _bench_one_global_shape(batch, seq, device)
+                row_add = _bench_one_global_shape(batch, seq, device, backend="block_mm")
                 row["bwd_x5_bmm_add_ms"] = row_add["bwd_x5_ms"]
             finally:
                 if prev is None:
@@ -225,66 +247,6 @@ def _bench_global_bwd_phases_s16k(device: torch.device) -> dict[str, float]:
         ),
         "phase_dk_bmm_add_x5_ms": round(float(triton.testing.do_bench(_bmm_add, warmup=3, rep=15)) * tri_scale, 2),
     }
-
-
-def _bench_mxfp8_dense(device: torch.device) -> tuple[dict[str, bool], dict[str, object]]:
-    """Parity + speed check of native Blackwell MXFP8 dense linear on Gemma 4 16384-token projection shapes."""
-    checks: dict[str, bool] = {}
-    metrics: dict[str, object] = {}
-    if not g4_fp8._can_run_native_mxfp8(torch.empty(1, device=device)):
-        metrics["mxfp8_dense_skipped"] = "requires Blackwell SM >= 10.0"
-        return checks, metrics
-
-    torch.manual_seed(31)
-    for tag, m, k, n in (
-        ("qkv_slide", 16384, 2816, 8192),
-        ("mlp_gate_up", 16384, 2816, 4224),
-        ("mlp_down", 16384, 2112, 2816),
-    ):
-        x = torch.randn(m, k, device=device, dtype=torch.bfloat16)
-        w = torch.randn(n, k, device=device, dtype=torch.bfloat16) / (k**0.5)
-        dy = torch.randn(m, n, device=device, dtype=torch.bfloat16)
-
-        xb = x.detach().clone().requires_grad_(True)
-        wb = w.detach().clone().requires_grad_(True)
-        yb = F.linear(xb, wb)
-        dxb, dwb = torch.autograd.grad(yb, (xb, wb), dy)
-
-        xf = x.detach().clone().requires_grad_(True)
-        wf = w.detach().clone().requires_grad_(True)
-        yf = g4_fp8.mxfp8_linear(xf, wf, wgrad_bf16=False, force=True)
-        dxf, dwf = torch.autograd.grad(yf, (xf, wf), dy)
-
-        rel_y = float((yf.float() - yb.float()).norm() / yb.float().norm())
-        rel_dx = float((dxf.float() - dxb.float()).norm() / dxb.float().norm())
-        rel_dw = float((dwf.float() - dwb.float()).norm() / dwb.float().norm())
-        checks[f"mxfp8_{tag}_parity"] = rel_y < 0.03 and rel_dx < 0.03 and rel_dw < 0.03
-
-        def _bf16_step(x=x, w=w, dy=dy):
-            xr = x.detach().requires_grad_(True)
-            wr = w.detach().requires_grad_(True)
-            F.linear(xr, wr).backward(dy)
-
-        def _fp8_step(x=x, w=w, dy=dy):
-            xr = x.detach().requires_grad_(True)
-            wr = w.detach().requires_grad_(True)
-            g4_fp8.mxfp8_linear(xr, wr, wgrad_bf16=False, force=True).backward(dy)
-
-        bf16_ms = float(triton.testing.do_bench(_bf16_step, warmup=5, rep=20))
-        fp8_ms = float(triton.testing.do_bench(_fp8_step, warmup=5, rep=20))
-        row = {
-            "bf16_step_ms": round(bf16_ms, 3),
-            "mxfp8_step_ms": round(fp8_ms, 3),
-            "speedup": round(bf16_ms / max(fp8_ms, 1e-6), 2),
-            "rel_y": round(rel_y, 4),
-            "rel_dx": round(rel_dx, 4),
-            "rel_dw": round(rel_dw, 4),
-        }
-        metrics[f"mxfp8_{tag}"] = row
-        log(f"  [mxfp8_{tag}] {row}")
-        torch.cuda.empty_cache()
-
-    return checks, metrics
 
 
 def _bench_one_sliding_shape(batch: int, seq: int, device: torch.device) -> dict[str, float]:
@@ -439,8 +401,7 @@ def run(ctx):
     device = torch.device("cuda")
     g_checks, g_metrics = _bench_global(device)
     s_checks, s_metrics = _bench_sliding_two_tri(device)
-    f_checks, f_metrics = _bench_mxfp8_dense(device)
-    return {"checks": {**g_checks, **s_checks, **f_checks}, "metrics": {**g_metrics, **s_metrics, **f_metrics}}
+    return {"checks": {**g_checks, **s_checks}, "metrics": {**g_metrics, **s_metrics}}
 
 
 if __name__ == "__main__":

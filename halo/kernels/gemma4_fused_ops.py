@@ -15,7 +15,6 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, wide_dtype
-from halo.kernels.gemma4_mxfp8 import gemma4_fp8_dense_mode, mxfp8_linear
 
 try:
     import triton
@@ -34,7 +33,7 @@ _GEMMA4_FA4_CAUSAL_BWD_MIN_TOKENS = 8192
 GEMMA4_SLIDING_TWO_TRI_ENV = "HALO_GEMMA4_SLIDING_TWO_TRI"
 
 GEMMA4_GLOBAL_BACKEND_ENV = "HALO_GEMMA4_GLOBAL_BACKEND"
-GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "stock")
+GEMMA4_GLOBAL_BACKENDS = ("block_mm", "block_mm_all", "flash_triton", "stock")
 _GEMMA4_GLOBAL_DEFAULT = "block_mm"
 GEMMA4_GLOBAL_BWD_ACC_ENV = "HALO_GEMMA4_GLOBAL_BWD_ACC"
 
@@ -49,6 +48,8 @@ _GLOBAL_SOFTMAX_ROWS = 8
 _GLOBAL_SOFTMAX_BLOCK_K = 512
 _GLOBAL_BWD_ROWS = 16
 _GLOBAL_BWD_BLOCK_K = 256
+_GLOBAL_FLASH_BWD_BLOCK_M = 128
+_GLOBAL_FLASH_BWD_BLOCK_N = 64
 _GLOBAL_DELTA_ROWS = 4
 _GLOBAL_DELTA_BLOCK_D = 128
 _TWO_TRI_PACK_ROWS = 8
@@ -222,10 +223,6 @@ class _FusedGateUpLinear(torch.autograd.Function):
 
 
 def fused_gate_up_linear(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
-    fp8_mode = gemma4_fp8_dense_mode()
-    if fp8_mode != "off":
-        w_cat = torch.cat((w_gate, w_up), dim=0)
-        return mxfp8_linear(x, w_cat, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return _FusedGateUpLinear.apply(x, w_gate, w_up)
 
 
@@ -267,9 +264,6 @@ def fused_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` via one fused gate+up GEMM, packed tanh-GeGLU, and ``down_proj``."""
     gate_up = fused_gate_up_linear(x, mlp.gate_proj.weight, mlp.up_proj.weight)
     activated = _packed_gelu_tanh(gate_up)
-    fp8_mode = gemma4_fp8_dense_mode()
-    if fp8_mode != "off":
-        return mxfp8_linear(activated, mlp.down_proj.weight, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return F.linear(activated, mlp.down_proj.weight)
 
 
@@ -471,10 +465,6 @@ def fused_qkv_linear(
     w_k: torch.Tensor,
     w_v: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    fp8_mode = gemma4_fp8_dense_mode()
-    if fp8_mode not in ("off", "mlp_only"):
-        w_cat = torch.cat((w_q, w_k), dim=0) if w_v is None else torch.cat((w_q, w_k, w_v), dim=0)
-        return mxfp8_linear(x, w_cat, wgrad_bf16=(fp8_mode == "fwd_dgrad"))
     return _FusedQKVLinear.apply(x, w_q, w_k, w_v)
 
 
@@ -831,6 +821,184 @@ if triton is not None:
             tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=in_tile)
             tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=in_tile)
 
+    @triton.jit(do_not_specialize=["seq_len", "qk_scale", "scale"])
+    def _global_attn_flash_bwd_dkv_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        lse_ptr,
+        delta_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_len,
+        qk_scale,
+        scale,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        D_CHUNK: tl.constexpr,
+    ):
+        """Fused wide-head causal Flash-Backward ``dK``+``dV`` per query head (zero HBM score tiles, tcgen05-clean)."""
+        pid_n = tl.program_id(0)
+        pid_bh = tl.program_id(1).to(tl.int64)
+        b = pid_bh // H_Q
+        hq = pid_bh - b * H_Q
+        kh = hq // G
+
+        n0 = pid_n * BLOCK_N
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < seq_len
+        kv_base = (b * seq_len + offs_n[:, None]) * H_KV + kh
+        dkv_base = (b * seq_len + offs_n[:, None]) * H_Q + hq
+        head_off = (b * H_Q + hq) * seq_len
+
+        d0 = tl.arange(0, D_CHUNK)
+        d1 = D_CHUNK + d0
+        d2 = 2 * D_CHUNK + d0
+        d3 = 3 * D_CHUNK + d0
+
+        dk0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dk1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dk2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dk3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dv0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dv1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dv2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+        dv3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
+
+        m0 = n0
+        while m0 < seq_len:
+            offs_m = m0 + tl.arange(0, BLOCK_M)
+            m_mask = offs_m < seq_len
+            q_base = (b * seq_len + offs_m[:, None]) * H_Q + hq
+
+            s = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            dp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            dc = 0
+            while dc < D:
+                offs_d = dc + d0
+                q_c = tl.load(q_ptr + q_base * D + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                k_c = tl.load(k_ptr + kv_base * D + offs_d[None, :], mask=n_mask[:, None], other=0.0)
+                s = tl.dot(q_c, tl.trans(k_c), acc=s)
+                do_c = tl.load(do_ptr + q_base * D + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                v_c = tl.load(v_ptr + kv_base * D + offs_d[None, :], mask=n_mask[:, None], other=0.0)
+                dp = tl.dot(do_c, tl.trans(v_c), acc=dp)
+                dc += D_CHUNK
+
+            lse2 = tl.load(lse_ptr + head_off + offs_m, mask=m_mask, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            di = tl.load(delta_ptr + head_off + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+
+            valid = m_mask[:, None] & n_mask[None, :]
+            if m0 < n0 + BLOCK_N:
+                valid = valid & (offs_m[:, None] >= offs_n[None, :])
+            p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+            ds = p * (dp - di[:, None]) * scale
+
+            p_t = tl.trans(p.to(q_ptr.dtype.element_ty))
+            ds_t = tl.trans(ds.to(q_ptr.dtype.element_ty))
+
+            dv0 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dv0)
+            dv1 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dv1)
+            dv2 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dv2)
+            dv3 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dv3)
+
+            dk0 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dk0)
+            dk1 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dk1)
+            dk2 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dk2)
+            dk3 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dk3)
+            m0 += BLOCK_M
+
+        tl.store(dk_ptr + dkv_base * D + d0[None, :], dk0, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + d1[None, :], dk1, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + d2[None, :], dk2, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + d3[None, :], dk3, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + d0[None, :], dv0, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + d1[None, :], dv1, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + d2[None, :], dv2, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + d3[None, :], dv3, mask=n_mask[:, None])
+
+    @triton.jit(do_not_specialize=["seq_len", "qk_scale", "scale"])
+    def _global_attn_flash_bwd_dq_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        lse_ptr,
+        delta_ptr,
+        dq_ptr,
+        seq_len,
+        qk_scale,
+        scale,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        D_CHUNK: tl.constexpr,
+    ):
+        """Fused wide-head causal Flash-Backward ``dQ`` (256 cols/CTA via ``pid_d``, heaviest-first wave order)."""
+        pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+        pid_bh = tl.program_id(1).to(tl.int64)
+        pid_d = tl.program_id(2)
+        b = pid_bh // H_Q
+        hq = pid_bh - b * H_Q
+        kh = hq // G
+
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < seq_len
+        q_base = (b * seq_len + offs_m[:, None]) * H_Q + hq
+        head_off = (b * H_Q + hq) * seq_len
+
+        d0 = tl.arange(0, D_CHUNK)
+        d_base = pid_d * (2 * D_CHUNK)
+        da = d_base + d0
+        db = d_base + D_CHUNK + d0
+
+        lse2 = tl.load(lse_ptr + head_off + offs_m, mask=m_mask, other=0.0).to(tl.float32) * _LOG2_E_CONST
+        di = tl.load(delta_ptr + head_off + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+
+        dq0 = tl.zeros((BLOCK_M, D_CHUNK), dtype=tl.float32)
+        dq1 = tl.zeros((BLOCK_M, D_CHUNK), dtype=tl.float32)
+
+        n_end = tl.minimum(m0 + BLOCK_M, seq_len)
+        n0 = 0
+        while n0 < n_end:
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            n_mask = offs_n < seq_len
+            kv_base = (b * seq_len + offs_n[:, None]) * H_KV + kh
+
+            s = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            dp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            dc = 0
+            while dc < D:
+                offs_d = dc + d0
+                q_c = tl.load(q_ptr + q_base * D + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                k_c = tl.load(k_ptr + kv_base * D + offs_d[None, :], mask=n_mask[:, None], other=0.0)
+                s = tl.dot(q_c, tl.trans(k_c), acc=s)
+                do_c = tl.load(do_ptr + q_base * D + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                v_c = tl.load(v_ptr + kv_base * D + offs_d[None, :], mask=n_mask[:, None], other=0.0)
+                dp = tl.dot(do_c, tl.trans(v_c), acc=dp)
+                dc += D_CHUNK
+
+            valid = m_mask[:, None] & n_mask[None, :]
+            if n0 + BLOCK_N > m0:
+                valid = valid & (offs_m[:, None] >= offs_n[None, :])
+            p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+            ds = (p * (dp - di[:, None]) * scale).to(q_ptr.dtype.element_ty)
+
+            dq0 = tl.dot(ds, tl.load(k_ptr + kv_base * D + da[None, :], mask=n_mask[:, None], other=0.0), acc=dq0)
+            dq1 = tl.dot(ds, tl.load(k_ptr + kv_base * D + db[None, :], mask=n_mask[:, None], other=0.0), acc=dq1)
+            n0 += BLOCK_N
+
+        tl.store(dq_ptr + q_base * D + da[None, :], dq0.to(dq_ptr.dtype.element_ty), mask=m_mask[:, None])
+        tl.store(dq_ptr + q_base * D + db[None, :], dq1.to(dq_ptr.dtype.element_ty), mask=m_mask[:, None])
+
     @triton.jit(do_not_specialize=["seq_pad", "n_pairs", "n_tiles_w", "W"])
     def _pack_cross_tri_bwd_kernel(
         q_ptr,
@@ -1125,7 +1293,7 @@ def gemma4_sliding_backend() -> str:
 
 
 def gemma4_global_backend() -> str:
-    """Resolved ``HALO_GEMMA4_GLOBAL_BACKEND`` (``block_mm`` or ``stock``); default ``block_mm``."""
+    """Resolved ``HALO_GEMMA4_GLOBAL_BACKEND`` (``block_mm``, ``flash_triton``, or ``stock``); default ``block_mm``."""
     raw = os.environ.get(GEMMA4_GLOBAL_BACKEND_ENV, "").strip().lower()
     if not raw:
         return _GEMMA4_GLOBAL_DEFAULT
@@ -1896,35 +2064,153 @@ def _compute_global_bwd_delta(grad_out: torch.Tensor, out: torch.Tensor, *, h_kv
     )
 
 
-def _log_global_active_once(q: torch.Tensor, k: torch.Tensor, bq: int, fwd_mode: str) -> None:
+def _log_global_active_once(
+    q: torch.Tensor, k: torch.Tensor, bq: int, fwd_mode: str, backend: str = "block_mm"
+) -> None:
     """Emit a single per-rank INFO line the first time Gemma 4's causal-block global attention runs."""
     global _global_active_logged
     if not _global_active_logged:
         _global_active_logged = True
         logger.info(
-            f"[gemma4] global fast path active: backend=block_mm fwd={fwd_mode} "
+            f"[gemma4] global fast path active: backend={backend} fwd={fwd_mode} "
             f"q={tuple(q.shape)} kv={tuple(k.shape)} bq={bq} dtype={q.dtype}"
         )
 
 
+def _can_use_flash_triton_bwd(q: torch.Tensor, head_dim: int) -> bool:
+    """True when ``flash_triton`` wide-head causal Flash-Backward kernels can handle ``(q, head_dim)``."""
+    if not _use_triton(q) or q.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if head_dim < 64 or head_dim % 4 != 0:
+        return False
+    d_chunk = head_dim // 4
+    return d_chunk >= 16 and (d_chunk & (d_chunk - 1)) == 0
+
+
+def _global_attn_flash_triton_bwd(
+    grad_out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_bhs: torch.Tensor,
+    *,
+    scale: float,
+    needs_q: bool,
+    needs_k: bool,
+    needs_v: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Zero-score-HBM wide-head causal Flash-Backward via native Blackwell ``tcgen05`` Triton kernels."""
+    batch, seq, h_q, head_dim = q.shape
+    h_kv = k.shape[2]
+    group = h_q // h_kv
+    d_chunk = head_dim // 4
+
+    q_c = q.contiguous()
+    k_c = k.contiguous()
+    v_c = v.contiguous()
+    do_c = grad_out.contiguous()
+    lse_c = lse_bhs.contiguous()
+
+    delta_bkg = _compute_global_bwd_delta(do_c, out, h_kv=h_kv, group=group)
+    delta_bhs = delta_bkg.view(batch, h_kv, seq, group).permute(0, 1, 3, 2).reshape(batch, h_q, seq).contiguous()
+
+    # Keep one CUDA specialization (128x64, 8 warps, 2 stages) across all S; use smaller tiles on CPU interpreter.
+    if q_c.is_cuda:
+        block_m, block_n, warps, stages = _GLOBAL_FLASH_BWD_BLOCK_M, _GLOBAL_FLASH_BWD_BLOCK_N, 8, 2
+    else:
+        block_m, block_n, warps, stages = 32, 32, 4, 1
+    qk_scale = float(scale) * _LOG2_E
+
+    dk = dv = dq = None
+    if needs_k or needs_v:
+        dk_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
+        dv_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
+        _global_attn_flash_bwd_dkv_kernel[(triton.cdiv(seq, block_n), batch * h_q)](
+            q_c,
+            k_c,
+            v_c,
+            do_c,
+            lse_c,
+            delta_bhs,
+            dk_hq,
+            dv_hq,
+            seq,
+            qk_scale,
+            float(scale),
+            H_Q=h_q,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            D_CHUNK=d_chunk,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        if needs_k:
+            dk = (
+                dk_hq.view(batch, seq, h_kv, group, head_dim).sum(dim=3).to(k_c.dtype)
+                if group > 1
+                else dk_hq.to(k_c.dtype)
+            )
+        if needs_v:
+            dv = (
+                dv_hq.view(batch, seq, h_kv, group, head_dim).sum(dim=3).to(v_c.dtype)
+                if group > 1
+                else dv_hq.to(v_c.dtype)
+            )
+        del dk_hq, dv_hq
+
+    if needs_q:
+        dq = torch.empty_like(q_c)
+        _global_attn_flash_bwd_dq_kernel[(triton.cdiv(seq, block_m), batch * h_q, 2)](
+            q_c,
+            k_c,
+            v_c,
+            do_c,
+            lse_c,
+            delta_bhs,
+            dq,
+            seq,
+            qk_scale,
+            float(scale),
+            H_Q=h_q,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            D_CHUNK=d_chunk,
+            num_warps=warps,
+            num_stages=stages,
+        )
+
+    return dq, dk, dv
+
+
 class _CausalBlockGlobalAttn(torch.autograd.Function):
     """Wide-head (``D=512``) GQA causal attention: ``cudnn_causal_forward`` (or block cuBLAS+Triton fallback)
-    paired with single-pass query-blocked Tensor-Core backward and 2D-tiled ``exp2`` Triton ``(P, dS)`` tiles."""
+    paired with either single-pass query-blocked Tensor-Core backward (``block_mm``) or zero-score-HBM
+    Blackwell ``tcgen05`` Triton Flash-Backward (``flash_triton``)."""
 
     @staticmethod
-    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+    def forward(
+        ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, use_flash_bwd: bool = False
+    ) -> torch.Tensor:
         batch, seq, h_q, head_dim = q.shape
         h_kv = k.shape[2]
         group = h_q // h_kv
         bk = batch * h_kv
         bq = _global_block_q(bk, group, seq)
+        backend_tag = "flash_triton" if (use_flash_bwd and _can_use_flash_triton_bwd(q, head_dim)) else "block_mm"
 
         cudnn_res = _try_cudnn_causal_forward(q, k, v, scale)
         if cudnn_res is not None:
             out, lse_bhs = cudnn_res
-            _log_global_active_once(q, k, bq, "cudnn")
+            _log_global_active_once(q, k, bq, "cudnn", backend=backend_tag)
         else:
-            _log_global_active_once(q, k, bq, "block_mm")
+            _log_global_active_once(q, k, bq, "block_mm", backend=backend_tag)
             use_triton = _use_triton(q)
             q_bk = (
                 q.contiguous()
@@ -1992,15 +2278,29 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
 
         if any(ctx.needs_input_grad[:3]):
             ctx.save_for_backward(q, k, v, out, lse_bhs)
-            ctx.meta = (batch, seq, h_q, h_kv, group, head_dim, bq, float(scale))
+            ctx.meta = (batch, seq, h_q, h_kv, group, head_dim, bq, float(scale), backend_tag == "flash_triton")
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         q, k, v, out, lse_bhs = ctx.saved_tensors
-        batch, seq, h_q, h_kv, group, head_dim, bq, scale = ctx.meta
+        batch, seq, h_q, h_kv, group, head_dim, bq, scale, use_flash_bwd = ctx.meta
         bk = batch * h_kv
         needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
+        if use_flash_bwd:
+            dq, dk, dv = _global_attn_flash_triton_bwd(
+                grad_out,
+                q,
+                k,
+                v,
+                out,
+                lse_bhs,
+                scale=scale,
+                needs_q=needs_q,
+                needs_k=needs_k,
+                needs_v=needs_v,
+            )
+            return dq, dk, dv, None, None
         use_triton = _use_triton(q)
 
         delta = _compute_global_bwd_delta(grad_out, out, h_kv=h_kv, group=group)  # [BK, S, G] fp32
@@ -2146,7 +2446,7 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             if dv_f32 is not None
             else None
         )
-        return dq, dk, dv, None
+        return dq, dk, dv, None, None
 
 
 def gemma4_global_attention(
@@ -2157,11 +2457,11 @@ def gemma4_global_attention(
     scale: float,
     force: bool = False,
 ) -> torch.Tensor | None:
-    """Pure-causal ``cudnn_causal_forward`` + single-pass query-blocked backward for Gemma 4 ``D=512`` global layers.
+    """Pure-causal ``cudnn_causal_forward`` + fast backward for Gemma 4 ``D=512`` global layers.
 
-    With ``HALO_GEMMA4_GLOBAL_BACKEND=block_mm`` (default), activates across all sequence lengths whenever the layer
-    exceeds ``sdpa_flex_sliding``'s 2 GiB full-square matmul budget (``2048x8``, ``4096x5``, ``8192x1``, ``8192x2``,
-    ``16384x1``). ``stock`` disables. Returns ``None`` to fall through to ``sdpa_flex_sliding``.
+    With ``HALO_GEMMA4_GLOBAL_BACKEND=block_mm`` (default), runs single-pass query-blocked Tensor-Core backward;
+    ``flash_triton`` opts into zero-score-HBM Blackwell ``tcgen05`` Triton Flash-Backward; ``stock`` disables.
+    Activates across all sequence lengths exceeding ``sdpa_flex_sliding``'s 2 GiB matmul budget.
     """
     backend = gemma4_global_backend()
     if backend == "stock":
@@ -2172,7 +2472,7 @@ def gemma4_global_attention(
         return None
     if not force and not _global_attn_exceeds_matmul_budget(batch, h_q, seq):
         return None
-    return _CausalBlockGlobalAttn.apply(q, k, v, float(scale))
+    return _CausalBlockGlobalAttn.apply(q, k, v, float(scale), backend == "flash_triton")
 
 
 def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: int, target_chunk: int) -> int:

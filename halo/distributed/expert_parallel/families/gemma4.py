@@ -6,7 +6,6 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.gemma4_mxfp8 import gemma4_try_fp8_moe_gemm
 from halo.models.moe.family_specs import GEMMA4
 
 
@@ -27,21 +26,6 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
-
-    def _grouped_mm(
-        self,
-        mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
-        *,
-        offs: torch.Tensor | None = None,
-        lowp: bool = True,
-    ) -> torch.Tensor:
-        """Route to opt-in native DeepGEMM FP8 when ``HALO_GEMMA4_FP8_MOE`` is active and no explicit lowp spec is set."""
-        if lowp and self._lowp is None:
-            fp8_out = gemma4_try_fp8_moe_gemm(mat_a, mat_b, offs=offs, weight_cacheable=self._lowp_weight_cacheable)
-            if fp8_out is not None:
-                return fp8_out
-        return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
 
     def forward(  # type: ignore[override]
         self,
