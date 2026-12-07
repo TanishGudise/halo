@@ -16,9 +16,11 @@ from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 import halo.trainers.grpo.rollout.weight_dirty_tracker as dirty_tracker
+import halo.trainers.grpo.rollout.weight_push as weight_push
 from halo.trainers.grpo.rollout.weight_dirty_tracker import clear_confirmed_sync_state
 from halo.trainers.grpo.rollout.weight_push import sync_trainer_weights, sync_weights_to_client
 from halo.weight_sync.clients.base import GroupMembershipLost
+from halo.weight_sync.transport.packed_broadcast import packed_group_ends
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_QWEN3_CONFIG
 
@@ -377,6 +379,36 @@ def test_static_sync_layout_cache_reuses_module_walk_across_steps(monkeypatch):
         model.model.language_model.layers[0].self_attn.q_proj.weight.add_(0.01)
     sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
     assert walk_calls == 1, f"expected 1 cached _module_list_ancestors walk, got {walk_calls}"
+
+
+def test_the_packed_cuts_cover_only_the_dirty_params_a_skip_leaves(monkeypatch):
+    """Dirty-skip picks the parameters first; the gathers' packed cuts, like the streamed manifest, are then taken
+    over that subset alone, so the skip stacks with any HALO_WEIGHT_SYNC_PACKED_MB / _BUFFERS geometry."""
+    torch.manual_seed(0)
+    model = _FakeCompositeVLM()
+    sender = _SessionSender("sess-1")
+    calls: list[tuple[list[str], set[int] | None]] = []
+    real = weight_push.iter_gathered_dense_weights
+
+    def recording(items, *args, **kwargs):
+        calls.append(([name for name, _ in items], kwargs.get("group_ends")))
+        return real(items, *args, **kwargs)
+
+    monkeypatch.setattr(weight_push, "iter_gathered_dense_weights", recording)
+    sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
+    lang = {n for n in _all_param_names(model) if "vision_tower" not in n and "multi_modal_projector" not in n}
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name in lang:
+                param.add_(0.05)
+    sync_weights_to_client(model, sender, is_main=True, is_tp_main=True, incremental=True)
+
+    (first_names, first_ends), (dirty_names, dirty_ends) = calls
+    assert set(first_names) == _all_param_names(model) and set(dirty_names) == lang
+    params = dict(model.named_parameters())
+    for names, ends in ((first_names, first_ends), (dirty_names, dirty_ends)):
+        assert ends == packed_group_ends([params[n].numel() * params[n].element_size() for n in names])
+    _assert_engine_matches_model_bit_for_bit(model, sender)
 
 
 if __name__ == "__main__":

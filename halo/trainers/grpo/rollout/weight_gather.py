@@ -29,7 +29,7 @@ from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
 
-# Match PACKED_BUFFER_BYTES (1 GiB) so dense FSDP2 gathers align with packed vLLM broadcasts (4x fewer collectives).
+# Without packed cuts to follow: about one default packed buffer per gather collective.
 _DENSE_GATHER_BATCH_BYTES = 1024 * 1024 * 1024
 # Pipeline 2 dense FSDP2 batches ahead on collective_side_stream so gather overlaps rank-0 unpack + vLLM broadcast.
 _DENSE_GATHER_AHEAD = 2
@@ -474,10 +474,13 @@ def iter_gathered_dense_weights(
     retain: bool,
     stream: torch.cuda.Stream | None,
     guard: DeferredRankFailure | None = None,
+    group_ends: set[int] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor | None, bool]]:
-    """COLLECTIVE. Gather dense parameters in pipelined 1 GiB ``Shard(0)`` batches via :func:`broadcast_cat_to_rank`,
+    """COLLECTIVE. Gather dense parameters in pipelined ``Shard(0)`` batches via :func:`broadcast_cat_to_rank`,
     falling back to ``materialize_dtensor`` for non-matching placements, odd dim-0 shapes, or LoRA-folded weights.
-    Yields ``(name, full_tensor_or_None, owned)`` in exact ``dense_items`` order."""
+    A batch closes after each index in ``group_ends`` (the packed buffers' cuts, rank-uniform), so each buffer is one
+    batch's storage and packs with no copy; without them, before it would pass 1 GiB. Yields ``(name,
+    full_tensor_or_None, owned)`` in exact ``dense_items`` order."""
     # Partition into ordered stages so consecutive FSDP2 batches can pipeline ``ahead`` deep without reordering.
     stages: list[tuple[str, object]] = []
     batch: list[_DenseBatchItem] = []
@@ -491,7 +494,7 @@ def iter_gathered_dense_weights(
             stages.append(("batch", batch))
             batch, batch_group, batch_device, batch_full_bytes = [], None, None, 0
 
-    for name, param in dense_items:
+    for index, (name, param) in enumerate(dense_items):
         if _is_batchable_shard0_dtensor(param, folds, dst):
             dtensor = param.data
             group = dtensor.device_mesh.get_group(0)
@@ -499,12 +502,15 @@ def iter_gathered_dense_weights(
             local_bytes = dtensor._local_tensor.nbytes
             full_bytes = local_bytes * dp_size
             same_bucket = batch_group is group and batch_device == dtensor.device
-            if batch and (not same_bucket or batch_full_bytes + full_bytes > _DENSE_GATHER_BATCH_BYTES):
+            over = group_ends is None and batch_full_bytes + full_bytes > _DENSE_GATHER_BATCH_BYTES
+            if batch and (not same_bucket or over):
                 close_batch()
             batch.append(_DenseBatchItem(name, param, local_bytes))
             batch_group = group
             batch_device = dtensor.device
             batch_full_bytes += full_bytes
+            if group_ends is not None and index in group_ends:
+                close_batch()
             continue
         close_batch()
         stages.append(("single", (name, param)))

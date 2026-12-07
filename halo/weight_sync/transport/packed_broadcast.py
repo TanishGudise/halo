@@ -14,6 +14,31 @@ from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 # the two ends cannot disagree; each buffer in flight costs its size on the sync GPU and on the engine's GPU.
 PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_PACKED_MB", 1024) << 20
 PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", 2)
+# Cap on one streamed /update_weights declaration; the engine packs each declaration on its own.
+STREAM_SLICE_BYTES = 64 * PACKED_BUFFER_BYTES
+
+
+def packed_group_ends(
+    sizes: Sequence[int], budget: int = PACKED_BUFFER_BYTES, slice_bytes: int = STREAM_SLICE_BYTES
+) -> set[int]:
+    """Indices of the tensors that close a packed buffer when tensors of ``sizes`` bytes stream as one manifest, as
+    the vLLM client and vLLM 0.32.0's consumer both cut them: a declaration ends before it would pass ``slice_bytes``,
+    and a buffer ends on the tensor that passes ``budget`` or at its declaration's end."""
+    ends: set[int] = set()
+    group = in_slice = slice_total = 0
+    for index, nbytes in enumerate(sizes):
+        if in_slice and slice_total + nbytes > slice_bytes:
+            ends.add(index - 1)
+            group = in_slice = slice_total = 0
+        in_slice += 1
+        slice_total += nbytes
+        group += nbytes
+        if group > budget:
+            ends.add(index)
+            group = 0
+    if sizes:
+        ends.add(len(sizes) - 1)
+    return ends
 
 
 def allocate_send_buffer(

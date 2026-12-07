@@ -39,6 +39,7 @@ from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.packed_broadcast import (
     PACKED_BUFFER_BYTES,
     PACKED_NUM_BUFFERS,
+    STREAM_SLICE_BYTES,
     broadcast_packed,
     broadcast_packed_buffer,
     hold_for_stream,
@@ -51,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 # Cap per streaming /update_weights declaration so even 400B+ pushes stay well below CHUNK_SYNC_TIMEOUT_S while
 # medium models (<=64 GiB) ride one single RPC with full double-buffered overlap.
-_STREAM_MAX_DECLARED_BYTES = 64 * PACKED_BUFFER_BYTES
+_STREAM_MAX_DECLARED_BYTES = STREAM_SLICE_BYTES
 
 # The oldest wire this client speaks; the packed geometry rides /init_weight_transfer_engine, never an update.
 _MIN_SERVER_VERSION = (0, 32, 0)

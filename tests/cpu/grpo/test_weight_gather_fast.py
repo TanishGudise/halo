@@ -26,7 +26,7 @@ from halo.trainers.grpo.rollout.weight_gather import (
     iter_gathered_dense_weights,
     plan_streaming_manifest,
 )
-from halo.weight_sync.transport.packed_broadcast import materialize_packed_group
+from halo.weight_sync.transport.packed_broadcast import materialize_packed_group, packed_group_ends
 from tests.common.gloo import new_groups, run_gloo_ranks
 
 PG_TIMEOUT = datetime.timedelta(seconds=90)
@@ -154,6 +154,67 @@ def _dense_batch_worker(rank: int, out_dir: str) -> None:
         assert got == {}
     with open(os.path.join(out_dir, f"bcasts_{rank}.txt"), "w") as fh:
         fh.write(str(bcast_calls))
+
+
+_PACKED_BUDGET = 96
+
+
+def _packed_cut_worker(rank: int, out_dir: str) -> None:
+    mesh = init_device_mesh("cpu", (2,))
+    torch.manual_seed(7)
+    params: list[tuple[str, nn.Parameter]] = []
+    for i, rows in enumerate((4, 8, 2, 6, 10, 4, 2, 8)):
+        full = torch.randn(rows, 3, dtype=torch.bfloat16)
+        params.append((f"layers.{i}.weight", nn.Parameter(distribute_tensor(full, mesh, [Shard(0)]))))
+        if i == 3:
+            # A non-batchable tensor mid-manifest: its own storage, then the cuts carry on from the same count.
+            odd = torch.randn(5, 2, dtype=torch.bfloat16)
+            params.append(("layers.odd.weight", nn.Parameter(distribute_tensor(odd, mesh, [Shard(0)]))))
+    expected = [materialize_dtensor(param.data).clone() for _, param in params]
+    sizes = [param.numel() * param.element_size() for _, param in params]
+    ends = packed_group_ends(sizes, _PACKED_BUDGET, 1 << 20)
+    got = [
+        tensor
+        for _, tensor, _owned in iter_gathered_dense_weights(
+            params, {}, dst=0, retain=(rank == 0), stream=None, group_ends=ends
+        )
+    ]
+    if rank != 0:
+        assert all(tensor is None for tensor in got)
+        return
+    cats = 0
+    real_cat = torch.cat
+
+    def counting_cat(*args, **kwargs):
+        nonlocal cats
+        cats += 1
+        return real_cat(*args, **kwargs)
+
+    group: list[torch.Tensor] = []
+    buffers: list[torch.Tensor] = []
+    torch.cat = counting_cat
+    try:
+        for index, tensor in enumerate(got):
+            group.append(tensor.view(torch.uint8).view(-1))
+            if index in ends:
+                buffers.append(materialize_packed_group(group))
+                group = []
+    finally:
+        torch.cat = real_cat
+    joined = real_cat(buffers)
+    want = real_cat([tensor.view(torch.uint8).view(-1) for tensor in expected])
+    with open(os.path.join(out_dir, "result.txt"), "w") as fh:
+        fh.write(f"{len(buffers)} {len(ends)} {cats} {int(torch.equal(joined, want))}")
+
+
+def test_dense_gathers_cut_at_the_packed_buffers_pack_with_no_copy_bit_for_bit(tmp_path):
+    """With the gathers closing where the packed buffers close, each buffer is a span of one gather's storage: the
+    packing copies nothing, except around a tensor gathered on its own, and the bytes are the full tensors'."""
+    run_gloo_ranks(_packed_cut_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    buffers, ends, cats, exact = (int(v) for v in (tmp_path / "result.txt").read_text().split())
+    assert buffers == ends and exact == 1
+    # Only the buffer holding the odd tensor joins two storages.
+    assert cats <= 1, f"{cats} packed buffers needed a copy"
 
 
 def test_batched_dense_gather_coalesces_collectives_and_matches_full_tensor(tmp_path):

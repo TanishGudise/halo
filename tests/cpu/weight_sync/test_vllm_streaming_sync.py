@@ -4,6 +4,7 @@ single-tensor packing, condition-based call waits, and double-buffered SGLang ar
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -21,7 +22,12 @@ import halo.weight_sync.clients.vllm as vllm_module
 from halo.weight_sync.clients.server_calls import AsyncCall, wait_for_calls
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.staging import ArenaChunkStager, DoubleArenaChunkStager
-from halo.weight_sync.transport.packed_broadcast import PACKED_NUM_BUFFERS, materialize_packed_group, pack_tensors
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_NUM_BUFFERS,
+    materialize_packed_group,
+    pack_tensors,
+    packed_group_ends,
+)
 from tests.common.repo import REPO_ROOT
 from tests.common.weight_sync import Wire, offline_client
 
@@ -395,6 +401,29 @@ def test_the_engine_unpacks_every_streamed_tensor_bit_for_bit(monkeypatch, budge
         assert (
             got_name == name and got.dtype == want.dtype and torch.equal(got.view(torch.uint8), want.view(torch.uint8))
         )
+
+
+@pytest.mark.parametrize(("budget", "slice_bytes"), [(16, 1 << 20), (40, 1 << 20), (16, 64), (64, 100)])
+def test_the_packed_cuts_the_gathers_follow_are_where_the_client_cuts(monkeypatch, budget, slice_bytes):
+    """``packed_group_ends``, which every rank's dense gathers follow, names the tensor each streamed buffer ends on."""
+    client, comm, _ = _streaming_vllm_client(monkeypatch, packed_budget=budget)
+    monkeypatch.setattr(vllm_module, "_STREAM_MAX_DECLARED_BYTES", slice_bytes)
+    generator = torch.Generator().manual_seed(budget + slice_bytes)
+    tensors = [
+        (f"w{i}", torch.zeros(int(n), dtype=torch.bfloat16))
+        for i, n in enumerate(torch.randint(1, 30, (40,), generator=generator))
+    ]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    for name, tensor in tensors:
+        client.stream_named_param(name, tensor, owned=True)
+    client.finish_weight_update()
+
+    sizes = [t.numel() * t.element_size() for _, t in tensors]
+    ends, total, cumulative = [], 0, list(itertools.accumulate(sizes))
+    for _, buffer in comm.broadcasts:
+        total += buffer.numel()
+        ends.append(cumulative.index(total))
+    assert set(ends) == packed_group_ends(sizes, budget, slice_bytes)
 
 
 def test_a_released_transport_drops_every_packed_stream_and_no_worker_outlives_the_sync(monkeypatch):
