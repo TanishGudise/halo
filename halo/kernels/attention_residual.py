@@ -23,14 +23,15 @@ _ACCUMULATOR = 8192
 
 
 def _stack_pad(rows: int) -> int:
-    """8 rows serve every layer of a 24-layer model in blocks of 6 and 16 a 48-layer one, so a model compiles one or two
-    widths, both at warm-up."""
+    """The stack's rows padded to a power of two, at least 2: 2, 4 and 8 cover a 24-layer model in blocks of 6, and 16 a
+    48-layer one, each compiled at warm-up. A fixed 8 swept six or seven masked rows for every live one or two: on the
+    H200 at 4096x5 the one-block backward ran 1.3 ms a call, about 0.7 TB/s."""
     if rows > _MAX_STACK_PAD:
         raise ValueError(
             f"attention_residual takes at most {_MAX_STACK_PAD - 1} finished blocks, got {rows - 1}: raise the kernels' "
             "_MAX_STACK_PAD, or set HALO_ATTENTION_RESIDUAL_KERNELS=0 to keep the eager residual"
         )
-    return 8 if rows <= 8 else _MAX_STACK_PAD
+    return max(2, 1 << (rows - 1).bit_length())
 
 
 def _query_pad(queries: int) -> int:
@@ -282,7 +283,7 @@ def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hi
     """Compile the forward and both backwards (with and without a query gradient) for blocks of ``dtype``, at every
     stack padding up to ``max_finished`` finished blocks and both query paddings, and run a stack with none.
     Rank-local."""
-    widths = sorted({_stack_pad(1), _stack_pad(max_finished + 1)})
+    widths = sorted({_stack_pad(rows) for rows in range(1, max_finished + 2)})
     # The widest stack of each padding, and no finished block at all (the first block of a forward), which takes the
     # stand-in blocks pointer: the same binaries, run once so load exercises that path.
     stacks = [0] + [stack_pad - 1 for stack_pad in widths]

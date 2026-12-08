@@ -13,6 +13,7 @@ from peft import LoraConfig, get_peft_model
 
 from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv
 from halo.kernels.inkling2_ops import (
+    _strided_rows,
     fused_dual_rms_norm_cat,
     fused_l2_clip,
     fused_lora_scaled_addmm,
@@ -227,9 +228,11 @@ def test_p3_fused_message_gate_kernels_and_module_parity(dtype: torch.dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["plain", "scaled", "log_scaled"])
 @pytest.mark.parametrize("frozen_scale", [True, False])
-def test_p4_fused_l2_clip_parity(dtype: torch.dtype, mode: str, frozen_scale: bool):
+@pytest.mark.parametrize("head_dim", [48, 16])
+def test_p4_fused_l2_clip_parity(dtype: torch.dtype, mode: str, frozen_scale: bool, head_dim: int):
+    """Many heads a program (32 at width 48, 128 at the relative states' 16), the last program partly past the rows."""
     gen = torch.Generator().manual_seed(104)
-    bsz, seq, heads, head_dim = 2, 17, 6, 48
+    bsz, seq, heads = 2, 17, 6
     threshold = 1.5
     # Include both clipped (large norm) and unclipped (small norm) vectors!
     x_init = torch.randn(bsz, seq, heads, head_dim, generator=gen, dtype=dtype)
@@ -282,6 +285,51 @@ def test_p4_fused_l2_clip_parity(dtype: torch.dtype, mode: str, frozen_scale: bo
     torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=tol[0], atol=tol[1])
     if scale_ref is not None and not frozen_scale:
         torch.testing.assert_close(scale_opt.grad, scale_ref.grad, rtol=tol[0], atol=tol[1])
+
+
+def test_strided_rows_view_the_loop_messages_and_packed_gate_without_a_copy():
+    messages = torch.randn(2, 5, 4, 8)
+    message = messages[:, :, 2]
+    rows = _strided_rows(message)
+    assert rows.data_ptr() == message.data_ptr() and rows.stride() == (32, 1)
+    assert torch.equal(rows, message.reshape(-1, 8))
+    packed = torch.randn(2, 5, 24)
+    assert _strided_rows(packed[..., 16:]).stride() == (24, 1)
+    # Rows that are not evenly strided fall back to a copy.
+    uneven = torch.randn(3, 5, 8)[:, :4].transpose(0, 1)
+    assert _strided_rows(uneven).is_contiguous()
+
+
+@_REQUIRES_INTERPRET
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_p3_p4_strided_inputs_match_their_contiguous_copies_bit_for_bit(dtype: torch.dtype):
+    """The message slice of the loop's [batch, seq, 4, hidden] messages and the gate slice of the packed projection read
+    in place give the outputs and gradients the contiguous copies gave."""
+    gen = torch.Generator().manual_seed(7)
+    bsz, seq, hidden = 2, 9, 40
+    hidden_states = torch.randn(bsz, seq, hidden, generator=gen, dtype=dtype)
+    messages = torch.randn(bsz, seq, 4, hidden, generator=gen, dtype=dtype)
+    raw_gates = torch.randn(bsz, seq, 2 * hidden, generator=gen, dtype=dtype)
+    packed = torch.randn(bsz, seq, 3 * hidden, generator=gen, dtype=dtype)
+    attn = torch.randn(bsz, seq, hidden, generator=gen, dtype=dtype)
+
+    def run(contiguous: bool):
+        h = hidden_states.clone().requires_grad_()
+        msgs = messages.clone().requires_grad_()
+        g = raw_gates.clone().requires_grad_()
+        pk = packed.clone().requires_grad_()
+        a = attn.clone().requires_grad_()
+        m, gate = msgs[:, :, 1], pk[..., hidden : 2 * hidden]
+        if contiguous:
+            m, gate = m.contiguous(), gate.contiguous()
+        cat = fused_dual_rms_norm_cat(h, m, 1e-6, dtype)
+        mix = fused_message_gate_mix(g, h, m)
+        gated = fused_sigmoid_gate_mul(a, gate)
+        (cat.float().sum() + (mix * 0.5).sum() + gated.float().square().sum()).backward()
+        return [t.detach() for t in (cat, mix, gated)] + [t.grad for t in (h, msgs, g, pk, a)]
+
+    for got, want in zip(run(False), run(True), strict=True):
+        assert torch.equal(got, want)
 
 
 @_REQUIRES_INTERPRET
@@ -629,6 +677,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "rstd_h_ptr": "*fp32",
                 "rstd_m_ptr": "*fp32",
                 "eps": "fp32",
+                "h_stride": "i32",
+                "m_stride": "i32",
             },
             {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
             4,
@@ -644,6 +694,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "rstd_m_ptr": "*fp32",
                 "dh_ptr": "*bf16",
                 "dm_ptr": "*bf16",
+                "h_stride": "i32",
+                "m_stride": "i32",
             },
             {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
             4,
@@ -657,6 +709,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "m_ptr": "*bf16",
                 "out_ptr": "*fp32",
                 "hidden_size": "i32",
+                "h_stride": "i32",
+                "m_stride": "i32",
             },
             {"BLOCK_H": 256},
             4,
@@ -673,6 +727,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "dh_ptr": "*bf16",
                 "dm_ptr": "*bf16",
                 "hidden_size": "i32",
+                "h_stride": "i32",
+                "m_stride": "i32",
             },
             {"BLOCK_H": 256},
             4,
@@ -686,6 +742,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "pos_ptr": "*i64",
                 "out_ptr": "*bf16",
                 "norm_ptr": "*fp32",
+                "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
                 "head_dim": "i32",
@@ -694,7 +751,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            {"ROWS": 16, "BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
             4,
         ),
         (
@@ -706,6 +763,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "pos_ptr": "*bf16",
                 "out_ptr": "*bf16",
                 "norm_ptr": "*fp32",
+                "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
                 "head_dim": "i32",
@@ -714,7 +772,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"BLOCK_D": 128, "HAS_SCALE": False, "HAS_LOG_SCALE": False},
+            {"ROWS": 128, "BLOCK_D": 16, "HAS_SCALE": False, "HAS_LOG_SCALE": False},
             4,
         ),
         (
@@ -727,6 +785,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "pos_ptr": "*i64",
                 "norm_ptr": "*fp32",
                 "dx_ptr": "*bf16",
+                "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
                 "head_dim": "i32",
@@ -735,13 +794,13 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            {"ROWS": 16, "BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
             4,
         ),
         (
             "sigmoid_gate_mul_fwd",
             inkling2_ops._sigmoid_gate_mul_fwd_kernel,
-            {"attn_ptr": "*bf16", "gate_ptr": "*bf16", "out_ptr": "*bf16", "n_elements": "i64"},
+            {"attn_ptr": "*bf16", "gate_ptr": "*bf16", "out_ptr": "*bf16", "width": "i32", "gate_stride": "i32"},
             {"BLOCK": 256},
             4,
         ),
@@ -754,7 +813,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "gate_ptr": "*bf16",
                 "d_attn_ptr": "*bf16",
                 "d_gate_ptr": "*bf16",
-                "n_elements": "i64",
+                "width": "i32",
+                "gate_stride": "i32",
             },
             {"BLOCK": 256},
             4,

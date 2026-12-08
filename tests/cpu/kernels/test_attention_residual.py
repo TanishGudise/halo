@@ -3,8 +3,11 @@
 residual, the interpreted kernels reproduce that residual in fp32 and bf16 across stack widths, query counts and ragged
 widths, and the Inkling 2 residual patches send a CUDA call to the kernels at the module's own queries and norm
 epsilon, keep the eager form elsewhere and under ``HALO_ATTENTION_RESIDUAL_KERNELS=0``, and register the warm-up. The
-compiled kernels run in ``tests/gpu/kernels/test_attention_residual.py``."""
+compiled kernels run in ``tests/gpu/kernels/test_attention_residual.py``; every stack padding compiles to sm_90 PTX
+here."""
 
+import os
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -83,12 +86,14 @@ def test_the_kernel_formulas_reproduce_the_float64_autograd_of_the_eager_residua
 def interpreted_kernel_mismatches() -> list[str]:
     """The Triton forward and backward under the interpreter against the float64 eager residual's autograd: every
     output and gradient within ``bound`` of its peak, where ``bound`` is a few units in the last place of the dtype the
-    gradient is stored in (the comment where it is set). Stack widths 1 to 9 (both compiled paddings), 1, 3 and 4 queries, a width off the tile, and
+    gradient is stored in (the comment where it is set). Stack widths 1 to 9 (every compiled padding: 2, 4, 8, 16), 1, 3 and 4 queries, a width off the tile, and
     the query gradient on and off. Call with ``TRITON_INTERPRET=1`` set before the kernels are imported."""
     found = []
     for finished, n_queries, dtype, trained in (
         (0, 1, torch.float32, False),
         (1, 3, torch.float32, True),
+        (2, 1, torch.float32, False),
+        (3, 4, torch.bfloat16, True),
         (4, 4, torch.float32, True),
         (8, 1, torch.float32, False),
         (4, 3, torch.bfloat16, False),
@@ -266,3 +271,30 @@ def test_the_patches_register_the_warm_up_which_skips_a_cpu_model(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("stack_pad", [2, 4, 8, 16])
+def test_every_stack_padding_compiles_to_sm90_ptx_without_spills(stack_pad):
+    """Each padding the stacks take (2, 4 and 8 for a 24-layer model, 16 for a 48-layer one), both query paddings."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
+    import triton  # noqa: PLC0415
+    import triton.compiler as tc  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+
+    pointers = {"blocks_ptr": "*bf16", "partial_ptr": "*fp32", "query_ptr": "*fp32"}
+    counts = {"n_finished": "i32", "n_queries": "i32", "hidden": "i32"}
+    forward = {**pointers, "out_ptr": "*fp32", "rstd_ptr": "*fp32", "weight_ptr": "*fp32", **counts}
+    forward.update(eps="fp32", scale="fp32")
+    backward = {**pointers, "grad_ptr": "*fp32", "rstd_ptr": "*fp32", "weight_ptr": "*fp32"}
+    backward.update(dblocks_ptr="*bf16", dpartial_ptr="*fp32", dscore_ptr="*fp32", **counts, scale="fp32")
+    for query_pad in (1, 4):
+        tiles = {"STACK_PAD": stack_pad, "QUERY_PAD": query_pad, "BLOCK": kernels._columns(stack_pad, query_pad)}
+        for name, fn, signature, constexprs in (
+            ("fwd", kernels._residual_fwd_kernel, forward, tiles),
+            ("bwd", kernels._residual_bwd_kernel, backward, {**tiles, "STORE_DSCORE": True}),
+        ):
+            source = tc.ASTSource(fn=fn, signature=signature, constexprs=constexprs)
+            ptx = triton.compile(source, target=GPUTarget("cuda", 90, 32), options={"num_warps": 4}).asm["ptx"]
+            assert ".visible .entry" in ptx, (name, stack_pad, query_pad)
+            assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} spilled at stack {stack_pad}, queries {query_pad}"

@@ -18,6 +18,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_str
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -37,6 +39,27 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+KERNEL_OPTIONS_ENV = "HALO_INKLING2_FLEX_KERNEL_OPTIONS"
+
+
+def kernel_options(dtype: torch.dtype) -> dict[str, int] | None:
+    """The 16-bit kernels' options: :data:`_KERNEL_OPTIONS`, each overridden by ``HALO_INKLING2_FLEX_KERNEL_OPTIONS``
+    (``NAME=int`` pairs, comma-separated: FlexAttention's tile and launch options, such as ``BLOCK_M1`` or
+    ``num_warps``), so a tile sweep on the GPU (``scripts/profiling/inkling2_flex_tiles_bench.py``) can run a launch
+    without a code change. A tile changes only the order of the kernel's fp32 sums. fp32 inputs keep the defaults."""
+    if dtype == torch.float32:
+        return None
+    spec = env_str(KERNEL_OPTIONS_ENV)
+    if not spec:
+        return _KERNEL_OPTIONS
+    options = dict(_KERNEL_OPTIONS)
+    for pair in spec.split(","):
+        name, sep, value = pair.strip().partition("=")
+        if not sep or not name.strip() or not value.strip().lstrip("-").isdigit():
+            raise ValueError(f"{KERNEL_OPTIONS_ENV} takes NAME=int pairs separated by commas, got {spec!r}")
+        options[name.strip()] = int(value)
+    return options
+
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -315,8 +338,30 @@ def inkling2_relative_flex_attention(
             keep.record(out, lse)
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return _SinkScaledTransposed.apply(out.to(query.dtype), sink_share), None
+
+
+class _SinkScaledTransposed(torch.autograd.Function):
+    """``(out.float() * share[..., None]).to(out.dtype).transpose(1, 2).contiguous()`` in one pass: the multiply runs in
+    fp32 and rounds to ``out``'s dtype on store, into the ``[batch, q_len, heads, head_dim]`` layout, where the four ops
+    swept the output four times (about 45 ms a step at 4096x5 on the H200). The backward runs the ops autograd ran for
+    the four, so both directions are those values bit for bit, and it keeps the 16-bit output, not its fp32 copy."""
+
+    @staticmethod
+    def forward(ctx, out: torch.Tensor, share: torch.Tensor) -> torch.Tensor:
+        batch, heads, length, head_dim = out.shape
+        result = torch.empty((batch, length, heads, head_dim), device=out.device, dtype=out.dtype)
+        torch.mul(out.transpose(1, 2), share.transpose(1, 2).unsqueeze(-1), out=result)
+        ctx.save_for_backward(out, share)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        out, share = ctx.saved_tensors
+        grad = grad.transpose(1, 2).float()
+        d_out = (grad * share.unsqueeze(-1)).to(out.dtype) if ctx.needs_input_grad[0] else None
+        d_share = (grad * out.float()).sum(-1) if ctx.needs_input_grad[1] else None
+        return d_out, d_share
 
 
 def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, position_bias, position_ids, keep):
@@ -353,7 +398,7 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options(query.dtype),
             )
             outputs.append(out)
             normalizers.append(aux.lse)

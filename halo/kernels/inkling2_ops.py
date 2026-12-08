@@ -10,6 +10,23 @@ import triton.language as tl
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _ELEM_BLOCK = 256
 _NORM_BLOCK = 256
+# Elements one L2Clip program covers: rows of a head each, so a 16-wide head takes 128 rows a program and a 128-wide one
+# 16. One row a program launched 491,520 programs of 16 or 128 elements at 4096x5 on the H200, 5 to 40 times off its
+# bandwidth.
+_L2_CLIP_TILE = 2048
+
+
+def _strided_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` as ``[rows, width]`` with unit column stride and evenly strided rows, copied only when it has no such
+    view. The loop's messages arrive as slices of a ``[batch, seq, 4, hidden]`` tensor, rows four widths apart, and the
+    projections' gate as a slice of their packed output: ``.contiguous()`` copied them, about 53 ms a step at 4096x5."""
+    width = tensor.shape[-1]
+    if tensor.stride(-1) == 1:
+        try:
+            return tensor.view(-1, width)
+        except RuntimeError:
+            pass
+    return tensor.contiguous().view(-1, width)
 
 
 # ---------------------------------------------------------------------------
@@ -17,7 +34,7 @@ _NORM_BLOCK = 256
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["eps"])
+@triton.jit(do_not_specialize=["eps", "h_stride", "m_stride"])
 def _dual_rms_norm_cat_fwd_kernel(
     h_ptr,
     m_ptr,
@@ -25,11 +42,14 @@ def _dual_rms_norm_cat_fwd_kernel(
     rstd_h_ptr,
     rstd_m_ptr,
     eps,
+    h_stride,
+    m_stride,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    in_base = row * HIDDEN_SIZE
+    h_base = row * h_stride
+    m_base = row * m_stride
     out_base = row * (2 * HIDDEN_SIZE)
 
     ss_h = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -37,8 +57,8 @@ def _dual_rms_norm_cat_fwd_kernel(
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
         mask = cols < HIDDEN_SIZE
-        hv = tl.load(h_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
-        mv = tl.load(m_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         ss_h += hv * hv
         ss_m += mv * mv
 
@@ -51,13 +71,13 @@ def _dual_rms_norm_cat_fwd_kernel(
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
         mask = cols < HIDDEN_SIZE
-        hv = tl.load(h_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
-        mv = tl.load(m_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(out_ptr + out_base + cols, hv * rstd_h, mask=mask)
         tl.store(out_ptr + out_base + HIDDEN_SIZE + cols, mv * rstd_m, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["h_stride", "m_stride"])
 def _dual_rms_norm_cat_bwd_kernel(
     dout_ptr,
     h_ptr,
@@ -66,11 +86,15 @@ def _dual_rms_norm_cat_bwd_kernel(
     rstd_m_ptr,
     dh_ptr,
     dm_ptr,
+    h_stride,
+    m_stride,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     in_base = row * HIDDEN_SIZE
+    h_base = row * h_stride
+    m_base = row * m_stride
     out_base = row * (2 * HIDDEN_SIZE)
 
     rstd_h = tl.load(rstd_h_ptr + row).to(tl.float32)
@@ -83,8 +107,8 @@ def _dual_rms_norm_cat_bwd_kernel(
         mask = cols < HIDDEN_SIZE
         gh = tl.load(dout_ptr + out_base + cols, mask=mask, other=0.0).to(tl.float32)
         gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0).to(tl.float32)
-        hv = tl.load(h_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
-        mv = tl.load(m_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         dot_h += gh * hv
         dot_m += gm * mv
 
@@ -97,8 +121,8 @@ def _dual_rms_norm_cat_bwd_kernel(
         mask = cols < HIDDEN_SIZE
         gh = tl.load(dout_ptr + out_base + cols, mask=mask, other=0.0).to(tl.float32)
         gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0).to(tl.float32)
-        hv = tl.load(h_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
-        mv = tl.load(m_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(dh_ptr + in_base + cols, rstd_h * (gh - hv * scale_h), mask=mask)
         tl.store(dm_ptr + in_base + cols, rstd_m * (gm - mv * scale_m), mask=mask)
 
@@ -110,16 +134,17 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_size = orig_shape[-1]
-        h_2d = hidden_states.contiguous().view(-1, hidden_size)
-        m_2d = message.contiguous().view(-1, hidden_size)
+        h_2d = _strided_rows(hidden_states)
+        m_2d = _strided_rows(message)
         n_rows = h_2d.shape[0]
         out = torch.empty((n_rows, 2 * hidden_size), device=h_2d.device, dtype=out_dtype)
         rstd_h = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
             _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
-                h_2d, m_2d, out, rstd_h, rstd_m, float(eps), HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK
-            )
+                h_2d, m_2d, out, rstd_h, rstd_m, float(eps), h_2d.stride(0), m_2d.stride(0),
+                HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK,
+            )  # fmt: skip
         ctx.save_for_backward(h_2d, m_2d, rstd_h, rstd_m)
         ctx.orig_shape = orig_shape
         return out.view(*orig_shape[:-1], 2 * hidden_size)
@@ -129,12 +154,13 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         h_2d, m_2d, rstd_h, rstd_m = ctx.saved_tensors
         n_rows, hidden_size = h_2d.shape
         dout = grad_out.contiguous().view(n_rows, 2 * hidden_size)
-        dh = torch.empty_like(h_2d)
-        dm = torch.empty_like(m_2d)
+        dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
+        dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
         if n_rows > 0 and hidden_size > 0:
             _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
-                dout, h_2d, m_2d, rstd_h, rstd_m, dh, dm, HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK
-            )
+                dout, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0), m_2d.stride(0),
+                HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK,
+            )  # fmt: skip
         return dh.view(ctx.orig_shape), dm.view(ctx.orig_shape), None, None
 
 
@@ -150,13 +176,15 @@ def fused_dual_rms_norm_cat(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["hidden_size"])
+@triton.jit(do_not_specialize=["hidden_size", "h_stride", "m_stride"])
 def _message_gate_mix_fwd_kernel(
     raw_gates_ptr,
     h_ptr,
     m_ptr,
     out_ptr,
     hidden_size,
+    h_stride,
+    m_stride,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -167,8 +195,8 @@ def _message_gate_mix_fwd_kernel(
 
     raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0).to(tl.float32)
     raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0).to(tl.float32)
-    hv = tl.load(h_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
-    mv = tl.load(m_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
+    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
 
     fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
     mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
@@ -176,7 +204,7 @@ def _message_gate_mix_fwd_kernel(
     tl.store(out_ptr + base_h, out, mask=mask)
 
 
-@triton.jit(do_not_specialize=["hidden_size"])
+@triton.jit(do_not_specialize=["hidden_size", "h_stride", "m_stride"])
 def _message_gate_mix_bwd_kernel(
     dout_ptr,
     raw_gates_ptr,
@@ -186,6 +214,8 @@ def _message_gate_mix_bwd_kernel(
     dh_ptr,
     dm_ptr,
     hidden_size,
+    h_stride,
+    m_stride,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -197,8 +227,8 @@ def _message_gate_mix_bwd_kernel(
     dout = tl.load(dout_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
     raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0).to(tl.float32)
     raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0).to(tl.float32)
-    hv = tl.load(h_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
-    mv = tl.load(m_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
+    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
 
     fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
     mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
@@ -215,14 +245,16 @@ class _FusedMessageGateMix(torch.autograd.Function):
         orig_shape = hidden_states.shape
         hidden_size = orig_shape[-1]
         g_2d = raw_gates.contiguous().view(-1, 2 * hidden_size)
-        h_2d = hidden_states.contiguous().view(-1, hidden_size)
-        m_2d = message.contiguous().view(-1, hidden_size)
+        h_2d = _strided_rows(hidden_states)
+        m_2d = _strided_rows(message)
         n_rows = h_2d.shape[0]
         # Upstream Inkling2LoopMessageGate returns fp32.
         out = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
             grid = (n_rows, triton.cdiv(hidden_size, _ELEM_BLOCK))
-            _message_gate_mix_fwd_kernel[grid](g_2d, h_2d, m_2d, out, hidden_size, BLOCK_H=_ELEM_BLOCK)
+            _message_gate_mix_fwd_kernel[grid](
+                g_2d, h_2d, m_2d, out, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=_ELEM_BLOCK
+            )
         ctx.save_for_backward(g_2d, h_2d, m_2d)
         ctx.orig_shape = orig_shape
         return out.view(orig_shape)
@@ -233,11 +265,13 @@ class _FusedMessageGateMix(torch.autograd.Function):
         n_rows, hidden_size = h_2d.shape
         dout = grad_out.contiguous().view(n_rows, hidden_size)
         dg = torch.empty_like(g_2d)
-        dh = torch.empty_like(h_2d)
-        dm = torch.empty_like(m_2d)
+        dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
+        dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
         if n_rows > 0 and hidden_size > 0:
             grid = (n_rows, triton.cdiv(hidden_size, _ELEM_BLOCK))
-            _message_gate_mix_bwd_kernel[grid](dout, g_2d, h_2d, m_2d, dg, dh, dm, hidden_size, BLOCK_H=_ELEM_BLOCK)
+            _message_gate_mix_bwd_kernel[grid](
+                dout, g_2d, h_2d, m_2d, dg, dh, dm, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=_ELEM_BLOCK
+            )
         return dg.view(*ctx.orig_shape[:-1], 2 * hidden_size), dh.view(ctx.orig_shape), dm.view(ctx.orig_shape)
 
 
@@ -254,7 +288,16 @@ def fused_message_gate_mix(
 
 
 @triton.jit(
-    do_not_specialize=["seq_len", "num_heads", "head_dim", "pos_rows", "threshold", "log_alpha", "log_n_floor"]
+    do_not_specialize=[
+        "n_rows",
+        "seq_len",
+        "num_heads",
+        "head_dim",
+        "pos_rows",
+        "threshold",
+        "log_alpha",
+        "log_n_floor",
+    ]
 )
 def _l2_clip_fwd_kernel(
     x_ptr,
@@ -262,6 +305,7 @@ def _l2_clip_fwd_kernel(
     pos_ptr,
     out_ptr,
     norm_ptr,
+    n_rows,
     seq_len,
     num_heads,
     head_dim,
@@ -269,42 +313,54 @@ def _l2_clip_fwd_kernel(
     threshold,
     log_alpha,
     log_n_floor,
+    ROWS: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    h = row % num_heads
-    tok = row // num_heads
+    """``ROWS`` heads a program, each normalized on its own: a head's sum of squares reduces along its row only."""
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    row_mask = rows < n_rows
+    h = rows % num_heads
+    tok = rows // num_heads
     b = tok // seq_len
     s = tok % seq_len
 
     d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
-    d_mask = d_offs < head_dim
+    mask = row_mask[:, None] & (d_offs < head_dim)[None, :]
 
-    x = tl.load(x_ptr + row * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + rows[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
-        sc = tl.load(scale_ptr + h * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
         v = x * sc
     else:
         v = x
 
-    norm = tl.sqrt_rn(tl.sum(v * v, axis=0))
-    tl.store(norm_ptr + row, norm)
+    norm = tl.sqrt_rn(tl.sum(v * v, axis=1))
+    tl.store(norm_ptr + rows, norm, mask=row_mask)
     clip = tl.minimum(tl.div_rn(threshold, norm + 1e-6), 1.0)
-    y = v * clip
+    y = v * clip[:, None]
 
     if HAS_LOG_SCALE:
         pos_b = b * (pos_rows > 1).to(tl.int64)
-        pos = tl.load(pos_ptr + pos_b * seq_len + s).to(tl.float32)
+        pos = tl.load(pos_ptr + pos_b * seq_len + s, mask=row_mask, other=0).to(tl.float32)
         tau = 1.0 + log_alpha * tl.log(tl.maximum(tl.div_rn(pos + 1.0, log_n_floor), 1.0))
-        y = y * tau
+        y = y * tau[:, None]
 
-    tl.store(out_ptr + row * head_dim + d_offs, y, mask=d_mask)
+    tl.store(out_ptr + rows[:, None] * head_dim + d_offs[None, :], y, mask=mask)
 
 
 @triton.jit(
-    do_not_specialize=["seq_len", "num_heads", "head_dim", "pos_rows", "threshold", "log_alpha", "log_n_floor"]
+    do_not_specialize=[
+        "n_rows",
+        "seq_len",
+        "num_heads",
+        "head_dim",
+        "pos_rows",
+        "threshold",
+        "log_alpha",
+        "log_n_floor",
+    ]
 )
 def _l2_clip_bwd_dx_kernel(
     dy_ptr,
@@ -313,6 +369,7 @@ def _l2_clip_bwd_dx_kernel(
     pos_ptr,
     norm_ptr,
     dx_ptr,
+    n_rows,
     seq_len,
     num_heads,
     head_dim,
@@ -320,46 +377,49 @@ def _l2_clip_bwd_dx_kernel(
     threshold,
     log_alpha,
     log_n_floor,
+    ROWS: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    h = row % num_heads
-    tok = row // num_heads
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    row_mask = rows < n_rows
+    h = rows % num_heads
+    tok = rows // num_heads
     b = tok // seq_len
     s = tok % seq_len
 
     d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
-    d_mask = d_offs < head_dim
+    mask = row_mask[:, None] & (d_offs < head_dim)[None, :]
+    offs = rows[:, None] * head_dim + d_offs[None, :]
 
-    dy = tl.load(dy_ptr + row * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_LOG_SCALE:
         pos_b = b * (pos_rows > 1).to(tl.int64)
-        pos = tl.load(pos_ptr + pos_b * seq_len + s).to(tl.float32)
+        pos = tl.load(pos_ptr + pos_b * seq_len + s, mask=row_mask, other=0).to(tl.float32)
         tau = 1.0 + log_alpha * tl.log(tl.maximum(tl.div_rn(pos + 1.0, log_n_floor), 1.0))
-        g = dy * tau
+        g = dy * tau[:, None]
     else:
         g = dy
 
-    x = tl.load(x_ptr + row * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
-        sc = tl.load(scale_ptr + h * head_dim + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
         v = x * sc
     else:
         v = x
 
-    norm = tl.load(norm_ptr + row).to(tl.float32)
+    norm = tl.load(norm_ptr + rows, mask=row_mask, other=1.0).to(tl.float32)
     ratio = tl.div_rn(threshold, norm + 1e-6)
     clipped = ratio < 1.0
-    dot = tl.sum(g * v, axis=0)
+    dot = tl.sum(g * v, axis=1)
     # In the clipped region: d(v * T/(r+eps))/dv = ratio * g - (ratio / (r * (r + eps))) * <g, v> * v.
     denom = tl.maximum(norm * (norm + 1e-6), 1e-12)
-    dv_clipped = ratio * g - tl.div_rn(ratio, denom) * dot * v
-    dv = tl.where(clipped, dv_clipped, g)
+    dv_clipped = ratio[:, None] * g - (tl.div_rn(ratio, denom) * dot)[:, None] * v
+    dv = tl.where(clipped[:, None], dv_clipped, g)
 
     dx = dv * sc if HAS_SCALE else dv
-    tl.store(dx_ptr + row * head_dim + d_offs, dx, mask=d_mask)
+    tl.store(dx_ptr + offs, dx, mask=mask)
 
 
 class _FusedL2Clip(torch.autograd.Function):
@@ -377,6 +437,7 @@ class _FusedL2Clip(torch.autograd.Function):
         batch_size, seq_len, num_heads, head_dim = x_c.shape
         n_rows = batch_size * seq_len * num_heads
         block_d = triton.next_power_of_2(head_dim)
+        rows_per_program = max(1, _L2_CLIP_TILE // block_d)
         has_scale = scale is not None
         has_log_scale = position_ids is not None and log_alpha != 0.0
         scale_c = scale.contiguous() if has_scale else x_c
@@ -386,12 +447,13 @@ class _FusedL2Clip(torch.autograd.Function):
         out = torch.empty_like(x_c)
         norms = torch.empty((n_rows,), device=x_c.device, dtype=torch.float32)
         if n_rows > 0 and head_dim > 0:
-            _l2_clip_fwd_kernel[(n_rows,)](
+            _l2_clip_fwd_kernel[(triton.cdiv(n_rows, rows_per_program),)](
                 x_c,
                 scale_c,
                 pos_c,
                 out,
                 norms,
+                n_rows,
                 seq_len,
                 num_heads,
                 head_dim,
@@ -399,6 +461,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 float(threshold),
                 float(log_alpha),
                 float(log_n_floor),
+                ROWS=rows_per_program,
                 BLOCK_D=block_d,
                 HAS_SCALE=has_scale,
                 HAS_LOG_SCALE=has_log_scale,
@@ -410,6 +473,7 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.log_alpha = float(log_alpha)
         ctx.log_n_floor = float(log_n_floor)
         ctx.block_d = block_d
+        ctx.rows_per_program = rows_per_program
         ctx.pos_rows = pos_rows
         ctx.save_for_backward(x_c, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
         return out
@@ -425,13 +489,14 @@ class _FusedL2Clip(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             dx = torch.empty_like(dy)
             if n_rows > 0 and head_dim > 0:
-                _l2_clip_bwd_dx_kernel[(n_rows,)](
+                _l2_clip_bwd_dx_kernel[(triton.cdiv(n_rows, ctx.rows_per_program),)](
                     dy,
                     x_c,
                     scale_c if ctx.has_scale else dy,
                     pos_c if ctx.has_log_scale else dy,
                     norms,
                     dx,
+                    n_rows,
                     seq_len,
                     num_heads,
                     head_dim,
@@ -439,6 +504,7 @@ class _FusedL2Clip(torch.autograd.Function):
                     ctx.threshold,
                     ctx.log_alpha,
                     ctx.log_n_floor,
+                    ROWS=ctx.rows_per_program,
                     BLOCK_D=ctx.block_d,
                     HAS_SCALE=ctx.has_scale,
                     HAS_LOG_SCALE=ctx.has_log_scale,
@@ -480,24 +546,34 @@ def fused_l2_clip(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_elements"])
-def _sigmoid_gate_mul_fwd_kernel(attn_ptr, gate_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < n_elements
-    a = tl.load(attn_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + offs, a * tl.sigmoid(g), mask=mask)
+@triton.jit(do_not_specialize=["width", "gate_stride"])
+def _sigmoid_gate_mul_fwd_kernel(attn_ptr, gate_ptr, out_ptr, width, gate_stride, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = cols < width
+    a = tl.load(attn_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * width + cols, a * tl.sigmoid(g), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_elements"])
+@triton.jit(do_not_specialize=["width", "gate_stride"])
 def _sigmoid_gate_mul_bwd_kernel(
-    dout_ptr, attn_ptr, gate_ptr, d_attn_ptr, d_gate_ptr, n_elements, BLOCK: tl.constexpr
+    dout_ptr,
+    attn_ptr,
+    gate_ptr,
+    d_attn_ptr,
+    d_gate_ptr,
+    width,
+    gate_stride,
+    BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < n_elements
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = cols < width
+    offs = row * width + cols
     dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     a = tl.load(attn_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0).to(tl.float32)
     s = tl.sigmoid(g)
     tl.store(d_attn_ptr + offs, dout * s, mask=mask)
     tl.store(d_gate_ptr + offs, dout * a * s * (1.0 - s), mask=mask)
@@ -506,27 +582,31 @@ def _sigmoid_gate_mul_bwd_kernel(
 class _FusedSigmoidGateMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
-        a_c = attn_output.contiguous()
-        g_c = gate_logits.contiguous()
-        out = torch.empty_like(a_c)
-        n_el = a_c.numel()
-        if n_el > 0:
-            _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n_el, _ELEM_BLOCK),)](a_c, g_c, out, n_el, BLOCK=_ELEM_BLOCK)
-        ctx.save_for_backward(a_c, g_c)
-        return out
+        width = attn_output.shape[-1]
+        a_2d = attn_output.contiguous().view(-1, width)
+        # The gate is a slice of the packed projection's output: its rows are read a full packed row apart.
+        g_2d = _strided_rows(gate_logits)
+        out = torch.empty_like(a_2d)
+        n_rows = a_2d.shape[0]
+        if n_rows > 0 and width > 0:
+            grid = (n_rows, triton.cdiv(width, _ELEM_BLOCK))
+            _sigmoid_gate_mul_fwd_kernel[grid](a_2d, g_2d, out, width, g_2d.stride(0), BLOCK=_ELEM_BLOCK)
+        ctx.save_for_backward(a_2d, g_2d)
+        ctx.shapes = (attn_output.shape, gate_logits.shape)
+        return out.view(attn_output.shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        a_c, g_c = ctx.saved_tensors
-        dout = grad_out.contiguous()
-        d_a = torch.empty_like(a_c)
-        d_g = torch.empty_like(g_c)
-        n_el = a_c.numel()
-        if n_el > 0:
-            _sigmoid_gate_mul_bwd_kernel[(triton.cdiv(n_el, _ELEM_BLOCK),)](
-                dout, a_c, g_c, d_a, d_g, n_el, BLOCK=_ELEM_BLOCK
-            )
-        return d_a, d_g
+        a_2d, g_2d = ctx.saved_tensors
+        n_rows, width = a_2d.shape
+        dout = grad_out.contiguous().view(n_rows, width)
+        d_a = torch.empty_like(a_2d)
+        d_g = torch.empty((n_rows, width), device=g_2d.device, dtype=g_2d.dtype)
+        if n_rows > 0 and width > 0:
+            grid = (n_rows, triton.cdiv(width, _ELEM_BLOCK))
+            _sigmoid_gate_mul_bwd_kernel[grid](dout, a_2d, g_2d, d_a, d_g, width, g_2d.stride(0), BLOCK=_ELEM_BLOCK)
+        attn_shape, gate_shape = ctx.shapes
+        return d_a.view(attn_shape), d_g.view(gate_shape)
 
 
 def fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:

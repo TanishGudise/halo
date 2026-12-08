@@ -167,6 +167,37 @@ def test_a_recompute_with_more_attention_calls_than_its_forward_fails_loudly():
         keep.replay()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sink_scaled_transposed_output_is_the_four_ops_bit_for_bit(dtype):
+    gen = torch.Generator().manual_seed(3)
+    out0 = torch.randn(2, 3, 40, 16, generator=gen).to(dtype)
+    share0 = torch.rand(2, 3, 40, generator=gen)
+    grad = torch.randn(2, 40, 3, 16, generator=gen).to(dtype)
+
+    def run(fused: bool):
+        out, share = out0.clone().requires_grad_(), share0.clone().requires_grad_()
+        if fused:
+            result = kernel._SinkScaledTransposed.apply(out, share)
+        else:
+            result = (out.float() * share.unsqueeze(-1)).to(dtype).transpose(1, 2).contiguous()
+        result.backward(grad)
+        return result.detach(), out.grad, share.grad
+
+    for got, want in zip(run(True), run(False), strict=True):
+        assert got.dtype == want.dtype and got.is_contiguous() and torch.equal(got, want)
+
+
+def test_flex_kernel_options_take_overrides_from_the_environment(monkeypatch):
+    assert kernel.kernel_options(torch.float32) is None
+    monkeypatch.delenv(kernel.KERNEL_OPTIONS_ENV, raising=False)
+    assert kernel.kernel_options(torch.bfloat16) == kernel._KERNEL_OPTIONS
+    monkeypatch.setenv(kernel.KERNEL_OPTIONS_ENV, "BLOCK_M1=64, num_warps=8")
+    assert kernel.kernel_options(torch.bfloat16) == {**kernel._KERNEL_OPTIONS, "BLOCK_M1": 64, "num_warps": 8}
+    monkeypatch.setenv(kernel.KERNEL_OPTIONS_ENV, "BLOCK_M1")
+    with pytest.raises(ValueError, match="NAME=int"):
+        kernel.kernel_options(torch.bfloat16)
+
+
 # ---------------------------------------------------------------------------
 # Plan
 # ---------------------------------------------------------------------------
