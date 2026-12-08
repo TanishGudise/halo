@@ -44,6 +44,7 @@ from halo.models.families.gemma4_full_step_graph import (
     full_step_graph_enabled,
     full_step_graph_max_tokens,
     get_full_step_graph,
+    log_full_step_graph_declined,
     set_full_step_graph_armed,
 )
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
@@ -672,12 +673,11 @@ class DistributedTrainerMixin(
 
         # Pre-check token count BEFORE _prepare_inputs so large batches (>4096 tok) never double-copy inputs to GPU.
         raw_ids = inputs.get("input_ids")
-        if (
-            not isinstance(raw_ids, torch.Tensor)
-            or raw_ids.numel() == 0
-            or raw_ids.numel() > full_step_graph_max_tokens()
-        ):
+        max_tok = full_step_graph_max_tokens()
+        if not isinstance(raw_ids, torch.Tensor) or raw_ids.numel() == 0 or raw_ids.numel() > max_tok:
             set_full_step_graph_armed(False)
+            n_tok = raw_ids.numel() if isinstance(raw_ids, torch.Tensor) else 0
+            log_full_step_graph_declined(f"tokens={n_tok} outside 1..{max_tok}")
             return None
 
         prepared = self._prepare_inputs(inputs)
@@ -688,14 +688,22 @@ class DistributedTrainerMixin(
             is_training=model.training,
         ):
             set_full_step_graph_armed(False)
+            log_full_step_graph_declined(
+                f"batch incompatible or grad_accum={self.args.gradient_accumulation_steps} != 1"
+            )
             return None
         num_tokens = prepared["input_ids"].numel()
         ep_layers = self._ep_layers()
         if ep_layers and not all(layer.takes_sync_free_exchange(num_tokens) for layer in ep_layers):
             set_full_step_graph_armed(False)
+            cap = min(layer.sync_free_token_cap() for layer in ep_layers)
+            log_full_step_graph_declined(
+                f"sync-free EP2 not eligible at tokens={num_tokens} (sync_free_token_cap={cap})"
+            )
             return None
         if any(getattr(m, "gradient_checkpointing", False) for m in top_model.modules()):
             set_full_step_graph_armed(False)
+            log_full_step_graph_declined("gradient_checkpointing active")
             return None
 
         current_step = next((st["step"] for st in raw_opt.state.values() if "step" in st), 0)

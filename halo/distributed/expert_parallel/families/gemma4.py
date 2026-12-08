@@ -8,6 +8,8 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.sync_free_ep2 import (
     EP2_SYNC_FREE_ENV,
+    EP2_SYNC_FREE_TOKENS_ENV,
+    ep2_sync_free_enabled,
     ep2_sync_free_tokens,
     fits_sync_free_exchange,
 )
@@ -83,18 +85,22 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
 
     def sync_free_token_cap(self) -> int:
-        """Up to ``full_step_graph_max_tokens()`` (default 4096) when auto-enabled for full-step CUDA graphs."""
+        """Up to ``full_step_graph_max_tokens()`` (default 4096) when full-step graphs are opted in and no explicit
+        ``HALO_EP2_SYNC_FREE_TOKENS`` cap (nor ``HALO_EP2_SYNC_FREE=0``) was set."""
         base_cap = ep2_sync_free_tokens()
-        if env_str(EP2_SYNC_FREE_ENV, "") == "" and full_step_graph_enabled():
+        sync_free_env = env_str(EP2_SYNC_FREE_ENV, "")
+        sync_free_allowed = sync_free_env == "" or ep2_sync_free_enabled()
+        if full_step_graph_enabled() and sync_free_allowed and env_str(EP2_SYNC_FREE_TOKENS_ENV, "") == "":
             return max(base_cap, full_step_graph_max_tokens())
         return base_cap
 
     def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
-        """Auto-enable sync-free EP2 for Gemma 4 small/medium batches (<=4096 tokens) when full-step CUDA graphs are
-        enabled, unless the user explicitly disabled ``HALO_EP2_SYNC_FREE=0``."""
+        """Auto-enable sync-free EP2 up to :meth:`sync_free_token_cap` when ``HALO_GEMMA4_FULL_STEP_GRAPH=1`` unless
+        ``HALO_EP2_SYNC_FREE=0`` was set explicitly."""
         if super().takes_sync_free_exchange(num_tokens):
             return True
-        if env_str(EP2_SYNC_FREE_ENV, "") != "" or not full_step_graph_enabled():
+        sync_free_env = env_str(EP2_SYNC_FREE_ENV, "")
+        if not full_step_graph_enabled() or (sync_free_env != "" and not ep2_sync_free_enabled()):
             return False
         eligible = (
             self.ep_size == 2

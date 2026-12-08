@@ -1,4 +1,4 @@
-"""Full-step static CUDA graph capture for small/medium-batch Gemma 4 training (``HALO_GEMMA4_FULL_STEP_GRAPH``, on
+"""Full-step static CUDA graph capture for small/medium-batch Gemma 4 training (``HALO_GEMMA4_FULL_STEP_GRAPH``, off
 by default): captures FSDP2 all-gathers, all 30 layers (with sync-free EP2), chunked capture-safe LM-head CE,
 backward, FSDP2 reduce-scatters, coalesced grad-norm, and GPU-step ``AdamWBF16`` into one graph at <=4096 tok/rank."""
 
@@ -36,7 +36,7 @@ _full_step_graph_armed: bool = False
 
 def full_step_graph_enabled() -> bool:
     """Whether ``HALO_GEMMA4_FULL_STEP_GRAPH`` enables full-step static CUDA graph capture on small batches."""
-    return env_flag(FULL_STEP_GRAPH_ENV, True)
+    return env_flag(FULL_STEP_GRAPH_ENV, False)
 
 
 def full_step_graph_max_tokens() -> int:
@@ -60,6 +60,11 @@ def _log_once(key: str, msg: str) -> None:
         _logged_reasons.add(key)
         if is_global_main_process():
             logger.info(msg)
+
+
+def log_full_step_graph_declined(reason: str) -> None:
+    """Log once on rank 0 whenever opt-in ``HALO_GEMMA4_FULL_STEP_GRAPH=1`` declines a batch geometry."""
+    _log_once(f"declined:{reason}", f"Gemma 4 full-step graph: declined ({reason}); running standard path")
 
 
 def _is_tensor_dict_static_compatible(inputs: dict[str, Any]) -> bool:

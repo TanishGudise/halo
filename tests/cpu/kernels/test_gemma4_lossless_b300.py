@@ -435,8 +435,14 @@ def test_full_step_graph_zero_grad_guard_and_auto_sync_free_ep2(monkeypatch):
     assert multimodal.text.weight.grad is not None
     assert multimodal.vision.weight.grad is None
 
-    # EPGemma4MoELayer auto-enables sync-free EP2 up to 4096 tokens (1024x1, 2048x1, 4096x1) unless HALO_EP2_SYNC_FREE=0.
+    # Default is OFF so per-layer dense graphs stay active at 1024x1 unless explicitly opted in.
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
     monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_ENV, raising=False)
+    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, raising=False)
+    assert fsg.full_step_graph_enabled() is False
+
+    # EPGemma4MoELayer auto-enables sync-free EP2 up to 4096 tokens when HALO_GEMMA4_FULL_STEP_GRAPH=1 —
+    # both when HALO_EP2_SYNC_FREE is unset AND when HALO_EP2_SYNC_FREE=1 is passed explicitly without a token cap.
     monkeypatch.setenv(fsg.FULL_STEP_GRAPH_ENV, "1")
     monkeypatch.delenv(fsg.FULL_STEP_GRAPH_MAX_TOKENS_ENV, raising=False)
     monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: None)
@@ -451,9 +457,28 @@ def test_full_step_graph_zero_grad_guard_and_auto_sync_free_ep2(monkeypatch):
     assert dummy_ep.takes_sync_free_exchange(4096) is True
     assert dummy_ep.takes_sync_free_exchange(8192) is False
 
+    # Explicit HALO_EP2_SYNC_FREE=1 (as Gate A7 launches pass) also scales to 4096 when full-step graph is opted in.
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    assert dummy_ep.sync_free_token_cap() == 4096
+    assert dummy_ep.takes_sync_free_exchange(2048) is True
+    assert dummy_ep.takes_sync_free_exchange(4096) is True
+
+    # Explicit HALO_EP2_SYNC_FREE_TOKENS=1024 still overrides the raised cap.
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, "1024")
+    assert dummy_ep.sync_free_token_cap() == 1024
+    assert dummy_ep.takes_sync_free_exchange(2048) is False
+    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, raising=False)
+
     # Explicit HALO_EP2_SYNC_FREE=0 overrides auto-enable.
     monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "0")
     assert dummy_ep.takes_sync_free_exchange(1024) is False
+    assert dummy_ep.takes_sync_free_exchange(2048) is False
+
+    # When HALO_GEMMA4_FULL_STEP_GRAPH=0 (default), sync_free_token_cap stays at 1024 even with HALO_EP2_SYNC_FREE=1.
+    monkeypatch.setenv(fsg.FULL_STEP_GRAPH_ENV, "0")
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    assert dummy_ep.sync_free_token_cap() == 1024
+    assert dummy_ep.takes_sync_free_exchange(1024) is True
     assert dummy_ep.takes_sync_free_exchange(2048) is False
 
 
