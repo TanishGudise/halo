@@ -94,7 +94,7 @@ layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begi
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
 forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, double-
 buffered buffers on vLLM (`HALO_WEIGHT_SYNC_PACKED_MB`, `HALO_WEIGHT_SYNC_PACKED_BUFFERS`; each sync logs its
-produce / drain / close / resume split at INFO; the producer queues buffers ahead of the broadcasts, up to a quarter of the sync GPU's free memory, at most 16, and a repeated manifest reuses its encoded declaration), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
+produce / drain / close / resume split at INFO, then how long the trainer waited on a full queue (`producer_wait`: the engine side set the pace), how long the sender waited on an empty one (`sender_wait`: the trainer did), the open's wait and the queue depth; dense FSDP2 shards land straight in the packed send buffer by grouped P2P (`HALO_WEIGHT_SYNC_DIRECT_GATHER`), with the gathers issued ahead capped by `HALO_WEIGHT_SYNC_DENSE_AHEAD_MB`; the producer queues buffers ahead of the broadcasts, up to a quarter of the sync GPU's free memory, at most 16, and a repeated manifest reuses its encoded declaration), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
 `HALO_WEIGHT_SYNC_CHUNK_MB` (1 GiB) is exceeded, and a larger tensor rides alone. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate

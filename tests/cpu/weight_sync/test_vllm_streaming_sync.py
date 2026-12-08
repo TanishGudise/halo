@@ -291,10 +291,57 @@ def test_a_streamed_sync_logs_its_four_phases(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger=vllm_module.__name__):
         client.finish_weight_update()
     [line] = [r.getMessage() for r in caplog.records if "weight sync phases" in r.getMessage()]
-    values = [float(part.split()[1]) for part in line.split(": ", 1)[1].split(", ")]
-    assert [part.split()[0] for part in line.split(": ", 1)[1].split(", ")] == ["produce", "drain", "close", "resume"]
-    assert len(values) == 4 and all(value >= 0 for value in values), line
+    phases, waits = line.split(": ", 1)[1].split("; ")
+    assert [part.split()[0] for part in phases.split(", ")] == ["produce", "drain", "close", "resume"]
+    assert [part.split()[0] for part in waits.split(", ")] == ["producer_wait", "sender_wait", "open_wait", "queue"]
+    values = [float(part.split()[1]) for part in (*phases.split(", "), *waits.split(", "))]
+    assert len(values) == 8 and all(value >= 0 for value in values), line
     assert client._stream_started_at is None, "the start stamp must not outlive its sync"
+
+
+def _captured_waits(monkeypatch) -> list:
+    seen: list = []
+    real = vllm_module.log_stream_phases
+    monkeypatch.setattr(vllm_module, "log_stream_phases", lambda *args: seen.append(args[-1]) or real(*args))
+    return seen
+
+
+def test_a_slow_sender_shows_as_the_producer_waiting_on_a_full_queue(monkeypatch):
+    """The engine (here, a 20 ms broadcast) sets the pace: the trainer waits on the queue, the sender on nothing."""
+    client, comm, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    seen = _captured_waits(monkeypatch)
+    real_broadcast = vllm_module.broadcast_packed_buffer
+
+    def slow_broadcast(*args, **kwargs):
+        time.sleep(0.02)
+        return real_broadcast(*args, **kwargs)
+
+    monkeypatch.setattr(vllm_module, "broadcast_packed_buffer", slow_broadcast)
+    # Twelve 20-byte tensors over a 16-byte budget: twelve buffers through a queue of two plus the control slots.
+    tensors = [(f"w{i}", torch.arange(10, dtype=torch.bfloat16)) for i in range(12)]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    for name, tensor in tensors:
+        client.stream_named_param(name, tensor, owned=True)
+    client.finish_weight_update()
+    [waits] = seen
+    assert waits.queue_buffers == PACKED_NUM_BUFFERS
+    assert waits.producer > 0.05 and waits.producer > 4 * waits.sender, waits
+    assert len(comm.broadcasts) == 12
+
+
+def test_a_slow_trainer_shows_as_the_sender_waiting_on_an_empty_queue(monkeypatch):
+    """The trainer (here, 20 ms per gathered tensor) sets the pace: the sender waits, the trainer never does."""
+    client, _, _ = _streaming_vllm_client(monkeypatch, packed_budget=16)
+    seen = _captured_waits(monkeypatch)
+    tensors = [(f"w{i}", torch.arange(10, dtype=torch.bfloat16)) for i in range(8)]
+    client.begin_streaming_update([(name, t.dtype, tuple(t.shape)) for name, t in tensors])
+    for name, tensor in tensors:
+        time.sleep(0.02)
+        client.stream_named_param(name, tensor, owned=True)
+    client.finish_weight_update()
+    [waits] = seen
+    assert waits.producer == 0.0, waits
+    assert waits.sender > 0.1, waits
 
 
 def test_an_early_finish_logs_no_phase_line(monkeypatch, caplog):

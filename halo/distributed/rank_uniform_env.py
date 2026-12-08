@@ -17,7 +17,13 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import (
+    fs_probe_timeout,
+    nccl_timeout,
+    store_timeout,
+    weight_sync_direct_gather,
+    weight_sync_gather_ahead,
+)
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -54,6 +60,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         # Ranks cutting the dense gathers at different packed budgets run different collectives.
         "HALO_WEIGHT_SYNC_PACKED_MB": PACKED_BUFFER_BYTES >> 20,
+        # Grouped P2P on one rank against a broadcast on another never matches.
+        "HALO_WEIGHT_SYNC_DIRECT_GATHER": weight_sync_direct_gather(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
     }
 
@@ -80,7 +88,8 @@ def agree_rank_uniform_env() -> None:
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
-        "HALO_WEIGHT_SYNC_PACKED_MB where it cuts its dense gathers, "
+        "HALO_WEIGHT_SYNC_PACKED_MB where it cuts its dense gathers, HALO_WEIGHT_SYNC_DIRECT_GATHER whether they "
+        "go as grouped P2P or broadcasts, "
         "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
         "parameters shared by both ends of the all-to-all.",
     )

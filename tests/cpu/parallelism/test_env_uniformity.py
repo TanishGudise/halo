@@ -90,6 +90,17 @@ def test_the_weight_sync_gather_order_is_compared_across_ranks(value, expected):
     assert settings["HALO_WEIGHT_SYNC_GATHER_AHEAD"] == expected
 
 
+def test_ranks_gathering_dense_weights_by_p2p_and_by_broadcast_are_refused(monkeypatch):
+    """One rank's grouped P2P against another's broadcast never matches, so the choice is compared, on by default."""
+    monkeypatch.delenv("HALO_WEIGHT_SYNC_DIRECT_GATHER", raising=False)
+    assert rank_uniform_env.rank_uniform_settings()["HALO_WEIGHT_SYNC_DIRECT_GATHER"] is True
+    per_rank = []
+    for value in ("1", "0"):
+        monkeypatch.setenv("HALO_WEIGHT_SYNC_DIRECT_GATHER", value)
+        per_rank.append(rank_uniform_env.rank_uniform_settings())
+    assert divergent_settings(per_rank) == {"HALO_WEIGHT_SYNC_DIRECT_GATHER": ["False", "True"]}
+
+
 def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
     """The probe forward is collective: 'off' on one rank and 'warn' on another must be named, not passed."""
     per_rank = []

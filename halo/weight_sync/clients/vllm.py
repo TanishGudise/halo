@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 import requests
 import torch
@@ -77,16 +77,34 @@ _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
 
 
-def log_stream_phases(started: float, produced: float, drained: float, closed: float, resumed: float) -> None:
-    """One INFO line per streamed sync, from ``time.perf_counter`` stamps: ``produce`` gathers and packs (the trainer),
-    ``drain`` waits for the last broadcasts and the engine's ``load_weights`` reply, ``close`` is the engine's
-    ``/finish_weight_update`` (the layerwise reload's end), ``resume`` lifts the pause."""
+class StreamWaits(NamedTuple):
+    """Seconds each side of a streamed sync spent waiting on the other, and the queue between them."""
+
+    producer: float  # the trainer, on a full queue: the sender (the engine) was behind
+    sender: float  # the broadcast worker, on an empty queue: the trainer was behind
+    open: float  # the broadcast worker, on the engine's identity read, pause and session open
+    queue_buffers: int
+
+
+def log_stream_phases(
+    started: float, produced: float, drained: float, closed: float, resumed: float, waits: StreamWaits
+) -> None:
+    """One INFO line per streamed sync, from ``time.perf_counter`` stamps: ``produce`` gathers and packs (the trainer,
+    including its waits on a full queue), ``drain`` waits for the last broadcasts and the engine's ``load_weights``
+    reply, ``close`` is the engine's ``/finish_weight_update`` (the layerwise reload's end), ``resume`` lifts the
+    pause. Then the waits: ``producer_wait`` large means the engine side sets the pace, ``sender_wait`` large means the
+    trainer does."""
     logger.info(
-        "vLLM weight sync phases: produce %.1f ms, drain %.1f ms, close %.1f ms, resume %.1f ms",
+        "vLLM weight sync phases: produce %.1f ms, drain %.1f ms, close %.1f ms, resume %.1f ms; "
+        "producer_wait %.1f ms, sender_wait %.1f ms, open_wait %.1f ms, queue %d buffers",
         (produced - started) * 1e3,
         (drained - produced) * 1e3,
         (closed - drained) * 1e3,
         (resumed - closed) * 1e3,
+        waits.producer * 1e3,
+        waits.sender * 1e3,
+        waits.open * 1e3,
+        waits.queue_buffers,
     )
 
 
@@ -393,6 +411,18 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_stop_event: threading.Event | None = None
         self._stream_queued_declare = False
         self._stream_started_at: float | None = None
+        self._stream_producer_wait_s = 0.0
+        self._stream_sender_wait_s = 0.0
+        self._stream_open_wait_s = 0.0
+        self._stream_queue_buffers = 0
+
+    def _stream_waits(self) -> StreamWaits:
+        return StreamWaits(
+            self._stream_producer_wait_s,
+            self._stream_sender_wait_s,
+            self._stream_open_wait_s,
+            self._stream_queue_buffers,
+        )
 
     def supports_streaming_manifest(self) -> bool:
         """Whether this client can stream a pre-declared tensor manifest over multi-buffer packed RPCs."""
@@ -485,7 +515,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_started_at = time.perf_counter()
         self._stream_pending_open = AsyncCall(self._open_update, name="open weight update")
         self._warm_declare_cache()
-        self._stream_queue = queue.Queue(maxsize=self._stream_queue_depth(manifest) + _STREAM_QUEUE_CONTROL_SLOTS)
+        self._stream_queue_buffers = self._stream_queue_depth(manifest)
+        self._stream_queue = queue.Queue(maxsize=self._stream_queue_buffers + _STREAM_QUEUE_CONTROL_SLOTS)
         self._stream_stop_event = threading.Event()
         self._stream_worker = threading.Thread(
             target=self._run_stream_worker, name="vllm-weight-stream-broadcast", daemon=True
@@ -526,14 +557,18 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             torch.cuda.set_device(self._sync_device)
         try:
             while True:
+                waited = time.perf_counter()
                 item = work_queue.get()
+                self._stream_sender_wait_s += time.perf_counter() - waited
                 if item is None or stop_event.is_set():
                     return
                 op = item[0]
                 if op == "declare":
                     _, slice_index, slice_entries = item
                     if slice_index == 0:
+                        waited = time.perf_counter()
                         self._join_pending_open()
+                        self._stream_open_wait_s += time.perf_counter() - waited
                         if not self._update_open:
                             self._open_update()
                     self._ensure_packed_streams()
@@ -580,16 +615,24 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         stop_event = self._stream_stop_event
         if work_queue is None:
             return
+        blocked_since: float | None = None
         while True:
             if self._stream_worker_error is not None:
                 raise self._stream_worker_error
             if stop_event is not None and stop_event.is_set():
                 raise RuntimeError("Weight-sync stream worker stopped unexpectedly.")
             try:
-                work_queue.put(item, timeout=0.05)
-                return
+                if blocked_since is None:
+                    work_queue.put_nowait(item)
+                else:
+                    work_queue.put(item, timeout=0.05)
             except queue.Full:
+                if blocked_since is None:
+                    blocked_since = time.perf_counter()
                 continue
+            if blocked_since is not None:
+                self._stream_producer_wait_s += time.perf_counter() - blocked_since
+            return
 
     def _join_stream_worker(self, *, stop: bool) -> None:
         worker = self._stream_worker
@@ -732,6 +775,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             raise
         finally:
             started = self._stream_started_at
+            waits = self._stream_waits()
             self._reset_streaming_state()
             self._update_open = False
             self.resume_engine()
@@ -739,7 +783,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._chunks_sent = 0
         self.require_resumed()
         if started is not None:
-            log_stream_phases(started, produced, drained, closed, resumed)
+            log_stream_phases(started, produced, drained, closed, resumed, waits)
 
     def abort_weight_update(self) -> None:
         if self._stream_active:

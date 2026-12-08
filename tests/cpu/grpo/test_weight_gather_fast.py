@@ -15,9 +15,11 @@ import torch.nn as nn
 from torch.distributed.tensor import Shard, distribute_tensor, init_device_mesh
 
 import halo.trainers.grpo.rollout.weight_gather as weight_gather
+import halo.weight_sync.clients.vllm as vllm_module
 from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import gather_cat_to_rank
+from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.dtensor import materialize_dtensor
 from halo.trainers.grpo.rollout.weight_gather import (
     _gather_ep_dict_to_rank,
@@ -28,6 +30,7 @@ from halo.trainers.grpo.rollout.weight_gather import (
 )
 from halo.weight_sync.transport.packed_broadcast import materialize_packed_group, packed_group_ends
 from tests.common.gloo import new_groups, run_gloo_ranks
+from tests.cpu.weight_sync.test_vllm_streaming_sync import _engine_unpack, _streaming_vllm_client
 
 PG_TIMEOUT = datetime.timedelta(seconds=90)
 
@@ -112,7 +115,19 @@ def test_pre_transform_commutes_bit_identically_with_dim0_concat(kind):
         assert torch.equal(actual[key], expected[key]), f"mismatch on {key} for {kind}"
 
 
-def _dense_batch_worker(rank: int, out_dir: str) -> None:
+def _count_calls(module, name: str, counts: dict[str, int]):
+    real = getattr(module, name)
+
+    def counting(*args, **kwargs):
+        counts[name] = counts.get(name, 0) + 1
+        return real(*args, **kwargs)
+
+    setattr(module, name, counting)
+    return real
+
+
+def _dense_batch_worker(rank: int, out_dir: str, direct: bool) -> None:
+    weight_gather.DIRECT_DENSE_GATHER = direct
     mesh = init_device_mesh("cpu", (2,))
     torch.manual_seed(42)
     params: list[tuple[str, nn.Parameter]] = []
@@ -124,15 +139,11 @@ def _dense_batch_worker(rank: int, out_dir: str) -> None:
     params.append(("layers.odd.weight", nn.Parameter(distribute_tensor(odd, mesh, [Shard(0)]))))
 
     expected = {name: materialize_dtensor(param.data).clone() for name, param in params}
-    bcast_calls = 0
-    real_bcast = weight_gather.broadcast_cat_to_rank
-
-    def counting_bcast(*args, **kwargs):
-        nonlocal bcast_calls
-        bcast_calls += 1
-        return real_bcast(*args, **kwargs)
-
-    weight_gather.broadcast_cat_to_rank = counting_bcast
+    counts: dict[str, int] = {}
+    real_bcast = _count_calls(weight_gather, "broadcast_cat_to_rank", counts)
+    real_exchange = _count_calls(weight_gather, "_exchange", counts)
+    real_unpack = _count_calls(weight_gather, "_unpack_coalesced_to_packed", counts)
+    real_cat = _count_calls(torch, "cat", counts)
     try:
         got = {
             name: tensor
@@ -141,6 +152,9 @@ def _dense_batch_worker(rank: int, out_dir: str) -> None:
         }
     finally:
         weight_gather.broadcast_cat_to_rank = real_bcast
+        weight_gather._exchange = real_exchange
+        weight_gather._unpack_coalesced_to_packed = real_unpack
+        torch.cat = real_cat
 
     if rank == 0:
         assert list(got) == list(expected)
@@ -152,14 +166,16 @@ def _dense_batch_worker(rank: int, out_dir: str) -> None:
         assert packed.data_ptr() == batched_flats[0].data_ptr(), "batched dense tensors must pack zero-copy"
     else:
         assert got == {}
-    with open(os.path.join(out_dir, f"bcasts_{rank}.txt"), "w") as fh:
-        fh.write(str(bcast_calls))
+    keys = ("broadcast_cat_to_rank", "_exchange", "_unpack_coalesced_to_packed", "cat")
+    with open(os.path.join(out_dir, f"counts_{rank}.txt"), "w") as fh:
+        fh.write(" ".join(str(counts.get(k, 0)) for k in keys))
 
 
 _PACKED_BUDGET = 96
 
 
-def _packed_cut_worker(rank: int, out_dir: str) -> None:
+def _packed_cut_worker(rank: int, out_dir: str, direct: bool) -> None:
+    weight_gather.DIRECT_DENSE_GATHER = direct
     mesh = init_device_mesh("cpu", (2,))
     torch.manual_seed(7)
     params: list[tuple[str, nn.Parameter]] = []
@@ -207,21 +223,101 @@ def _packed_cut_worker(rank: int, out_dir: str) -> None:
         fh.write(f"{len(buffers)} {len(ends)} {cats} {int(torch.equal(joined, want))}")
 
 
-def test_dense_gathers_cut_at_the_packed_buffers_pack_with_no_copy_bit_for_bit(tmp_path):
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "coalesced"])
+def test_dense_gathers_cut_at_the_packed_buffers_pack_with_no_copy_bit_for_bit(tmp_path, direct):
     """With the gathers closing where the packed buffers close, each buffer is a span of one gather's storage: the
     packing copies nothing, except around a tensor gathered on its own, and the bytes are the full tensors'."""
-    run_gloo_ranks(_packed_cut_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_packed_cut_worker, 2, str(tmp_path), direct, pg_timeout=PG_TIMEOUT)
     buffers, ends, cats, exact = (int(v) for v in (tmp_path / "result.txt").read_text().split())
     assert buffers == ends and exact == 1
     # Only the buffer holding the odd tensor joins two storages.
     assert cats <= 1, f"{cats} packed buffers needed a copy"
 
 
-def test_batched_dense_gather_coalesces_collectives_and_matches_full_tensor(tmp_path):
-    run_gloo_ranks(_dense_batch_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "coalesced"])
+def test_batched_dense_gather_coalesces_collectives_and_matches_full_tensor(tmp_path, direct):
+    """Six even Shard(0) tensors ride one collective. The direct gather receives each shard into its packed slot, so
+    no rank concatenates its shards and rank 0 reorders nothing; the coalesced one packs, broadcasts, then reorders."""
+    run_gloo_ranks(_dense_batch_worker, 2, str(tmp_path), direct, pg_timeout=PG_TIMEOUT)
     for rank in range(2):
-        bcasts = int((tmp_path / f"bcasts_{rank}.txt").read_text())
-        assert bcasts == 1, f"expected 6 even Shard(0) tensors to coalesce into 1 collective, got {bcasts}"
+        bcasts, exchanges, unpacks, cats = (int(v) for v in (tmp_path / f"counts_{rank}.txt").read_text().split())
+        if direct:
+            assert (bcasts, exchanges, unpacks, cats) == (0, 1, 0, 0), (rank, bcasts, exchanges, unpacks, cats)
+        else:
+            assert (bcasts, exchanges) == (1, 0), f"expected 6 even Shard(0) tensors in 1 collective, got {bcasts}"
+            assert cats >= 1 and unpacks == (1 if rank == 0 else 0)
+
+
+def _direct_oom_worker(rank: int, out_dir: str) -> None:
+    """Rank 0 fails to allocate the packed buffer: it still posts every receive, so rank 1's sends match and both
+    ranks reach the barrier, with the failure deferred to the next collective verdict."""
+    weight_gather.DIRECT_DENSE_GATHER = True
+    mesh = init_device_mesh("cpu", (2,))
+    params = [
+        (f"layers.{i}.weight", nn.Parameter(distribute_tensor(torch.randn(8, 4), mesh, [Shard(0)]))) for i in range(3)
+    ]
+    real = weight_gather._gather_shard0_into_packed
+
+    def oom_once(batch, group, dp_size, *, dst, receive):
+        if rank == 0 and receive:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory: injected on the packed send buffer")
+        return real(batch, group, dp_size, dst=dst, receive=receive)
+
+    weight_gather._gather_shard0_into_packed = oom_once
+    guard = DeferredRankFailure("dense gather")
+    try:
+        got = [
+            tensor
+            for _, tensor, _owned in iter_gathered_dense_weights(
+                params, {}, dst=0, retain=(rank == 0), stream=None, guard=guard
+            )
+        ]
+    finally:
+        weight_gather._gather_shard0_into_packed = real
+    dist.barrier()
+    with open(os.path.join(out_dir, f"oom_{rank}.txt"), "w") as fh:
+        fh.write(f"{sum(t is None for t in got)} {int(guard.reason is not None)}")
+
+
+def test_a_direct_gather_that_cannot_allocate_on_rank_0_keeps_its_peer_in_step(tmp_path):
+    run_gloo_ranks(_direct_oom_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    assert (tmp_path / "oom_0.txt").read_text() == "3 1"
+    assert (tmp_path / "oom_1.txt").read_text() == "3 0"
+
+
+@pytest.mark.parametrize(
+    ("sizes_gib", "ahead", "most_ahead"),
+    [
+        ([1.2] * 8, 2, 2),  # 1 GiB buffers: two ahead, as before
+        ([4.0] * 6, 2, 2),  # two 4 GiB buffers fit the cap
+        ([5.8] * 5, 2, 1),  # 6 GiB: one ahead
+        ([7.4] * 4, 2, 1),  # 8 GiB: one ahead, never zero
+        ([1.2] * 4, 0, 0),  # no side stream: in turn
+    ],
+)
+def test_the_dense_gather_look_ahead_is_capped_by_bytes_and_keeps_one_batch_ahead(sizes_gib, ahead, most_ahead):
+    sizes = [int(gib * (1 << 30)) for gib in sizes_gib]
+    events: list[tuple[str, int]] = []
+    issued_ahead: list[int] = []
+
+    def start(index):
+        events.append(("start", index))
+        return index
+
+    def finish(index):
+        started = max(i for kind, i in events if kind == "start")
+        issued_ahead.append(started - index)
+        events.append(("finish", index))
+        yield index
+
+    cap = weight_gather.DENSE_GATHER_AHEAD_BYTES
+    done = list(
+        weight_gather._pipeline_batches(list(range(len(sizes))), sizes, start, finish, ahead=ahead, ahead_bytes=cap)
+    )
+    assert done == list(range(len(sizes)))
+    assert [i for kind, i in events if kind == "start"] == list(range(len(sizes))), "collectives stay in batch order"
+    assert max(issued_ahead) == most_ahead
+    assert cap == 8704 << 20
 
 
 def _oom_recovery_worker(rank: int, out_dir: str) -> None:
@@ -343,6 +439,90 @@ def test_plan_streaming_manifest_returns_none_on_cpu_and_predicts_interleaved_sh
         ("mlp.experts.gate_up_proj", torch.bfloat16, (8, 6, 16)),
         ("mlp.experts.down_proj", torch.bfloat16, (8, 8, 6)),
     ]
+
+
+# Muse Glimmer 30B's text weights with every dimension over 128 (bytes over 16384), in its emission order; each
+# packed budget below is a Glimmer buffer size over the same 16384.
+_GLIMMER_LAYER_SHAPES = (
+    ("self_attn.q_proj", (32, 52)),
+    ("self_attn.k_proj", (2, 52)),
+    ("self_attn.v_proj", (2, 52)),
+    ("self_attn.o_proj", (52, 32)),
+    ("self_attn.gate_proj", (32, 52)),
+    ("mlp.gate_proj", (156, 52)),
+    ("mlp.up_proj", (156, 52)),
+    ("mlp.down_proj", (52, 156)),
+    ("input_layernorm", (52,)),
+    ("post_attention_layernorm", (52,)),
+    ("pre_feedforward_layernorm", (52,)),
+    ("post_feedforward_layernorm", (52,)),
+)
+_GLIMMER_SCALE = 1 << 14
+
+
+def _glimmer_scaled_manifest() -> list[tuple[str, tuple[int, ...]]]:
+    shapes = [("model.language_model.embed_tokens.weight", (1578, 52))]
+    for layer in range(4):
+        shapes += [
+            (f"model.language_model.layers.{layer}.{name}.weight", shape) for name, shape in _GLIMMER_LAYER_SHAPES
+        ]
+    return [*shapes, ("model.language_model.norm.weight", (52,)), ("lm_head.weight", (1578, 52))]
+
+
+def _end_to_end_worker(rank: int, out_dir: str, budget: int, buffers: int) -> None:
+    """The direct gather, cut where the packed buffers close, feeding the vLLM client and vLLM 0.32.0's consumer."""
+    weight_gather.DIRECT_DENSE_GATHER = True
+    mesh = init_device_mesh("cpu", (2,))
+    generator = torch.Generator().manual_seed(budget + buffers)
+    params = [
+        (
+            name,
+            nn.Parameter(
+                distribute_tensor(torch.randn(shape, generator=generator).to(torch.bfloat16), mesh, [Shard(0)])
+            ),
+        )
+        for name, shape in _glimmer_scaled_manifest()
+    ]
+    expected = [materialize_dtensor(param.data).clone() for _, param in params]
+    sizes = [param.numel() * param.element_size() for _, param in params]
+    ends = packed_group_ends(sizes, budget, 64 * budget)
+    gathered = iter_gathered_dense_weights(params, {}, dst=0, retain=(rank == 0), stream=None, group_ends=ends)
+    if rank != 0:
+        assert all(tensor is None for _, tensor, _ in gathered)
+        return
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(vllm_module, "PACKED_NUM_BUFFERS", buffers)
+        client, comm, _ = _streaming_vllm_client(monkeypatch, packed_budget=budget)
+        monkeypatch.setattr(vllm_module, "_STREAM_MAX_DECLARED_BYTES", 64 * budget)
+        manifest = [(name, torch.bfloat16, tuple(param.shape)) for name, param in params]
+        counts: dict[str, int] = {}
+        real_cat = _count_calls(torch, "cat", counts)
+        try:
+            client.begin_streaming_update(manifest)
+            for name, tensor, owned in gathered:
+                client.stream_named_param(name, tensor, owned=owned)
+            client.finish_weight_update()
+        finally:
+            torch.cat = real_cat
+        received = _engine_unpack([buffer for _, buffer in comm.broadcasts], manifest, budget)
+    exact = all(
+        got_name == name and torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        for (name, _), want, (got_name, got) in zip(params, expected, received, strict=True)
+    )
+    with open(os.path.join(out_dir, "result.txt"), "w") as fh:
+        fh.write(f"{len(comm.broadcasts)} {len(ends)} {counts.get('cat', 0)} {int(exact)}")
+
+
+@pytest.mark.parametrize("glimmer_gib", [1, 4, 6])
+@pytest.mark.parametrize("buffers", [2, 3, 4])
+def test_the_direct_gather_streams_glimmer_shaped_weights_bit_for_bit_with_no_copy(tmp_path, glimmer_gib, buffers):
+    """End to end at Glimmer's buffer geometry (scaled): every tensor vLLM 0.32.0's consumer unpacks is the full
+    trained tensor bit for bit, each packed buffer is one gather's storage (no ``torch.cat`` anywhere on rank 0), and
+    the trainer sends exactly the buffers the engine reads."""
+    budget = (glimmer_gib << 30) // _GLIMMER_SCALE
+    run_gloo_ranks(_end_to_end_worker, 2, str(tmp_path), budget, buffers, pg_timeout=PG_TIMEOUT)
+    sent, ends, cats, exact = (int(v) for v in (tmp_path / "result.txt").read_text().split())
+    assert (sent, cats, exact) == (ends, 0, 1), (sent, ends, cats, exact)
 
 
 if __name__ == "__main__":

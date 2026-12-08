@@ -16,7 +16,7 @@ from torch.distributed.tensor import DTensor, Shard
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.lora_fold import lora_folded_data
-from halo.env import weight_sync_gather_ahead
+from halo.env import env_positive_int, weight_sync_direct_gather, weight_sync_gather_ahead
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import plain_peft_param_name
 from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 _DENSE_GATHER_BATCH_BYTES = 1024 * 1024 * 1024
 # Pipeline 2 dense FSDP2 batches ahead on collective_side_stream so gather overlaps rank-0 unpack + vLLM broadcast.
 _DENSE_GATHER_AHEAD = 2
+# Gathered bytes the dense pipeline may hold issued beyond the batch being handed off; one batch always runs ahead.
+# Two 4 GiB packed buffers (with a tensor's overshoot) fit, so larger buffers run one ahead.
+DENSE_GATHER_AHEAD_BYTES = env_positive_int("HALO_WEIGHT_SYNC_DENSE_AHEAD_MB", 8704) << 20
+# Receive each peer's shard straight into its slot of the packed send buffer, one grouped P2P exchange per batch,
+# instead of a coalesced broadcast and a reorder copy. Rank-uniform: it picks the collective every rank issues.
+DIRECT_DENSE_GATHER = weight_sync_direct_gather()
 
 _INTERLEAVED_GLU_KEYS = frozenset(
     {
@@ -390,6 +396,83 @@ class _PendingDenseBatch(NamedTuple):
     dp_size: int
     gathered: torch.Tensor | None
     ready: torch.cuda.Event | None
+    # The direct gather's per-tensor views of ``gathered``, already in packed layout; ``None`` on the coalesced path.
+    views: list[tuple[str, torch.Tensor]] | None = None
+
+
+def _gather_shard0_into_packed(
+    batch: list[_DenseBatchItem],
+    group: dist.ProcessGroup,
+    dp_size: int,
+    *,
+    dst: int,
+    receive: bool,
+) -> tuple[torch.Tensor | None, list[tuple[str, torch.Tensor]] | None]:
+    """COLLECTIVE (grouped P2P over ``group``, which holds global rank ``dst``): every other rank sends each
+    parameter's local shard from its own storage, and ``dst`` receives each into its slot of one packed buffer, laid
+    out as the vLLM wire packs it (each full tensor contiguous, its shards in group order), and copies its own shards
+    in. Returns ``(packed, views)`` on ``dst`` and ``(None, None)`` elsewhere. With ``receive=False`` (an earlier
+    failure on ``dst``), ``dst`` still posts every receive, into one discarded scratch shard."""
+    group_ranks = dist.get_process_group_ranks(group)
+    dst_pos = group_ranks.index(dst)
+    shards = [item.param.data._local_tensor.contiguous().view(torch.uint8).view(-1) for item in batch]
+    if get_global_rank() != dst:
+        _exchange([dist.P2POp(dist.isend, shard, dst, group) for shard in shards if shard.numel()])
+        return None, None
+    device = shards[0].device
+    if not receive:
+        # Allocated before any exchange, as the packed buffer is, so an OOM leaves every rank before the collective.
+        scratch = torch.empty(max(item.local_bytes for item in batch), dtype=torch.uint8, device=device)
+        _exchange(
+            [
+                dist.P2POp(dist.irecv, scratch[: item.local_bytes], src, group)
+                for src_pos, src in enumerate(group_ranks)
+                if src_pos != dst_pos
+                for item in batch
+                if item.local_bytes
+            ]
+        )
+        return None, None
+    packed = torch.empty(sum(item.local_bytes for item in batch) * dp_size, dtype=torch.uint8, device=device)
+    ops: list[dist.P2POp] = []
+    views: list[tuple[str, torch.Tensor]] = []
+    offset = 0
+    for item, shard in zip(batch, shards, strict=True):
+        local = item.local_bytes
+        full = packed[offset : offset + local * dp_size]
+        if local:
+            full[dst_pos * local : (dst_pos + 1) * local].copy_(shard)
+            ops.extend(
+                dist.P2POp(dist.irecv, full[src_pos * local : (src_pos + 1) * local], src, group)
+                for src_pos, src in enumerate(group_ranks)
+                if src_pos != dst_pos
+            )
+        views.append((item.name, full.view(item.param.dtype).view(tuple(item.param.shape))))
+        offset += local * dp_size
+    _exchange(ops)
+    return packed, views
+
+
+def _exchange(ops: list[dist.P2POp]) -> None:
+    """Issue ``ops`` as one grouped P2P launch and order the current stream after it (a host wait on gloo)."""
+    if ops:
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+
+
+def _pipeline_batches(batches: list, sizes: list[int], start, finish, *, ahead: int, ahead_bytes: int) -> Iterator:
+    """``finish(start(batch))`` for each of ``batches`` in order, with up to ``ahead`` batches issued beyond the one
+    being finished while their ``sizes`` stay within ``ahead_bytes``; one always runs ahead when ``ahead`` allows.
+    Collectives are issued in batch order on every rank, whatever each rank's look-ahead."""
+    issued: deque = deque()
+    next_pos = 0
+    for pos in range(len(batches)):
+        while next_pos < len(batches) and next_pos - pos <= ahead:
+            if next_pos - pos >= 2 and sum(sizes[pos + 1 : next_pos + 1]) > ahead_bytes:
+                break
+            issued.append(start(batches[next_pos]))
+            next_pos += 1
+        yield from finish(issued.popleft())
 
 
 def _reraise(error: BaseException) -> NoReturn:
@@ -415,22 +498,32 @@ def _start_shard0_batch(
     with torch.cuda.stream(use_stream) if use_stream is not None else contextlib.nullcontext():
         if use_stream is not None:
             use_stream.wait_stream(caller)
-        locals_flat = [item.param.data._local_tensor.contiguous().view(torch.uint8).view(-1) for item in batch]
-        local_pack = (locals_flat[0] if len(locals_flat) == 1 else torch.cat(locals_flat, dim=0)).unsqueeze(0)
-        del locals_flat
-        try:
-            gathered = broadcast_cat_to_rank(local_pack, group, dp_size, dst=dst, receive=receive)
-        except torch.cuda.OutOfMemoryError as oom:
-            if not receive or guard is None:
-                raise
-            guard.run(partial(_reraise, oom))
-            gathered = broadcast_cat_to_rank(local_pack, group, dp_size, dst=dst, receive=False)
-        del local_pack
+        views = None
+        if DIRECT_DENSE_GATHER:
+            try:
+                gathered, views = _gather_shard0_into_packed(batch, group, dp_size, dst=dst, receive=receive)
+            except torch.cuda.OutOfMemoryError as oom:
+                if not receive or guard is None:
+                    raise
+                guard.run(partial(_reraise, oom))
+                gathered, views = _gather_shard0_into_packed(batch, group, dp_size, dst=dst, receive=False)
+        else:
+            locals_flat = [item.param.data._local_tensor.contiguous().view(torch.uint8).view(-1) for item in batch]
+            local_pack = (locals_flat[0] if len(locals_flat) == 1 else torch.cat(locals_flat, dim=0)).unsqueeze(0)
+            del locals_flat
+            try:
+                gathered = broadcast_cat_to_rank(local_pack, group, dp_size, dst=dst, receive=receive)
+            except torch.cuda.OutOfMemoryError as oom:
+                if not receive or guard is None:
+                    raise
+                guard.run(partial(_reraise, oom))
+                gathered = broadcast_cat_to_rank(local_pack, group, dp_size, dst=dst, receive=False)
+            del local_pack
         ready = None
         if use_stream is not None:
             ready = torch.cuda.Event()
             ready.record(use_stream)
-    return _PendingDenseBatch(batch=batch, dp_size=dp_size, gathered=gathered, ready=ready)
+    return _PendingDenseBatch(batch=batch, dp_size=dp_size, gathered=gathered, ready=ready, views=views)
 
 
 def _finish_shard0_batch(
@@ -440,7 +533,7 @@ def _finish_shard0_batch(
 ) -> Iterator[tuple[str, torch.Tensor | None, bool]]:
     """Order ``caller`` after ``pending.ready`` and unpack all tensors directly into one contiguous packed buffer
     so ``materialize_packed_group`` broadcasts the whole batch with zero ``torch.cat`` copies."""
-    batch, dp_size, gathered, ready = pending
+    batch, dp_size, gathered, ready, views = pending
     if ready is not None and gathered is not None and gathered.is_cuda:
         caller = torch.cuda.current_stream(gathered.device)
         caller.wait_event(ready)
@@ -451,6 +544,12 @@ def _finish_shard0_batch(
         del gathered
         for item in batch:
             yield item.name, None, False
+        return
+    if views is not None:
+        # Already in packed layout: each tensor is a slice of ``gathered``, which the caller's stream now holds.
+        del gathered
+        for name, full in views:
+            yield name, full, True
         return
     entries = [(item.name, item.param.dtype, tuple(item.param.shape), item.local_bytes) for item in batch]
     if guard is not None:
@@ -491,7 +590,7 @@ def iter_gathered_dense_weights(
     def close_batch() -> None:
         nonlocal batch, batch_group, batch_device, batch_full_bytes
         if batch:
-            stages.append(("batch", batch))
+            stages.append(("batch", (batch, batch_full_bytes)))
             batch, batch_group, batch_device, batch_full_bytes = [], None, None, 0
 
     for index, (name, param) in enumerate(dense_items):
@@ -530,20 +629,19 @@ def iter_gathered_dense_weights(
             idx += 1
             continue
 
-        # Pipeline a contiguous run of FSDP2 Shard(0) batches up to ``ahead`` deep on ``stream``.
+        # Pipeline a contiguous run of FSDP2 Shard(0) batches up to ``ahead`` deep on ``stream``, bytes permitting.
         run_end = idx
         while run_end < len(stages) and stages[run_end][0] == "batch":
             run_end += 1
-        batch_run = [stages[pos][1] for pos in range(idx, run_end)]
-        issued: deque[_PendingDenseBatch] = deque()
-        for pos in range(min(ahead, len(batch_run))):
-            issued.append(_start_shard0_batch(batch_run[pos], dst=dst, retain=retain, stream=stream, guard=guard))
-        for pos in range(len(batch_run)):
-            if pos + ahead < len(batch_run):
-                issued.append(
-                    _start_shard0_batch(batch_run[pos + ahead], dst=dst, retain=retain, stream=stream, guard=guard)
-                )
-            yield from _finish_shard0_batch(issued.popleft(), guard=guard)
+        batch_run = [stages[pos][1][0] for pos in range(idx, run_end)]
+        yield from _pipeline_batches(
+            batch_run,
+            [stages[pos][1][1] for pos in range(idx, run_end)],
+            partial(_start_shard0_batch, dst=dst, retain=retain, stream=stream, guard=guard),
+            partial(_finish_shard0_batch, guard=guard),
+            ahead=ahead,
+            ahead_bytes=DENSE_GATHER_AHEAD_BYTES,
+        )
         idx = run_end
 
 

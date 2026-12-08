@@ -123,6 +123,12 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def weight_sync_direct_gather() -> bool:
+    """Whether the RL weight sync receives each dense FSDP2 shard straight into its slot of the packed send buffer
+    (grouped P2P) instead of a coalesced broadcast and a reorder copy; it picks the collective every rank issues."""
+    return env_flag("HALO_WEIGHT_SYNC_DIRECT_GATHER", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
