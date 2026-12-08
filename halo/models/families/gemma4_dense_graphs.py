@@ -18,6 +18,7 @@ import torch.nn as nn
 
 from halo.env import env_flag, env_positive_int
 from halo.models.families.gemma4_full_step_graph import full_step_graph_active_for_tokens, release_full_step_graph
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +68,36 @@ def _log_once(key: str, message: str) -> None:
         logger.info(message)
 
 
+def _log_once_rank0(key: str, message: str) -> None:
+    if key not in _logged:
+        _logged.add(key)
+        if is_global_main_process():
+            logger.info(message)
+
+
 def log_eager(reason: str) -> None:
     """Say once why Gemma 4's layers run eager, so a run whose dense graphs capture nothing says why."""
     _log_once(f"eager:{reason}", f"Gemma 4 dense graphs: a layer runs eager for {reason}")
+
+
+def log_unit_declined(reason: str) -> None:
+    """Log once on rank 0 why multi-layer FSDP2 unit graphs declined (never silently fall back)."""
+    _log_once_rank0(f"unit_declined:{reason}", f"Gemma 4 unit graphs: declined ({reason})")
+
+
+def log_unit_active(unit_sizes: Sequence[int], *, max_tokens: int = MAX_TOKENS) -> None:
+    """Log once on rank 0 when multi-layer FSDP2 unit graphs engage."""
+    sizes = tuple(int(s) for s in unit_sizes if s >= 2)
+    if not sizes:
+        return
+    if len(set(sizes)) == 1:
+        summary = f"{len(sizes)} units x {sizes[0]} layers"
+    else:
+        summary = f"{len(sizes)} units ({', '.join(str(s) for s in sizes)} layers)"
+    _log_once_rank0(
+        f"unit_active:{sizes}:{max_tokens}",
+        f"Gemma 4 unit graphs: active ({summary}, max_tokens={max_tokens})",
+    )
 
 
 def flatten_kwargs(kwargs: dict) -> tuple[tuple, list[torch.Tensor]] | None:
@@ -473,13 +501,23 @@ def unit_fsdp_groups(layers: Sequence[nn.Module]) -> list[tuple[int, int]]:
     return groups
 
 
+def _non_fsdp_hook_detail(layer: nn.Module) -> str | None:
+    """Describe any forward/backward hook on ``layer`` outside Halo's ``_install_unit_hooks`` FSDP2 hooks."""
+    bad: list[str] = []
+    if layer._backward_hooks:
+        bad.append(f"backward={len(layer._backward_hooks)}")
+    if layer._backward_pre_hooks:
+        bad.append(f"backward_pre={len(layer._backward_pre_hooks)}")
+    for kind, hooks in (("forward_pre", layer._forward_pre_hooks), ("forward", layer._forward_hooks)):
+        for hook in hooks.values():
+            if not getattr(hook, "_halo_fsdp_unit_hook", False):
+                bad.append(f"{kind}:{getattr(hook, '__qualname__', type(hook).__name__)}")
+    return ", ".join(bad) if bad else None
+
+
 def has_only_fsdp_unit_hooks(layer: nn.Module) -> bool:
     """True when ``layer`` carries no forward/backward hooks other than Halo's ``_install_unit_hooks`` FSDP2 hooks."""
-    if layer._backward_hooks or layer._backward_pre_hooks:
-        return False
-    return all(getattr(h, "_halo_fsdp_unit_hook", False) for h in layer._forward_pre_hooks.values()) and all(
-        getattr(h, "_halo_fsdp_unit_hook", False) for h in layer._forward_hooks.values()
-    )
+    return _non_fsdp_hook_detail(layer) is None
 
 
 def unit_parameters(layers: Sequence[nn.Module]) -> tuple[nn.Parameter, ...]:
@@ -504,14 +542,15 @@ def unit_refusal(layers: Sequence[nn.Module], hidden_states: torch.Tensor, cache
     if len(layers) < 2:
         return "single-layer unit"
     n_tokens = hidden_states.shape[:-1].numel()
-    for layer in layers:
+    for idx, layer in enumerate(layers):
         reason = _refusal(layer, hidden_states, cache, kwargs)
         if reason is not None:
             return reason
-        if not has_only_fsdp_unit_hooks(layer):
-            return "a non-FSDP hook on a unit layer"
+        hook_detail = _non_fsdp_hook_detail(layer)
+        if hook_detail is not None:
+            return f"a non-FSDP hook on unit layer {idx} ({hook_detail})"
         if not whole_layer_graphable(layer, n_tokens):
-            return "a layer without sync-free EP2"
+            return f"unit layer {idx} without sync-free EP2"
     return None
 
 
@@ -558,11 +597,14 @@ def run_unit_segment(
     layers_t = tuple(layers)
     first = layers_t[0]
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        log_unit_declined("already capturing on current CUDA stream")
         return None, True
     if any(t is not None and not isinstance(t, torch.Tensor) for t in inputs):
+        log_unit_declined("non-tensor input to unit segment")
         return None, True
     state = _unit_state(first)
     if state.refused is not None or _unit_capture_failed is not None:
+        log_unit_declined(state.refused or _unit_capture_failed or "unit capture refused")
         return None, True
     key = _key(f"unit_{len(layers_t)}", inputs, key_extra)
     params = unit_parameters(layers_t)
@@ -572,7 +614,7 @@ def run_unit_segment(
         if identity != _identity(params):
             state.refused = "parameters moved between steps"
             state.graphed.clear()
-            _log_once("unit:moved", f"Gemma 4 unit graphs: {state.refused}; falling back to per-layer graphs")
+            _log_once_rank0("unit:moved", f"Gemma 4 unit graphs: {state.refused}; falling back to per-layer graphs")
             return None, True
         return graphed(*(t for t in inputs if t is not None)), False
     calls = state.calls.get(key, 0) + 1
@@ -596,6 +638,12 @@ def run_unit_segment(
     except Exception as error:  # noqa: BLE001 - any unit capture failure falls back cleanly to per-layer graphs
         phase = phases.started[-1] if phases.started else "warm-up"
         _unit_capture_failed = f"unit ({len(layers_t)} layers) {phase} capture failed: {type(error).__name__}: {error}"
+        stale = [str(w.message) for w in caught if "AccumulateGrad node's stream" in str(w.message)]
+        if stale:
+            _unit_capture_failed += (
+                "; an AccumulateGrad node made before the capture was alive (a loss or autograd graph kept from an "
+                "earlier step): drop it before the next forward"
+            )
         state.refused = _unit_capture_failed
         del segment, samples
         _release_failed_capture()
@@ -605,7 +653,7 @@ def run_unit_segment(
         )
         return None, True
     state.graphed[key] = (graphed, _identity(params))
-    _log_once(
+    _log_once_rank0(
         f"captured:unit_{len(layers_t)}",
         f"Gemma 4 unit graphs: capturing {len(layers_t)}-layer FSDP2 unit graph at {tuple(inputs[0].shape)}",
     )

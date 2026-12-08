@@ -1273,5 +1273,234 @@ def test_unit_graphs_respect_env_knob_and_refusals(monkeypatch):
     assert graphs.unit_refusal(pair, h_ok, None, {}) == "disabled"
 
 
+_REAL_FSDP2_UNIT_GRAPHS_MARKER = "REAL_FSDP2_UNIT_GRAPHS_FINDINGS:"
+_REAL_FSDP2_UNIT_GRAPHS_PROBE = f"""
+import logging
+import os
+import tempfile
+import torch
+import torch.distributed as dist
+from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
+from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+from transformers.models.gemma4 import modeling_gemma4 as gm
+
+from halo.distributed import fsdp as fsdp_mod
+from halo.models.families import gemma4 as gemma4_family
+from halo.models.families import gemma4_dense_graphs as graphs
+
+findings = []
+records = []
+
+class _CaptureHandler(logging.Handler):
+    def emit(self, record):
+        records.append(record.getMessage())
+
+log = logging.getLogger("halo.models.families.gemma4_dense_graphs")
+log.setLevel(logging.INFO)
+log.addHandler(_CaptureHandler())
+
+os.environ[graphs.DENSE_GRAPHS_ENV] = "1"
+os.environ[graphs.UNIT_GRAPHS_ENV] = "1"
+os.environ.pop("HALO_GEMMA4_FULL_STEP_GRAPH", None)
+# Keep real _can_use_fused_moe_chain and real unit_refusal completely unmocked; only skip CUDA-only RMSNorm/head bind.
+gemma4_family._FUSED_RMS_NORM_ENABLED = False
+gemma4_family._FUSED_HEAD_ENABLED = False
+
+# Exact trainer startup order: apply_gemma4_patches BEFORE model creation and BEFORE apply_fsdp2_per_layer.
+gemma4_family.apply_gemma4_patches()
+if gm.Gemma4TextModel.forward is gemma4_family.UPSTREAM_TEXT_MODEL_FORWARD:
+    findings.append("text_model_forward_not_patched")
+
+class _CudaLikeTensor(torch.Tensor):
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+unit_captured = []
+layer_captured = []
+def fake_capture(module, samples, **kwargs):
+    entry = (len(samples), len(list(module.parameters())))
+    if isinstance(module, graphs._UnitSegment):
+        unit_captured.append(entry)
+    else:
+        layer_captured.append(entry)
+    return module
+
+# Strip _CudaLikeTensor inside CPU-fallback kernel wrappers so CPU PyTorch fallbacks run instead of Triton GPU
+# kernels, while _text_model_forward, unit_refusal, and post-unshard _can_use_fused_moe_chain run 100% unmocked.
+def _strip_cuda_tag(obj):
+    return obj.as_subclass(torch.Tensor) if isinstance(obj, _CudaLikeTensor) else obj
+
+orig_tri = gemma4_family.fused_post_attn_add_tri_norm
+gemma4_family.fused_post_attn_add_tri_norm = lambda *a, **kw: orig_tri(*(_strip_cuda_tag(x) for x in a), **kw)
+orig_dual = gemma4_family.fused_post_ffn_dual_norm_residual
+gemma4_family.fused_post_ffn_dual_norm_residual = lambda *a, **kw: orig_dual(*(_strip_cuda_tag(x) for x in a), **kw)
+orig_router = gemma4_family.fused_gemma4_router_gate
+gemma4_family.fused_gemma4_router_gate = lambda *a, **kw: orig_router(*(_strip_cuda_tag(x) for x in a), **kw)
+
+orig_run_unit = gemma4_family.run_unit_segment
+def tag_run_unit(*args, **kwargs):
+    out, fell_back = orig_run_unit(*args, **kwargs)
+    if out is not None and isinstance(out, torch.Tensor):
+        out = out.as_subclass(_CudaLikeTensor)
+    return out, fell_back
+
+torch.cuda.make_graphed_callables = fake_capture
+graphs._side_stream_warmup = lambda seg, samples: None
+gemma4_family.run_unit_segment = tag_run_unit
+
+def build_model(seed):
+    torch.manual_seed(seed)
+    cfg = Gemma4Config(
+        text_config={{
+            "vocab_size": 64, "hidden_size": 32, "intermediate_size": 64, "moe_intermediate_size": 16,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 8, "global_head_dim": 8,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+            "sliding_window": 8, "enable_moe_block": True, "num_experts": 4, "top_k_experts": 2,
+            "hidden_size_per_layer_input": 0, "num_kv_shared_layers": 0, "rms_norm_eps": 1e-6,
+            "use_cache": True, "_attn_implementation": "eager",
+        }},
+        vision_config={{
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "patch_size": 16,
+        }},
+    )
+    m = Gemma4ForConditionalGeneration(cfg).float().train()
+    with torch.no_grad():
+        for name, param in m.named_parameters():
+            param.normal_(1.0, 0.05) if "norm" in name or "scale" in name else param.normal_(0.0, 0.02)
+    for layer in m.model.language_model.layers:
+        layer.experts._perf = torch.profiler.record_function
+        layer.experts.takes_sync_free_exchange = lambda num_tokens=None: num_tokens is None or num_tokens <= 4096
+    return m
+
+with tempfile.TemporaryDirectory() as tmp:
+    dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{{tmp}}/pg_full_g4")
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=False)
+        fsdp_mod.set_batch_tokens(1024)
+
+        ref_model = build_model(37)
+        unit_model = build_model(37)
+        for m in (ref_model, unit_model):
+            gemma4_family.apply_gemma4_model_policies(m, m.config)
+            fsdp_mod.apply_fsdp2_per_layer(m, mesh, policy, False, fsdp_mod.IdentityParamSet(), layers_per_unit=2)
+            _apply_liger_kernel_to_instance(
+                m, rope=False, cross_entropy=False, fused_linear_cross_entropy=False,
+                rms_norm=False, geglu=False, layer_norm=False,
+            )
+
+        lm = unit_model.model.language_model
+        if graphs.unit_fsdp_groups(list(lm.layers)) != [(0, 2), (2, 4)]:
+            findings.append(f"bad_groups:{{graphs.unit_fsdp_groups(list(lm.layers))}}")
+        if not all(graphs.has_only_fsdp_unit_hooks(layer) for layer in lm.layers):
+            findings.append("unexpected_non_fsdp_hook")
+        # Prove Gate A10 root cause: pre-unshard FSDP2 weights are DTensors, so _can_use_fused_moe_chain is False
+        # before first_pre_forward runs and MUST only be checked post-unshard inside layer[start].forward.
+        if not isinstance(lm.layers[0].post_attention_layernorm.weight, DTensor):
+            findings.append("expected_dtensor_pre_unshard")
+        if gemma4_family._can_use_fused_moe_chain(lm.layers[0], torch.zeros(1, 6, 32).as_subclass(_CudaLikeTensor)):
+            findings.append("fused_chain_unexpectedly_true_pre_unshard")
+
+        orig_embed = lm.embed_tokens.forward
+        lm.embed_tokens.forward = lambda x, _f=orig_embed: _f(x).as_subclass(_CudaLikeTensor)
+        # Also make ref_model run the same fused _segment_a path (unit graphs disabled) for bit-exact parity.
+        ref_lm = ref_model.model.language_model
+        ref_orig_embed = ref_lm.embed_tokens.forward
+        ref_lm.embed_tokens.forward = lambda x, _f=ref_orig_embed: _f(x).as_subclass(_CudaLikeTensor)
+        orig_run_seg = gemma4_family.run_segment
+        def tag_run_seg(*args, **kwargs):
+            out = orig_run_seg(*args, **kwargs)
+            if isinstance(out, torch.Tensor):
+                return out.as_subclass(_CudaLikeTensor)
+            return out
+        gemma4_family.run_segment = tag_run_seg
+
+        torch.manual_seed(101)
+        for step in range(graphs.WARMUP_CALLS + 2):
+            ids = torch.randint(0, 64, (1, 6))
+            labels = ids.clone()
+            ref_model.zero_grad(set_to_none=True)
+            unit_model.zero_grad(set_to_none=True)
+
+            os.environ[graphs.UNIT_GRAPHS_ENV] = "0"
+            ref_out = ref_model(input_ids=ids, labels=labels, use_cache=False)
+            ref_out.loss.backward()
+
+            os.environ[graphs.UNIT_GRAPHS_ENV] = "1"
+            unit_out = unit_model(input_ids=ids, labels=labels, use_cache=False)
+            unit_out.loss.backward()
+
+            if not torch.equal(unit_out.loss, ref_out.loss):
+                findings.append(f"loss_mismatch_step_{{step}}")
+            for (n_ref, p_ref), (n_u, p_u) in zip(ref_model.named_parameters(), unit_model.named_parameters(), strict=True):
+                if (p_ref.grad is None) != (p_u.grad is None):
+                    findings.append(f"grad_presence_mismatch_{{n_u}}")
+                elif p_ref.grad is not None and not torch.equal(p_u.grad.to_local(), p_ref.grad.to_local()):
+                    findings.append(f"grad_mismatch_{{n_u}}")
+
+            expected_unit_captures = 0 if step < graphs.WARMUP_CALLS else 2
+            expected_layer_captures = 0 if step < graphs.WARMUP_CALLS else 4
+            if len(unit_captured) != expected_unit_captures:
+                findings.append(f"unit_captures_step_{{step}}_got_{{len(unit_captured)}}_exp_{{expected_unit_captures}}")
+            if len(layer_captured) != expected_layer_captures:
+                findings.append(f"layer_captures_step_{{step}}_got_{{len(layer_captured)}}_exp_{{expected_layer_captures}}")
+
+        if graphs.captured_unit_graphs(unit_model) != 2:
+            findings.append(f"captured_unit_graphs_{{graphs.captured_unit_graphs(unit_model)}}")
+        if graphs.captured_segments(unit_model) != 2:
+            findings.append(f"captured_segments_unit_model_{{graphs.captured_segments(unit_model)}}")
+        if not any("Gemma 4 unit graphs: active (2 units x 2 layers, max_tokens=4096)" in m for m in records):
+            findings.append(f"missing_active_log:{{records}}")
+        if not any("Gemma 4 unit graphs: capturing 2-layer FSDP2 unit graph at (1, 6, 32)" in m for m in records):
+            findings.append(f"missing_capture_log:{{records}}")
+        if graphs.release_dense_graphs(unit_model) != 2:
+            findings.append("release_count_mismatch")
+
+        # Mandatory rank-0 decline logging across early-return gates (never silent).
+        records.clear()
+        graphs._logged.clear()
+        ids_small = torch.randint(0, 64, (1, 6))
+        unit_model(input_ids=ids_small)  # use_cache=True from text_config
+        os.environ[graphs.UNIT_GRAPHS_ENV] = "0"
+        unit_model(input_ids=ids_small, use_cache=False)
+        os.environ[graphs.UNIT_GRAPHS_ENV] = "1"
+        handle = lm.layers[1].register_forward_pre_hook(lambda m, a: None)
+        try:
+            unit_model(input_ids=ids_small, use_cache=False)
+        finally:
+            handle.remove()
+        lm.embed_tokens.forward = orig_embed  # non-CUDA input
+        unit_model(input_ids=ids_small, use_cache=False)
+
+        for expected in (
+            "Gemma 4 unit graphs: declined (use_cache=True)",
+            "Gemma 4 unit graphs: declined (HALO_GEMMA4_UNIT_GRAPHS=0)",
+            "Gemma 4 unit graphs: declined (a non-FSDP hook on unit layer 1",
+            "Gemma 4 unit graphs: declined (non-CUDA input)",
+        ):
+            if not any(expected in m for m in records):
+                findings.append(f"missing_decline_log:{{expected}}")
+    finally:
+        fsdp_mod.set_batch_tokens(None)
+        dist.destroy_process_group()
+
+print("{_REAL_FSDP2_UNIT_GRAPHS_MARKER}" + "|".join(findings))
+"""
+
+
+def test_real_fsdp2_full_gemma4_conditional_gen_unit_graphs_and_diagnostics():
+    """End-to-end Gate A10 regression test in a clean process: real Gemma4ForConditionalGeneration +
+    apply_gemma4_patches + apply_gemma4_model_policies + apply_fsdp2_per_layer (DTensor sharded weights & real
+    _install_unit_hooks) + Liger instance apply engages unit graphs WITHOUT mocking _can_use_fused_moe_chain or
+    unit_refusal, matches per-layer execution bit-for-bit, and logs rank-0 active + decline diagnostics."""
+    pytest.importorskip("peft")
+    assert probe_findings(_REAL_FSDP2_UNIT_GRAPHS_PROBE, _REAL_FSDP2_UNIT_GRAPHS_MARKER) == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

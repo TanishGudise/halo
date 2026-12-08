@@ -54,6 +54,8 @@ from halo.models.families.gemma4_dense_graphs import (
     flatten_kwargs,
     layer_refusal,
     log_eager,
+    log_unit_active,
+    log_unit_declined,
     run_segment,
     run_unit_segment,
     unflatten_kwargs,
@@ -301,7 +303,7 @@ def _can_overlap_mlp_v2(layer: nn.Module, x: torch.Tensor) -> bool:
     """Bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap on non-graphed large batches (``>= 4096`` tok, ``ep > 1``)."""
     if not (gemma4_mlp_overlap_v2_enabled() and x.is_cuda):
         return False
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return False
     if (
         getattr(layer, "gradient_checkpointing", False)
@@ -484,10 +486,58 @@ def _graphed_layer(layer, hidden_states, cos, sin, attention_mask, position_ids,
     return _segment_b(layer, mlp_out, experts_out, residual)
 
 
+def _fused_moe_chain_refusal(layer: nn.Module, hidden_states: torch.Tensor) -> str | None:
+    """Why ``_can_use_fused_moe_chain`` returned ``False`` for ``layer``, for rank-0 decline diagnostics."""
+    if not _FUSED_LAYER_ENABLED:
+        return "HALO_GEMMA4_FUSED_LAYER=0"
+    if not getattr(layer, "enable_moe_block", False):
+        return "enable_moe_block=False"
+    if not hidden_states.is_cuda:
+        return "non-CUDA hidden_states"
+    router = getattr(layer, "router", None)
+    if router is None:
+        return "missing router"
+    if _has_hooks(router):
+        return "hooks on router"
+    norm_names = (
+        "post_attention_layernorm",
+        "pre_feedforward_layernorm",
+        "pre_feedforward_layernorm_2",
+        "post_feedforward_layernorm_1",
+        "post_feedforward_layernorm_2",
+        "post_feedforward_layernorm",
+    )
+    for name in norm_names:
+        mod = getattr(layer, name)
+        if _plain_norm_weight(mod) is None:
+            w = getattr(mod, "weight", None)
+            return f"{name}.weight is {type(w).__name__} (hooks={_has_hooks(mod)})"
+    eps = getattr(layer.post_attention_layernorm, "eps", None)
+    if eps is None or any(getattr(getattr(layer, name), "eps", None) != eps for name in norm_names):
+        return "mismatched layernorm eps"
+    if getattr(router, "eps", None) != eps:
+        return "mismatched router eps"
+    for attr in ("scale", "per_expert_scale"):
+        val = getattr(router, attr, None)
+        if not _is_plain_tensor(val):
+            return f"router.{attr} is {type(val).__name__}"
+    return None
+
+
 class _UnitRunPlan:
     """Transient plan attached to a multi-layer FSDP2 unit's first layer during one unit-graph forward."""
 
-    __slots__ = ("fell_back", "kwarg_tensors", "layer_types", "layers", "spec", "type_tensors", "unique_types")
+    __slots__ = (
+        "active_unit_sizes",
+        "fell_back",
+        "kwarg_tensors",
+        "layer_types",
+        "layers",
+        "spec",
+        "start_idx",
+        "type_tensors",
+        "unique_types",
+    )
 
     def __init__(
         self,
@@ -497,6 +547,9 @@ class _UnitRunPlan:
         type_tensors: tuple[torch.Tensor | None, ...],
         spec: tuple,
         kwarg_tensors: tuple[torch.Tensor, ...],
+        *,
+        start_idx: int = 0,
+        active_unit_sizes: tuple[int, ...] = (),
     ) -> None:
         self.layers = layers
         self.layer_types = layer_types
@@ -504,6 +557,8 @@ class _UnitRunPlan:
         self.type_tensors = type_tensors
         self.spec = spec
         self.kwarg_tensors = kwarg_tensors
+        self.start_idx = start_idx
+        self.active_unit_sizes = active_unit_sizes
         self.fell_back = False
 
 
@@ -592,21 +647,33 @@ def _decoder_layer_forward(upstream):
             return hidden_states
         unit_plan = getattr(self, "_halo_unit_plan", None)
         if unit_plan is not None:
-            unit_inputs = (hidden_states, position_ids, *unit_plan.type_tensors, *unit_plan.kwarg_tensors)
-            out, fell_back = run_unit_segment(
-                unit_plan.layers,
-                functools.partial(
-                    _graphed_unit,
-                    layer_types=unit_plan.layer_types,
-                    unique_types=unit_plan.unique_types,
-                    spec=unit_plan.spec,
-                ),
-                unit_inputs,
-                key_extra=(unit_plan.layer_types, unit_plan.spec),
+            # FSDP2's first_pre_forward has now unsharded every layer in this unit from DTensor -> plain Parameter;
+            # validate the fused MoE chain here rather than before first_pre_forward.
+            bad_idx = next(
+                (i for i, ly in enumerate(unit_plan.layers) if not _can_use_fused_moe_chain(ly, hidden_states)),
+                None,
             )
-            if not fell_back:
-                return out
-            unit_plan.fell_back = True
+            if bad_idx is not None:
+                detail = _fused_moe_chain_refusal(unit_plan.layers[bad_idx], hidden_states) or "unavailable"
+                log_unit_declined(f"fused MoE chain on unit layer {unit_plan.start_idx + bad_idx}: {detail}")
+                unit_plan.fell_back = True
+            else:
+                unit_inputs = (hidden_states, position_ids, *unit_plan.type_tensors, *unit_plan.kwarg_tensors)
+                out, fell_back = run_unit_segment(
+                    unit_plan.layers,
+                    functools.partial(
+                        _graphed_unit,
+                        layer_types=unit_plan.layer_types,
+                        unique_types=unit_plan.unique_types,
+                        spec=unit_plan.spec,
+                    ),
+                    unit_inputs,
+                    key_extra=(unit_plan.layer_types, unit_plan.spec),
+                )
+                if not fell_back:
+                    log_unit_active(unit_plan.active_unit_sizes, max_tokens=DENSE_GRAPHS_MAX_TOKENS)
+                    return out
+                unit_plan.fell_back = True
 
         if not _can_use_fused_moe_chain(self, hidden_states):
             if dense_graphs_enabled() and hidden_states.is_cuda:
@@ -1298,6 +1365,43 @@ def _conditional_gen_forward(upstream):
     return forward
 
 
+def _text_model_unit_decline_reason(
+    model: nn.Module,
+    *,
+    input_ids,
+    inputs_embeds,
+    cache,
+    per_layer_inputs,
+    use_cache: bool | None,
+    kwargs: dict,
+) -> str | None:
+    """Explicit decline reason for every early-return gate in ``_text_model_forward`` (never silent)."""
+    if not unit_graphs_enabled():
+        return "HALO_GEMMA4_UNIT_GRAPHS=0"
+    if unit_capture_failed():
+        return "earlier unit capture failed"
+    if _MLP_OVERLAP_ENABLED or _MLP_OVERLAP_FWD_ENABLED:
+        return "MLP overlap enabled"
+    if cache is not None or kwargs.get("past_key_values") is not None:
+        return "KV cache passed"
+    effective_use_cache = getattr(model.config, "use_cache", False) if use_cache is None else use_cache
+    if effective_use_cache:
+        return "use_cache=True"
+    if getattr(model, "hidden_size_per_layer_input", 0) or per_layer_inputs is not None:
+        return "per_layer_inputs enabled"
+    if kwargs.get("output_hidden_states", getattr(model.config, "output_hidden_states", False)):
+        return "output_hidden_states=True"
+    if kwargs.get("output_attentions", getattr(model.config, "output_attentions", False)):
+        return "output_attentions=True"
+    if kwargs.get("output_router_logits", getattr(model.config, "output_router_logits", False)):
+        return "output_router_logits=True"
+    if kwargs.get("return_shared_kv_states"):
+        return "return_shared_kv_states=True"
+    if (input_ids is None) != (inputs_embeds is not None):
+        return "invalid input_ids/inputs_embeds combination"
+    return None
+
+
 def _text_model_forward(upstream):
     """Dispatches multi-layer FSDP2 decoder units (e.g. 3 x 10 layers at ``LPU=10``) as unit-level CUDA graphs
     when ``HALO_GEMMA4_DENSE_GRAPHS=1`` + ``HALO_GEMMA4_UNIT_GRAPHS=1`` + ``HALO_EP2_SYNC_FREE=1`` on ``<= 4096``-token
@@ -1316,23 +1420,7 @@ def _text_model_forward(upstream):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ):
-        effective_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
-        if (
-            not (self.training and torch.is_grad_enabled() and dense_graphs_enabled() and unit_graphs_enabled())
-            or unit_capture_failed()
-            or _MLP_OVERLAP_ENABLED
-            or _MLP_OVERLAP_FWD_ENABLED
-            or cache is not None
-            or effective_use_cache
-            or kwargs.get("past_key_values") is not None
-            or getattr(self, "hidden_size_per_layer_input", 0)
-            or per_layer_inputs is not None
-            or kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
-            or kwargs.get("output_attentions", getattr(self.config, "output_attentions", False))
-            or kwargs.get("output_router_logits", getattr(self.config, "output_router_logits", False))
-            or kwargs.get("return_shared_kv_states")
-            or (input_ids is None) != (inputs_embeds is not None)
-        ):
+        def _call_upstream():
             return upstream(
                 self,
                 input_ids=input_ids,
@@ -1346,29 +1434,43 @@ def _text_model_forward(upstream):
                 **kwargs,
             )
 
+        if not (self.training and torch.is_grad_enabled() and dense_graphs_enabled()):
+            return _call_upstream()
+
+        decline = _text_model_unit_decline_reason(
+            self,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            per_layer_inputs=per_layer_inputs,
+            use_cache=use_cache,
+            kwargs=kwargs,
+        )
+        if decline is not None:
+            log_unit_declined(decline)
+            return _call_upstream()
+
         ref_tensor = input_ids if input_ids is not None else inputs_embeds
         n_tokens = ref_tensor.shape[0] * ref_tensor.shape[1] if ref_tensor.ndim >= 2 else 0
         layers = list(self.layers[: self.config.num_hidden_layers])
         groups = unit_fsdp_groups(layers)
-        if (
-            not ref_tensor.is_cuda
-            or n_tokens <= 0
-            or n_tokens > DENSE_GRAPHS_MAX_TOKENS
-            or full_step_graph_active_for_tokens(n_tokens)
-            or not any(end - start >= 2 for start, end in groups)
-        ):
-            return upstream(
-                self,
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                inputs_embeds=inputs_embeds,
-                per_layer_inputs=per_layer_inputs,
-                use_cache=use_cache,
-                logits_to_keep=logits_to_keep,
-                **kwargs,
-            )
+        multi_sizes = tuple(end - start for start, end in groups if end - start >= 2)
+        if not ref_tensor.is_cuda:
+            log_unit_declined("non-CUDA input")
+            return _call_upstream()
+        if n_tokens <= 0:
+            log_unit_declined("empty token batch")
+            return _call_upstream()
+        if n_tokens > DENSE_GRAPHS_MAX_TOKENS:
+            log_unit_declined(f"tokens={n_tokens} > max_tokens={DENSE_GRAPHS_MAX_TOKENS}")
+            return _call_upstream()
+        if full_step_graph_active_for_tokens(n_tokens):
+            log_unit_declined("full-step graph active")
+            return _call_upstream()
+        if not multi_sizes:
+            max_unit = max((end - start for start, end in groups), default=0)
+            log_unit_declined(f"no multi-layer FSDP2 units (groups={len(groups)}, max_unit={max_unit})")
+            return _call_upstream()
 
         if input_ids is not None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1417,14 +1519,21 @@ def _text_model_forward(upstream):
 
         for start, end in groups:
             unit_layers = tuple(layers[start:end])
-            unit_ok = (
-                flattened is not None
-                and end - start >= 2
-                and not (start < first_kv_shared < end)
-                and all(_can_use_fused_moe_chain(layer, hidden_states) for layer in unit_layers)
-                and unit_refusal(unit_layers, hidden_states, None, kwargs) is None
-            )
-            if not unit_ok:
+            unit_decline: str | None = None
+            if end - start < 2:
+                unit_decline = "single-layer tail unit"
+            elif flattened is None:
+                unit_decline = f"ungraphable kwargs ({sorted(kwargs)})"
+            elif start < first_kv_shared < end:
+                unit_decline = f"unit [{start}:{end}) spans first_kv_shared={first_kv_shared}"
+            else:
+                # Note: do NOT call _can_use_fused_moe_chain here; FSDP2 params are still sharded DTensors until
+                # first_pre_forward unshards the unit inside _run_eager_layer(start, ...).
+                unit_decline = unit_refusal(unit_layers, hidden_states, None, kwargs)
+
+            if unit_decline is not None:
+                if end - start >= 2:
+                    log_unit_declined(unit_decline)
                 for i in range(start, end):
                     if i == first_kv_shared:
                         hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
@@ -1469,13 +1578,16 @@ def _text_model_forward(upstream):
                         _cast_unit_tensor_preserve_tags(mask, cast_dtype),
                     )
                 )
+            cast_kwarg_tensors = tuple(_cast_unit_tensor_preserve_tags(t, cast_dtype) for t in kwarg_tensors)
             plan = _UnitRunPlan(
                 layers=unit_layers,
                 layer_types=unit_layer_types,
                 unique_types=unique_types,
                 type_tensors=tuple(type_tensors),
                 spec=spec,
-                kwarg_tensors=tuple(kwarg_tensors),
+                kwarg_tensors=cast_kwarg_tensors,
+                start_idx=start,
+                active_unit_sizes=multi_sizes,
             )
             first_layer, last_layer = unit_layers[0], unit_layers[-1]
             object.__setattr__(first_layer, "_halo_unit_plan", plan)
