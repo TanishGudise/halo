@@ -65,6 +65,10 @@ _SAC_GIB_PER_1K_TOK_PER_CALL = 0.055
 # What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
 # ``kept_attention_gib_per_1k_tok`` (pessimistic until a call measures it, then the measurement plus 15%).
 _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL = KEEP_FIRST_GIB_PER_1K_TOK
+# More headroom for a plan that keeps attention, in proportion to the calls it checkpoints: 4 GiB when every call is,
+# so 4096x5, 1024x16 and 8192x2 plan their peak under 120 GiB on the H200. Kept attention on every checkpointed call
+# with the selective calls on top is the newest part of the model, with one gate behind its price.
+_KEEP_ATTENTION_RESERVE_GIB = 4.0
 # The fused head's chunk of logits and the step's other fixed scratch.
 _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
@@ -662,7 +666,9 @@ def _select_gc_plan(
     first: its recompute's dearest kernel (6 of ~14 ms a call at 4096x5 on the H200). When the budget cannot keep every
     call's, it keeps as many as it can, full-attention calls first, and buys nothing else. Otherwise every checkpointed
     call keeps its attention and what is left moves calls to selective, then lifts calls to uncheckpointed (an
-    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference).
+    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference). A plan that keeps
+    attention is then made again on a budget :data:`_KEEP_ATTENTION_RESERVE_GIB` smaller, in proportion to the calls it
+    checkpoints.
     """
     total_calls = len(is_full_flags)
     if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
@@ -673,82 +679,36 @@ def _select_gc_plan(
     sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
     keep_call_gib = max(0.0, keep_gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
 
+    def plan_within(budget_gib: float) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+        call_gib, selective_gib = per_call_gib, sac_call_gib
+        if keep_attention:
+            kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(budget_gib // keep_call_gib))
+            if kept < total_calls:
+                return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
+            budget_gib -= total_calls * keep_call_gib
+            call_gib = max(1e-9, call_gib - keep_call_gib)
+            selective_gib = min(selective_gib, call_gib)
+
+        if not sac:
+            uncheckpointed, selective = min(total_calls, int(budget_gib // call_gib)), 0
+        elif budget_gib < total_calls * selective_gib:
+            uncheckpointed, selective = 0, int(budget_gib // selective_gib)
+        else:
+            lift_gib = call_gib - selective_gib
+            lifted = total_calls if lift_gib <= 0 else int((budget_gib - total_calls * selective_gib) // lift_gib)
+            uncheckpointed = min(total_calls, lifted)
+            selective = total_calls - uncheckpointed
+
+        skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
+        kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
+        return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
+
+    plan = plan_within(avail_gib)
     if keep_attention:
-        kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(avail_gib // keep_call_gib))
-        if kept < total_calls:
-            return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
-        avail_gib -= total_calls * keep_call_gib
-        per_call_gib = max(1e-9, per_call_gib - keep_call_gib)
-        sac_call_gib = min(sac_call_gib, per_call_gib)
-
-    if not sac:
-        uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0
-    elif avail_gib < total_calls * sac_call_gib:
-        uncheckpointed, selective = 0, int(avail_gib // sac_call_gib)
-    else:
-        lift_gib = per_call_gib - sac_call_gib
-        lifted = total_calls if lift_gib <= 0 else int((avail_gib - total_calls * sac_call_gib) // lift_gib)
-        uncheckpointed = min(total_calls, lifted)
-        selective = total_calls - uncheckpointed
-
-    skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
-    kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
-    return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
-
-
-def _pick_by_priority(is_full_flags: tuple[bool, ...], count: int, taken: frozenset[int]) -> frozenset[int]:
-    """``count`` call ordinals outside ``taken``: full-attention calls first (the dearest to recompute), then evenly
-    spaced sliding calls."""
-    full_indices = [i for i, is_full in enumerate(is_full_flags) if is_full and i not in taken]
-    sliding_indices = [i for i, is_full in enumerate(is_full_flags) if not is_full and i not in taken]
-    count = min(count, len(full_indices) + len(sliding_indices))
-    if count <= 0:
-        return frozenset()
-    chosen = _pick_evenly_spaced(full_indices, min(count, len(full_indices)))
-    remaining = count - len(chosen)
-    if remaining > 0:
-        chosen.extend(_pick_evenly_spaced(sliding_indices, remaining))
-    return frozenset(chosen)
-
-
-def _select_gc_tiers(
-    is_full_flags: tuple[bool, ...],
-    n_tokens: int,
-    total_mem_bytes: int,
-    alloc_bytes: int,
-    *,
-    safety_gib: float = _DEFAULT_GC_SAFETY_GIB,
-    sac: bool = True,
-    gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
-    sac_gib_per_1k_tok_per_call: float = _SAC_GIB_PER_1K_TOK_PER_CALL,
-) -> tuple[frozenset[int], frozenset[int]]:
-    """``(uncheckpointed, selective)`` call ordinals; every other call is fully checkpointed.
-
-    The budget is what the step leaves free with every call checkpointed (:func:`_checkpointed_step_gib`) less
-    ``safety_gib``. A selective call skips most of a call's recompute for a fraction of an uncheckpointed call's
-    memory, so it buys more recompute per GiB: the budget first moves calls to selective, and only once every call is
-    selective does what is left lift calls to uncheckpointed, each at the difference of the two rates.
-    """
-    total_calls = len(is_full_flags)
-    if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
-        return frozenset(), frozenset()
-    total_gib = total_mem_bytes / float(1 << 30)
-    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
-    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
-    sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
-
-    if not sac:
-        uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0
-    elif avail_gib < total_calls * sac_call_gib:
-        uncheckpointed, selective = 0, int(avail_gib // sac_call_gib)
-    else:
-        lift_gib = per_call_gib - sac_call_gib
-        lifted = total_calls if lift_gib <= 0 else int((avail_gib - total_calls * sac_call_gib) // lift_gib)
-        uncheckpointed = min(total_calls, lifted)
-        selective = total_calls - uncheckpointed
-
-    skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
-    return skip, _pick_by_priority(is_full_flags, selective, skip)
+        reserve_gib = _KEEP_ATTENTION_RESERVE_GIB * (total_calls - len(plan[0])) / total_calls
+        if reserve_gib > 0:
+            plan = plan_within(max(0.0, avail_gib - reserve_gib))
+    return plan
 
 
 def _is_first_training_forward(text_model: nn.Module) -> bool:

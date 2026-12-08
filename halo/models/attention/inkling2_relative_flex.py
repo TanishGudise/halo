@@ -6,9 +6,11 @@ forward. A KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import logging
 import threading
+import weakref
 from typing import NamedTuple
 
 import torch
@@ -39,20 +41,41 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Hopper's (SM 9.0, the H200): the dK/dV kernel's key tile and the dQ kernel's query tile doubled to 128, each kernel's
+# reduction tile (BLOCK_M1 over queries, BLOCK_N2 over keys) left at 32, so every gradient sums in the same order and
+# comes out bit for bit the same. On the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the forward and backward took
+# 16.97 ms where the shipped tiles took 20.59 on a sliding layer (-17.6%) and 31.24 for 38.90 on a full one (-19.7%),
+# every output and gradient equal.
+_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32}
 KERNEL_OPTIONS_ENV = "HALO_INKLING2_FLEX_KERNEL_OPTIONS"
 
 
-def kernel_options(dtype: torch.dtype) -> dict[str, int] | None:
-    """The 16-bit kernels' options: :data:`_KERNEL_OPTIONS`, each overridden by ``HALO_INKLING2_FLEX_KERNEL_OPTIONS``
-    (``NAME=int`` pairs, comma-separated: FlexAttention's tile and launch options, such as ``BLOCK_M1`` or
-    ``num_warps``), so a tile sweep on the GPU (``scripts/profiling/inkling2_flex_tiles_bench.py``) can run a launch
-    without a code change. A tile changes only the order of the kernel's fp32 sums. fp32 inputs keep the defaults."""
+@functools.cache
+def _device_capability(index: int) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(index)
+
+
+def _shipped_kernel_options(device: torch.device | None) -> dict[str, int]:
+    if device is not None and device.type == "cuda":
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        if _device_capability(index) == (9, 0):
+            return _HOPPER_KERNEL_OPTIONS
+    return _KERNEL_OPTIONS
+
+
+def kernel_options(dtype: torch.dtype, device: torch.device | None = None) -> dict[str, int] | None:
+    """The 16-bit kernels' options on ``device``: :data:`_HOPPER_KERNEL_OPTIONS` on an SM 9.0 GPU, else
+    :data:`_KERNEL_OPTIONS`, each entry overridden by ``HALO_INKLING2_FLEX_KERNEL_OPTIONS`` (``NAME=int`` pairs,
+    comma-separated: FlexAttention's tile and launch options, such as ``BLOCK_M1`` or ``num_warps``), so a tile sweep on
+    the GPU (``scripts/profiling/inkling2_flex_tiles_bench.py``) can run a launch without a code change. A tile changes
+    only the order of the kernel's fp32 sums. fp32 inputs keep the defaults."""
     if dtype == torch.float32:
         return None
+    shipped = _shipped_kernel_options(device)
     spec = env_str(KERNEL_OPTIONS_ENV)
     if not spec:
-        return _KERNEL_OPTIONS
-    options = dict(_KERNEL_OPTIONS)
+        return shipped
+    options = dict(shipped)
     for pair in spec.split(","):
         name, sep, value = pair.strip().partition("=")
         if not sep or not name.strip() or not value.strip().lstrip("-").isdigit():
@@ -196,17 +219,29 @@ def _is_logits_copy(tensor: torch.Tensor, position_bias: torch.Tensor, head_dim:
 
 def _keep_saved_tensors(position_bias: torch.Tensor, keep: AttentionKeep, head_dim: int):
     """Saved-tensor hooks that keep the kernel's saved tensors outright, inside the checkpoint that would drop them,
-    the relative logits as their factors when :func:`relative_logits` made them, and count what they keep."""
+    the relative logits as their factors when :func:`relative_logits` made them, and count what they keep.
+
+    Autograd holds a saved tensor's pack hook for as long as it holds the tensor, so everything the hook's closure
+    reaches lives until the backward frees that saved tensor. The closure reaches the logits only through a weak
+    reference. At a605ee19 it held them outright: every kept call pinned its ``[batch, heads, q_len, rel_extent]``
+    logits through the rest of the forward, 48 KiB a token a call at Mini's 24 heads and extent 1,024 that the count
+    never saw. With all 48 calls kept, 4096x5, 1024x16 and 8192x2 needed about 64 KiB a token a call where the plan
+    priced 18.6, and ran out of memory in step 3's forward on the H200 (HF job 6b1770ce)."""
     factors = getattr(position_bias, _REL_FACTORS_ATTR, None)
     storage = position_bias.untyped_storage().data_ptr()
+    dtype = position_bias.dtype
+    bias_ref = weakref.ref(position_bias)
 
     def pack(tensor: torch.Tensor):
-        same = factors is not None and tensor.dtype == position_bias.dtype
-        if same and (
-            tensor.untyped_storage().data_ptr() == storage or _is_logits_copy(tensor, position_bias, head_dim)
-        ):
-            keep.rebuilt += 1
-            return _RebuiltLogits(factors, tensor)
+        if factors is not None and tensor.dtype == dtype:
+            bias = bias_ref()
+            if tensor.untyped_storage().data_ptr() == storage or (
+                bias is not None and _is_logits_copy(tensor, bias, head_dim)
+            ):
+                keep.rebuilt += 1
+                # What stays of the logits: their relative states (the projection is a parameter, held anyway).
+                keep.count(factors[0])
+                return _RebuiltLogits(factors, tensor)
         keep.count(tensor)
         return tensor
 
@@ -438,7 +473,7 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=kernel_options(query.dtype),
+                kernel_options=kernel_options(query.dtype, query.device),
             )
             outputs.append(out)
             normalizers.append(aux.lse)

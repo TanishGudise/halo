@@ -149,7 +149,7 @@ def test_p3_fused_message_gate_kernels_and_module_parity(dtype: torch.dtype):
     norm = loop_modeling.Inkling2LoopUnweightedRMSNorm(eps=eps)
     cat_ref = torch.cat([norm(h_ref.float()), norm(m_ref.float())], dim=-1).to(dtype)
     cat_opt = fused_dual_rms_norm_cat(h_opt, m_opt, eps, dtype)
-    d_cat = torch.randn_like(cat_ref)
+    d_cat = torch.randn(cat_ref.shape, generator=gen, dtype=cat_ref.dtype)
     cat_ref.backward(d_cat)
     cat_opt.backward(d_cat)
 
@@ -188,8 +188,14 @@ def test_p3_fused_message_gate_kernels_and_module_parity(dtype: torch.dtype):
     gate.forget_gate_proj.float()
     gate.message_gate_proj.float()
     with torch.no_grad():
-        gate.forget_gate_proj.weight.copy_(torch.randn_like(gate.forget_gate_proj.weight) * 0.2)
-        gate.message_gate_proj.weight.copy_(torch.randn_like(gate.message_gate_proj.weight) * 0.2)
+        gate.forget_gate_proj.weight.copy_(
+            torch.randn(gate.forget_gate_proj.weight.shape, generator=gen, dtype=gate.forget_gate_proj.weight.dtype)
+            * 0.2
+        )
+        gate.message_gate_proj.weight.copy_(
+            torch.randn(gate.message_gate_proj.weight.shape, generator=gen, dtype=gate.message_gate_proj.weight.dtype)
+            * 0.2
+        )
 
     h3_ref = torch.randn(bsz, seq, dim, generator=gen, dtype=dtype).requires_grad_(True)
     m3_ref = torch.randn(bsz, seq, dim, generator=gen, dtype=dtype).requires_grad_(True)

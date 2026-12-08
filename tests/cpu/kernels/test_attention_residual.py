@@ -298,3 +298,7 @@ def test_every_stack_padding_compiles_to_sm90_ptx_without_spills(stack_pad):
             ptx = triton.compile(source, target=GPUTarget("cuda", 90, 32), options={"num_warps": 4}).asm["ptx"]
             assert ".visible .entry" in ptx, (name, stack_pad, query_pad)
             assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} spilled at stack {stack_pad}, queries {query_pad}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

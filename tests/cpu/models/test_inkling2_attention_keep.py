@@ -7,6 +7,9 @@ checkpointing bit for bit. FlexAttention runs on Dynamo's eager backend, which a
 from __future__ import annotations
 
 import contextlib
+import gc
+import json
+import weakref
 from unittest import mock
 
 import pytest
@@ -17,8 +20,10 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex, relative_logits
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families import inkling2_sac as sac
 from halo.models.families import inkling2_wave1 as wave1
+from halo.models.families import inkling2_wave2
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.flex_sliding import no_device_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
@@ -136,7 +141,7 @@ def test_kept_attention_equals_no_checkpointing_and_skips_the_recompute_kernel(m
 
     monkeypatch.setattr(kernel._RebuiltLogits, "rebuild", counting_rebuild)
     noted = []
-    monkeypatch.setattr(sac, "_note_kept_attention", noted.append)
+    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None: noted.append(keep))
     model = _make_lora_model(dtype)
     vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
     input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(23))
@@ -155,15 +160,18 @@ def test_kept_attention_equals_no_checkpointing_and_skips_the_recompute_kernel(m
         # Every call's kernel kept its relative logits as their factors and rebuilt them for its backward.
         assert len(rebuilt) >= total, (mode, len(rebuilt))
         assert torch.equal(loss, loss_none), mode
-        # What each call kept, as the plan will price it: query, key, value, output and normalizer, and the block
-        # mask's small index tensors (a few bytes a token), not the relative logits.
+        # What each call kept, as the plan will price it: query, key, value, output and normalizer, the relative
+        # states the logits are rebuilt from, and the block mask's small index tensors (a few bytes a token), not the
+        # relative logits.
         heads, kv_heads = (
             TINY_INKLING2_LOOP_TEXT["num_attention_heads"],
             TINY_INKLING2_LOOP_TEXT["num_key_value_heads"],
         )
         head_dim = TINY_INKLING2_LOOP_TEXT["head_dim"]
         size = torch.empty((), dtype=dtype).element_size()
-        expected = (2 * heads + 2 * kv_heads) * head_dim * size + 4 * heads
+        expected = (
+            (2 * heads + 2 * kv_heads) * head_dim * size + 4 * heads + heads * TINY_INKLING2_LOOP_TEXT["d_rel"] * size
+        )
         assert len(noted) == total and all(k.rebuilt >= 1 for k in noted)
         assert all(expected <= k.kept_bytes / k.tokens <= expected * 1.05 for k in noted), [
             k.kept_bytes / k.tokens for k in noted
@@ -220,11 +228,95 @@ def test_flex_kernel_options_take_overrides_from_the_environment(monkeypatch):
     assert kernel.kernel_options(torch.float32) is None
     monkeypatch.delenv(kernel.KERNEL_OPTIONS_ENV, raising=False)
     assert kernel.kernel_options(torch.bfloat16) == kernel._KERNEL_OPTIONS
+    assert kernel.kernel_options(torch.bfloat16, torch.device("cpu")) == kernel._KERNEL_OPTIONS
     monkeypatch.setenv(kernel.KERNEL_OPTIONS_ENV, "BLOCK_M1=64, num_warps=8")
     assert kernel.kernel_options(torch.bfloat16) == {**kernel._KERNEL_OPTIONS, "BLOCK_M1": 64, "num_warps": 8}
     monkeypatch.setenv(kernel.KERNEL_OPTIONS_ENV, "BLOCK_M1")
     with pytest.raises(ValueError, match="NAME=int"):
         kernel.kernel_options(torch.bfloat16)
+
+
+@pytest.mark.parametrize(("capability", "shipped"), [((9, 0), "_HOPPER_KERNEL_OPTIONS"), ((10, 0), "_KERNEL_OPTIONS")])
+def test_hopper_takes_the_bit_exact_wider_tiles_by_default(monkeypatch, capability, shipped):
+    """On SM 9.0 the dK/dV key tile and the dQ query tile are 128 and each kernel's reduction tile stays 32, so the
+    gradients sum in the shipped order (bit-exact on the H200, HF job 6b1770ce); other GPUs keep the shipped tiles,
+    which fit SM100's shared memory. The environment still overrides either."""
+    monkeypatch.setattr(kernel, "_device_capability", lambda index: capability)
+    monkeypatch.delenv(kernel.KERNEL_OPTIONS_ENV, raising=False)
+    cuda = torch.device("cuda", 0)
+    expected = getattr(kernel, shipped)
+    assert kernel.kernel_options(torch.bfloat16, cuda) == expected
+    assert kernel.kernel_options(torch.float32, cuda) is None
+    hopper = kernel._HOPPER_KERNEL_OPTIONS
+    assert (hopper["BLOCK_M1"], hopper["BLOCK_N2"]) == (
+        kernel._KERNEL_OPTIONS["BLOCK_M1"],
+        kernel._KERNEL_OPTIONS["BLOCK_N2"],
+    )
+    monkeypatch.setenv(kernel.KERNEL_OPTIONS_ENV, "BLOCK_N1=64")
+    assert kernel.kernel_options(torch.bfloat16, cuda) == {**expected, "BLOCK_N1": 64}
+
+
+def _live_bytes_after(fn, trace_path) -> int:
+    """Bytes the CPU allocator holds after ``fn`` beyond what it held before: everything still alive, whoever holds
+    it (an autograd node's saved tensor, a hook's closure, a Python reference)."""
+    from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
+
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+        result = fn()
+        gc.collect()
+    prof.export_chrome_trace(str(trace_path))
+    events = json.loads(trace_path.read_text())["traceEvents"]
+    memory = [e["args"] for e in events if e.get("name") == "[memory]"]
+    return result, memory[-1]["Total Allocated"] - (memory[0]["Total Allocated"] - memory[0]["Bytes"])
+
+
+def test_kept_attention_holds_what_it_counts_and_no_relative_logits(monkeypatch, tmp_path):
+    """The forward's whole footprint, by the allocator: a kept call holds what its hooks count, within 2%, beyond what
+    the same step holds under full checkpointing, and no call's relative logits outlive the forward. At a605ee19 the
+    pack hook's closure held the logits (autograd keeps a saved tensor's pack hook alive with it), 48 KiB a token a call
+    at Mini's dims the count missed: on the H200 (HF job 6b1770ce) 4096x5, 1024x16 and 8192x2 ran out of memory in the
+    forward of the first step that kept all 48 calls."""
+    logits: list = []
+    build = kernel.relative_logits
+
+    def tracked(states, proj):
+        out = build(states, proj)
+        logits.append(weakref.ref(out))
+        return out
+
+    for module in (kernel, inkling2_family, inkling2_wave2):
+        if hasattr(module, "relative_logits"):
+            monkeypatch.setattr(module, "relative_logits", tracked)
+    counted: list = []
+    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None: counted.append(keep.kept_bytes))
+    model = _make_lora_model(torch.float32)
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(1))
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    def step(keep_attention: bool):
+        calls: list = []
+        with _flex_on_cpu(calls):
+            for _ in range(2):  # the first step warms every cache the second would otherwise count
+                model.zero_grad(set_to_none=True)
+                gc.collect()
+                logits.clear()
+                counted.clear()
+                with _plan(model, selective=False, keep_attention=keep_attention):
+                    loss, held = _live_bytes_after(
+                        lambda: model(input_ids=input_ids, labels=input_ids, use_cache=False).loss,
+                        tmp_path / "trace.json",
+                    )
+                    alive = sum(ref() is not None for ref in logits)
+                    loss.backward()
+        assert logits
+        return held, alive, sum(counted), len(counted)
+
+    held_full, alive_full, _, _ = step(keep_attention=False)
+    held_keep, alive_keep, count, kept_calls = step(keep_attention=True)
+    assert kept_calls and alive_full == alive_keep == 0
+    extra = held_keep - held_full
+    assert count * 0.9 <= extra <= count * 1.02, (extra, count)
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +334,9 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
 
 
 # (uncheckpointed, selective, attention kept) per token count of the row's nine points on the measured H200: at the
-# price kept attention has before any call measures it, and at the two it could measure (logits kept whole, 65 KiB a
-# token a call, as bd493915's OOMs imply; logits rebuilt from factors, 17.2 KiB, as on CPU), each plus 15%.
+# price kept attention has before any call measures it, and at two it could measure (logits pinned whole, 65 KiB a
+# token a call, as a605ee19 held; logits rebuilt from factors, 17.2 KiB, as on CPU and the H200's 16.2 plus the
+# states), each plus 15%.
 _FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
 _WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
 _REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
@@ -252,25 +345,25 @@ _H200_PLANS = {
         1024: (48, 0, 0),
         2048: (48, 0, 0),
         4096: (47, 1, 1),
-        8192: (0, 27, 48),
-        16384: (0, 0, 22),
-        20480: (0, 0, 14),
+        8192: (0, 18, 48),
+        16384: (0, 0, 20),
+        20480: (0, 0, 13),
     },
     _WHOLE: {
         1024: (48, 0, 0),
         2048: (48, 0, 0),
         4096: (47, 1, 1),
-        8192: (5, 43, 43),
-        16384: (0, 0, 36),
-        20480: (0, 0, 24),
+        8192: (3, 45, 45),
+        16384: (0, 0, 33),
+        20480: (0, 0, 21),
     },
     _REBUILT: {
         1024: (48, 0, 0),
         2048: (48, 0, 0),
         4096: (47, 1, 1),
-        8192: (13, 35, 35),
-        16384: (0, 32, 48),
-        20480: (0, 15, 48),
+        8192: (12, 36, 36),
+        16384: (0, 27, 48),
+        20480: (0, 11, 48),
     },
 }
 # bd493915's failures (HF job 6b175f36): (selective, kept) and the GiB the card held when it ran out, at least what the
@@ -291,8 +384,9 @@ def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, kept: int, 
 @pytest.mark.parametrize("n_tokens", [1024, 2048, 4096, 8192, 16384, 20480])
 def test_gc_plan_h200_points_stay_under_124_gib(n_tokens, keep_price):
     """Every point, 4096x5, the 16k-token points (1024x16, 2048x8, 8192x2, 16384x1) and 8192x1 among them, plans under
-    124 GiB predicted at each price, keeps every checkpointed call's attention or as many as fit, full-attention calls
-    first, and keeps 4096x1 at least as uncheckpointed as bd493915's 44 calls (117.5 GiB)."""
+    124 GiB predicted at each price, and under 120 when it checkpoints every call (the kept-attention reserve), keeps
+    every checkpointed call's attention or as many as fit, full-attention calls first, and keeps 4096x1 at least as
+    uncheckpointed as bd493915's 44 calls (117.5 GiB)."""
     schedule = _mini_48_call_schedule()
     safety = wave1._DEFAULT_GC_SAFETY_GIB
     skip, selective, kept = wave1._select_gc_plan(
@@ -301,7 +395,10 @@ def test_gc_plan_h200_points_stay_under_124_gib(n_tokens, keep_price):
     assert (len(skip), len(selective), len(kept)) == _H200_PLANS[keep_price][n_tokens]
     assert not skip & selective and not skip & kept
     peak = _predicted_peak_gib(n_tokens, len(skip), len(selective), len(kept), keep_price)
-    assert peak <= _H200_TOTAL / _GIB - safety < 124.0, peak
+    reserve = wave1._KEEP_ATTENTION_RESERVE_GIB * (48 - len(skip)) / 48
+    assert peak <= _H200_TOTAL / _GIB - safety - reserve < 124.0, peak
+    if not skip:
+        assert peak <= 120.0, peak
     full = {i for i, is_full in enumerate(schedule) if is_full}
     if 0 < len(kept) < 48 - len(skip):
         assert full <= kept or kept <= full
@@ -333,6 +430,49 @@ def test_kept_attention_is_priced_by_what_a_call_measured(monkeypatch):
     keep.kept_bytes = 10 * 100  # a smaller measurement leaves the price at the largest
     sac._note_kept_attention(keep)
     assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(17_612 * 1024 / _GIB * 1.15)
+
+
+# a605ee19's failures (HF job 6b1770ce): (selective, kept) of the step that ran out of memory in its forward, from 49.3
+# GiB allocated, at the 16.2 KiB a token a call its hooks counted.
+_A605EE19_OOMS = {20480: (16, 48), 16384: (33, 48)}
+
+
+def test_the_pinned_logits_account_for_a605ee19s_failures():
+    """Priced at what its hooks counted, each failed step fit the card; with the 48 KiB of logits each kept call
+    pinned on top, it needed more than the card's 139.8 GiB. Without the pin, the step it now plans is under 120."""
+    counted = 16.2 * 1024 * 1024 / _GIB
+    pinned = counted + 48 * 1024 * 1024 / _GIB
+    for n_tokens, (selective, kept) in _A605EE19_OOMS.items():
+        assert _predicted_peak_gib(n_tokens, 0, selective, kept, counted * 1.15) <= 124.0
+        assert _predicted_peak_gib(n_tokens, 0, selective, kept, pinned) > 139.8
+        skip, now_selective, now_kept = wave1._select_gc_plan(
+            _mini_48_call_schedule(),
+            n_tokens,
+            _H200_TOTAL,
+            _H200_PLAN_ALLOC,
+            keep_gib_per_1k_tok_per_call=counted * 1.15,
+        )
+        assert not skip and len(now_kept) == 48
+        assert _predicted_peak_gib(n_tokens, 0, len(now_selective), 48, counted * 1.15) <= 120.0
+
+
+def test_kept_attention_is_priced_by_what_the_allocator_still_holds_when_more(monkeypatch):
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    keep = kernel.AttentionKeep()
+    keep.kept_bytes, keep.tokens = 16_000 * 100, 100
+    sac._note_kept_attention(keep, held_bytes=64_000 * 100)
+    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(64_000 * 1024 / _GIB * 1.15)
+    # An allocator count below the hooks' (the call freed something older) leaves the hooks' count in charge.
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    sac._note_kept_attention(keep, held_bytes=-5)
+    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(16_000 * 1024 / _GIB * 1.15)
+
+
+def test_new_storage_bytes_skips_the_inputs_storage():
+    hidden = torch.zeros(4, 8)
+    out = torch.zeros(4, 8)
+    assert sac._new_storage_bytes((out, hidden[1:]), (hidden,)) == out.untyped_storage().nbytes()
+    assert sac._new_storage_bytes(out.view(-1), (hidden,)) == out.untyped_storage().nbytes()
 
 
 def test_a_card_without_room_for_kept_attention_keeps_none():
