@@ -17,6 +17,7 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex, relative_logits
+from halo.models.families import inkling2_sac as sac
 from halo.models.families import inkling2_wave1 as wave1
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.flex_sliding import no_device_check
@@ -83,7 +84,7 @@ def _make_lora_model(dtype: torch.dtype) -> torch.nn.Module:
 
 
 @contextlib.contextmanager
-def _plan(model: torch.nn.Module, *, selective: bool, keep_attention: bool):
+def _plan(model: torch.nn.Module, *, selective: bool, keep_attention: bool, keep_calls=None):
     """Publish a step plan for one forward, as ``_build_step_plan`` does on CUDA; it builds none on CPU."""
     text_model = model.base_model.model.model
     total = len(wave1._build_call_schedule(text_model))
@@ -96,7 +97,7 @@ def _plan(model: torch.nn.Module, *, selective: bool, keep_attention: bool):
         graph_state=None,
         seq_len=0,
         sac_calls=frozenset(range(total)) if selective else frozenset(),
-        keep_attention=keep_attention,
+        keep_calls=(frozenset(range(total)) if keep_attention else frozenset()) if keep_calls is None else keep_calls,
     )
     stack = wave1._plan_state.__dict__.setdefault("stack", [])
     stack.append(plan)
@@ -134,6 +135,8 @@ def test_kept_attention_equals_no_checkpointing_and_skips_the_recompute_kernel(m
         return rebuild(self)
 
     monkeypatch.setattr(kernel._RebuiltLogits, "rebuild", counting_rebuild)
+    noted = []
+    monkeypatch.setattr(sac, "_note_kept_attention", noted.append)
     model = _make_lora_model(dtype)
     vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
     input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(23))
@@ -152,9 +155,35 @@ def test_kept_attention_equals_no_checkpointing_and_skips_the_recompute_kernel(m
         # Every call's kernel kept its relative logits as their factors and rebuilt them for its backward.
         assert len(rebuilt) >= total, (mode, len(rebuilt))
         assert torch.equal(loss, loss_none), mode
+        # What each call kept, as the plan will price it: query, key, value, output and normalizer, and the block
+        # mask's small index tensors (a few bytes a token), not the relative logits.
+        heads, kv_heads = (
+            TINY_INKLING2_LOOP_TEXT["num_attention_heads"],
+            TINY_INKLING2_LOOP_TEXT["num_key_value_heads"],
+        )
+        head_dim = TINY_INKLING2_LOOP_TEXT["head_dim"]
+        size = torch.empty((), dtype=dtype).element_size()
+        expected = (2 * heads + 2 * kv_heads) * head_dim * size + 4 * heads
+        assert len(noted) == total and all(k.rebuilt >= 1 for k in noted)
+        assert all(expected <= k.kept_bytes / k.tokens <= expected * 1.05 for k in noted), [
+            k.kept_bytes / k.tokens for k in noted
+        ]
+        noted.clear()
         assert grads.keys() == grads_none.keys() and grads
         for name, grad in grads_none.items():
             assert torch.equal(grads[name], grad), (mode, name)
+
+
+def test_a_saved_copy_of_the_logits_is_rebuilt_not_kept(monkeypatch):
+    monkeypatch.setattr(kernel, "_logit_copies", {})
+    logits = torch.randn(2, 3, 40, 24)
+    assert kernel._is_logits_copy(logits.clone(), logits, head_dim=16)
+    # Checked once per shape, then trusted: a shape whose first sight was no copy is never taken for one.
+    monkeypatch.setattr(kernel, "_logit_copies", {})
+    assert not kernel._is_logits_copy(logits + 1, logits, head_dim=16)
+    assert not kernel._is_logits_copy(logits.clone(), logits, head_dim=16)
+    # A width equal to the head's: a query or an output could be mistaken for the logits, so none is taken.
+    assert not kernel._is_logits_copy(logits.clone(), logits, head_dim=24)
 
 
 def test_a_recompute_with_more_attention_calls_than_its_forward_fails_loudly():
@@ -212,49 +241,103 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
     return tuple(schedule)
 
 
-# (uncheckpointed, selective, attention kept) per token count of the row's nine points on the measured H200.
+# (uncheckpointed, selective, attention kept) per token count of the row's nine points on the measured H200: at the
+# price kept attention has before any call measures it, and at the two it could measure (logits kept whole, 65 KiB a
+# token a call, as bd493915's OOMs imply; logits rebuilt from factors, 17.2 KiB, as on CPU), each plus 15%.
+_FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
+_WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
+_REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
 _H200_PLANS = {
-    1024: (48, 0, False),  # 1024x1
-    2048: (48, 0, False),  # 2048x1
-    4096: (44, 4, True),  # 4096x1
-    8192: (12, 36, True),  # 8192x1
-    16384: (0, 27, True),  # 1024x16, 2048x8, 8192x2, 16384x1
-    20480: (0, 10, True),  # 4096x5
+    _FIRST: {
+        1024: (48, 0, 0),
+        2048: (48, 0, 0),
+        4096: (47, 1, 1),
+        8192: (0, 27, 48),
+        16384: (0, 0, 22),
+        20480: (0, 0, 14),
+    },
+    _WHOLE: {
+        1024: (48, 0, 0),
+        2048: (48, 0, 0),
+        4096: (47, 1, 1),
+        8192: (5, 43, 43),
+        16384: (0, 0, 36),
+        20480: (0, 0, 24),
+    },
+    _REBUILT: {
+        1024: (48, 0, 0),
+        2048: (48, 0, 0),
+        4096: (47, 1, 1),
+        8192: (13, 35, 35),
+        16384: (0, 32, 48),
+        20480: (0, 15, 48),
+    },
 }
+# bd493915's failures (HF job 6b175f36): (selective, kept) and the GiB the card held when it ran out, at least what the
+# step needed. Kept attention cost at least (held - the rest) / (kept * k) GiB per 1k tokens.
+_BD493915_OOMS = {20480: (10, 48, 139.6), 16384: (27, 48, 139.7)}
 
 
-def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, keep: bool) -> float:
+def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, kept: int, keep_price: float) -> float:
     k = n_tokens / 1024
-    kept = (48 - skipped) * wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL if keep else 0.0
     return wave1._checkpointed_step_gib(n_tokens, _H200_PLAN_ALLOC) + k * (
-        skipped * wave1._ACTIVATION_GIB_PER_1K_TOK_PER_CALL + selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + kept
+        skipped * wave1._ACTIVATION_GIB_PER_1K_TOK_PER_CALL
+        + selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL
+        + kept * keep_price
     )
 
 
-@pytest.mark.parametrize("n_tokens", sorted(_H200_PLANS))
-def test_gc_plan_h200_points(n_tokens):
-    safety = wave1._DEFAULT_GC_SAFETY_GIB
-    skip, selective, keep = wave1._select_gc_plan(
-        _mini_48_call_schedule(), n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety
-    )
-    assert (len(skip), len(selective), keep) == _H200_PLANS[n_tokens]
-    assert not skip & selective
-    assert _predicted_peak_gib(n_tokens, len(skip), len(selective), keep) <= _H200_TOTAL / _GIB - safety
-
-
-def test_kept_attention_comes_before_selective_calls():
-    """At 4096x5 the budget keeps every checkpointed call's attention before it makes a call selective."""
+@pytest.mark.parametrize("keep_price", sorted(_H200_PLANS))
+@pytest.mark.parametrize("n_tokens", [1024, 2048, 4096, 8192, 16384, 20480])
+def test_gc_plan_h200_points_stay_under_124_gib(n_tokens, keep_price):
+    """Every point, 4096x5, the 16k-token points (1024x16, 2048x8, 8192x2, 16384x1) and 8192x1 among them, plans under
+    124 GiB predicted at each price, keeps every checkpointed call's attention or as many as fit, full-attention calls
+    first, and keeps 4096x1 at least as uncheckpointed as bd493915's 44 calls (117.5 GiB)."""
     schedule = _mini_48_call_schedule()
-    _, selective_without, _ = wave1._select_gc_plan(
-        schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_attention=False
+    safety = wave1._DEFAULT_GC_SAFETY_GIB
+    skip, selective, kept = wave1._select_gc_plan(
+        schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety, keep_gib_per_1k_tok_per_call=keep_price
     )
-    _, selective_with, keep = wave1._select_gc_plan(schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC)
-    assert keep and len(selective_with) < len(selective_without)
+    assert (len(skip), len(selective), len(kept)) == _H200_PLANS[keep_price][n_tokens]
+    assert not skip & selective and not skip & kept
+    peak = _predicted_peak_gib(n_tokens, len(skip), len(selective), len(kept), keep_price)
+    assert peak <= _H200_TOTAL / _GIB - safety < 124.0, peak
+    full = {i for i, is_full in enumerate(schedule) if is_full}
+    if 0 < len(kept) < 48 - len(skip):
+        assert full <= kept or kept <= full
+    if n_tokens == 4096:
+        assert len(skip) >= 44
+
+
+def test_the_first_price_covers_bd493915s_failures():
+    """The price kept attention takes before any call measures it is at least what bd493915's failures imply, the
+    logits kept whole and then some, so the first step that keeps attention plans inside the card."""
+    for n_tokens, (selective, kept, held) in _BD493915_OOMS.items():
+        k = n_tokens / 1024
+        rest = (
+            wave1._checkpointed_step_gib(n_tokens, _H200_PLAN_ALLOC)
+            + k * selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL
+        )
+        implied = (held - rest) / (kept * k)
+        assert 2 * implied <= _FIRST, (n_tokens, implied)
+        assert implied <= _WHOLE, (n_tokens, implied)
+
+
+def test_kept_attention_is_priced_by_what_a_call_measured(monkeypatch):
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    assert sac.kept_attention_gib_per_1k_tok() == sac.KEEP_FIRST_GIB_PER_1K_TOK
+    keep = kernel.AttentionKeep()
+    keep.kept_bytes, keep.tokens = 17_612 * 100, 100
+    sac._note_kept_attention(keep)
+    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(17_612 * 1024 / _GIB * 1.15)
+    keep.kept_bytes = 10 * 100  # a smaller measurement leaves the price at the largest
+    sac._note_kept_attention(keep)
+    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(17_612 * 1024 / _GIB * 1.15)
 
 
 def test_a_card_without_room_for_kept_attention_keeps_none():
-    skip, selective, keep = wave1._select_gc_plan(_mini_48_call_schedule(), 16384, 80 * _GIB, 50 * _GIB)
-    assert skip == selective == frozenset() and not keep
+    skip, selective, kept = wave1._select_gc_plan(_mini_48_call_schedule(), 16384, 80 * _GIB, 50 * _GIB)
+    assert skip == selective == kept == frozenset()
 
 
 def test_first_training_forward_holds_selective_and_kept_off():

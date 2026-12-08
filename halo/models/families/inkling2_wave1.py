@@ -24,7 +24,13 @@ except ImportError:
     _liger_functional = None
 
 from halo.env import env_flag, env_float, env_positive_int
-from halo.models.families.inkling2_sac import keep_attention_enabled, run_sac_checkpointed, sac_enabled
+from halo.models.families.inkling2_sac import (
+    KEEP_FIRST_GIB_PER_1K_TOK,
+    keep_attention_enabled,
+    kept_attention_gib_per_1k_tok,
+    run_sac_checkpointed,
+    sac_enabled,
+)
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
@@ -42,9 +48,10 @@ _DEFAULT_GC_SAFETY_GIB = 16.0
 # tokens and 85.3 at 2,048, so 17.6 GiB per 1k tokens over 48 calls. The planner predicts a step's peak as what is
 # allocated, plus the fixed scratch, plus per 1k tokens the checkpointed cost and each skipped call's activations; the
 # graphs' private pools reserve their own share on top.
-# Saved activations of one uncheckpointed call per 1k tokens: the measured 17.6 / 48, the graphed pools' share
-# included, so an eager call is held to at most this.
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.367
+# Saved activations of one uncheckpointed call per 1k tokens. Graphed, 17.6 / 48 = 0.367 with the pools' share; eager,
+# 4096x1 fit 0.334 at 32 calls (569d909b) and 0.332 at 44 (bd493915, 117.5 GiB). 0.345 also covers 55976fef's step-1
+# peaks (4096x5 115.2 GiB at 4 calls, 1024x16 113.6 at 6).
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.345
 # What a step holds per 1k tokens with every call checkpointed: the 48 calls' inputs (hidden, block and message states)
 # and one call's recompute and backward. The unfused head's base at db5cca3f2 grows 4.4 GiB per 1k tokens, about 3 of
 # them its fp32 logits, which the fused head does not keep. Fit on the 569d909b gate (HF job 6b17185c), where every
@@ -55,10 +62,9 @@ _CHECKPOINTED_GIB_PER_1K_TOK = 1.9
 # Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 57 KiB per token
 # measured on Mini's dims on CPU (0.055 GiB per 1k tokens), 0.050 fit on the H200.
 _SAC_GIB_PER_1K_TOK_PER_CALL = 0.055
-# What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION`` per 1k tokens: the kernel's
-# query, key, value, output and normalizer and the relative logits' factors, 17 KiB per token at Mini's dims (24 query
-# and 8 key heads of 128, 16-wide relative states), raised half again until a gate measures it.
-_KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL = 0.025
+# What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
+# ``kept_attention_gib_per_1k_tok`` (pessimistic until a call measures it, then the measurement plus 15%).
+_KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL = KEEP_FIRST_GIB_PER_1K_TOK
 # The fused head's chunk of logits and the step's other fixed scratch.
 _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
@@ -647,27 +653,30 @@ def _select_gc_plan(
     gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
     sac_gib_per_1k_tok_per_call: float = _SAC_GIB_PER_1K_TOK_PER_CALL,
     keep_gib_per_1k_tok_per_call: float = _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL,
-) -> tuple[frozenset[int], frozenset[int], bool]:
-    """``(uncheckpointed, selective, keep_attention)``; every other call is fully checkpointed.
+) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+    """``(uncheckpointed, selective, kept_attention)`` call ordinals; every call outside the first two is checkpointed,
+    and those in the third keep their attention.
 
     The budget is what the step leaves free with every call checkpointed (:func:`_checkpointed_step_gib`) less
     ``safety_gib``, and it buys recompute in order of what each GiB saves. Keeping a checkpointed call's attention comes
-    first: its recompute's dearest kernel (6 of ~14 ms a call at 4096x5 on the H200) for 17 KiB a token. It applies to
-    every checkpointed call or none, and an uncheckpointed call keeps its attention anyway, so a call lifted later is
-    charged the difference. Then the budget moves calls to selective, and only once every call is selective does what
-    is left lift calls to uncheckpointed, each at the difference of the two rates.
+    first: its recompute's dearest kernel (6 of ~14 ms a call at 4096x5 on the H200). When the budget cannot keep every
+    call's, it keeps as many as it can, full-attention calls first, and buys nothing else. Otherwise every checkpointed
+    call keeps its attention and what is left moves calls to selective, then lifts calls to uncheckpointed (an
+    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference).
     """
     total_calls = len(is_full_flags)
     if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
-        return frozenset(), frozenset(), False
+        return frozenset(), frozenset(), frozenset()
     total_gib = total_mem_bytes / float(1 << 30)
     avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
     per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
     sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
     keep_call_gib = max(0.0, keep_gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
 
-    keep = keep_attention and avail_gib >= total_calls * keep_call_gib
-    if keep:
+    if keep_attention:
+        kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(avail_gib // keep_call_gib))
+        if kept < total_calls:
+            return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
         avail_gib -= total_calls * keep_call_gib
         per_call_gib = max(1e-9, per_call_gib - keep_call_gib)
         sac_call_gib = min(sac_call_gib, per_call_gib)
@@ -683,7 +692,8 @@ def _select_gc_plan(
         selective = total_calls - uncheckpointed
 
     skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
-    return skip, _pick_by_priority(is_full_flags, selective, skip), keep and uncheckpointed < total_calls
+    kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
+    return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
 
 
 def _pick_by_priority(is_full_flags: tuple[bool, ...], count: int, taken: frozenset[int]) -> frozenset[int]:
@@ -970,8 +980,8 @@ class _StepPlan:
     call_idx: int = 0
     # Calls under selective checkpointing; empty on a model's first training forward, which warms the expert kernels.
     sac_calls: frozenset[int] = frozenset()
-    # Whether checkpointed calls keep their attention (also off on that first forward).
-    keep_attention: bool = False
+    # Checkpointed calls that keep their attention (none on that first forward either).
+    keep_calls: frozenset[int] = frozenset()
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -1019,7 +1029,7 @@ def _build_step_plan(
     total_mem_bytes = int(torch.cuda.get_device_properties(device).total_memory)
     alloc_bytes = _plan_time_alloc_bytes(text_model, device, batch_size, seq_len)
     safety_gib = gc_safety_gib()
-    skip_gc_calls, sac_calls, keep_attention = _select_gc_plan(
+    skip_gc_calls, sac_calls, keep_calls = _select_gc_plan(
         is_full_flags,
         n_tokens,
         total_mem_bytes,
@@ -1027,9 +1037,10 @@ def _build_step_plan(
         safety_gib=safety_gib,
         sac=sac_enabled(),
         keep_attention=keep_attention_enabled(),
+        keep_gib_per_1k_tok_per_call=kept_attention_gib_per_1k_tok(),
     )
     if _is_first_training_forward(text_model):
-        sac_calls, keep_attention = frozenset(), False
+        sac_calls, keep_calls = frozenset(), frozenset()
 
     avail_gib, graph_vram_needed = _graph_vram_gib(total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib)
 
@@ -1067,11 +1078,19 @@ def _build_step_plan(
         # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
         replacement_pos = static_pos
 
-    log_key = (n_tokens, len(skip_gc_calls), len(sac_calls), keep_attention, total_calls, graph_eligible, graph_reason)
+    log_key = (
+        n_tokens,
+        len(skip_gc_calls),
+        len(sac_calls),
+        len(keep_calls),
+        total_calls,
+        graph_eligible,
+        graph_reason,
+    )
     if log_key not in _adaptive_gc_logged_shapes and is_global_main_process():
         _adaptive_gc_logged_shapes.add(log_key)
         logger.info(
-            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, sac=%d, keep_attention=%s, "
+            "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, sac=%d, keep_attention=%d, "
             "graph_eligible=%s (reason=%s, "
             "alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
             n_tokens,
@@ -1080,7 +1099,7 @@ def _build_step_plan(
             len(skip_gc_calls),
             total_calls,
             len(sac_calls),
-            keep_attention,
+            len(keep_calls),
             graph_eligible,
             graph_reason,
             alloc_bytes / float(1 << 30),
@@ -1097,7 +1116,7 @@ def _build_step_plan(
         graph_state=_get_model_graph_state(text_model) if graph_eligible else None,
         seq_len=seq_len,
         sac_calls=sac_calls,
-        keep_attention=keep_attention,
+        keep_calls=keep_calls,
     )
     return plan, replacement_pos
 
@@ -1219,7 +1238,7 @@ def wrap_decoder_layer_with_wave1(inner_forward):
         if should_checkpoint and not skip_gc:
             stateful = _layer_has_stateful_moe_tracking(self)
             selective = call_idx in plan.sac_calls and not stateful
-            keep_attention = plan.keep_attention and not stateful
+            keep_attention = call_idx in plan.keep_calls and not stateful
             if selective or keep_attention:
                 return run_sac_checkpointed(
                     self, inner_forward, args, kwargs, selective=selective, keep_attention=keep_attention

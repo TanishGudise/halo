@@ -283,7 +283,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 44, 8192: 19, 16384: 7, 20480: 4, 32768: 1}
+    expected = {1024: 48, 2048: 48, 4096: 47, 8192: 21, 16384: 7, 20480: 5, 32768: 1}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens

@@ -138,7 +138,7 @@ def check_sac_parity() -> None:
     select, runner = wave1._select_gc_plan, wave1.run_sac_checkpointed
 
     def every_call_selective_and_kept(flags, *args, **kwargs):
-        return frozenset(), frozenset(range(len(flags))), True
+        return frozenset(), frozenset(range(len(flags))), frozenset(range(len(flags)))
 
     def counting_runner(*args, **kwargs):
         sac_calls["n"] += 1

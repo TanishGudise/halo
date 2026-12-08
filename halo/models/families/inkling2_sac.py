@@ -15,6 +15,7 @@ default determinism check fails a recompute whose saved tensors differ in shape 
 from __future__ import annotations
 
 import functools
+import logging
 from typing import Any
 
 import torch
@@ -25,7 +26,17 @@ from halo.env import env_flag
 from halo.models.attention.inkling2_relative_flex import AttentionKeep, attention_keep_scope
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 
+logger = logging.getLogger(__name__)
+
 _aten = torch.ops.aten
+
+# The plan's price for kept attention, GiB per 1k tokens a call, before any call has measured it: the relative logits
+# kept whole and then some. bd493915 priced it at 0.025 from CPU's 17.2 KiB a token, and on the H200 (HF job
+# 6b175f36) it held at least 44-48 KiB: 4096x5, 1024x16 and 8192x2 ran out of memory on the step it switched on.
+KEEP_FIRST_GIB_PER_1K_TOK = 0.12
+# From then on: the most any call measured holding (each of its storages once), plus 15%.
+_KEEP_MARGIN = 1.15
+_kept_bytes_per_token: list[float] = []
 
 # Kept when the contraction is at least this long: Mini's projections (2,304 and 3,072), the expert gate/up (2,304) and
 # the message gate (4,608). The expert down projection (1,152) and the rank-r and 16-wide relative-bias products, whose
@@ -48,6 +59,30 @@ def sac_enabled() -> bool:
 
 def keep_attention_enabled() -> bool:
     return env_flag("HALO_INKLING2_KEEP_ATTENTION", True)
+
+
+def kept_attention_gib_per_1k_tok() -> float:
+    """What the plan charges a call that keeps its attention: :data:`KEEP_FIRST_GIB_PER_1K_TOK` until one has kept it,
+    then the most a call measured holding, plus 15%."""
+    if not _kept_bytes_per_token:
+        return KEEP_FIRST_GIB_PER_1K_TOK
+    return _kept_bytes_per_token[0] * 1024 / float(1 << 30) * _KEEP_MARGIN
+
+
+def _note_kept_attention(keep: AttentionKeep) -> None:
+    if not keep.tokens:
+        return
+    per_token = keep.kept_bytes / keep.tokens
+    if _kept_bytes_per_token and per_token <= _kept_bytes_per_token[0]:
+        return
+    _kept_bytes_per_token[:] = [per_token]
+    logger.info(
+        "[inkling2] kept attention holds %.1f KiB a token a call (relative logits rebuilt from their factors %d "
+        "time(s) in that call); the plan now prices it at %.4f GiB per 1k tokens",
+        per_token / 1024,
+        keep.rebuilt,
+        kept_attention_gib_per_1k_tok(),
+    )
 
 
 def sac_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
@@ -77,7 +112,9 @@ def _with_kept_attention(fn):
     def run(*args):
         with attention_keep_scope(keep):
             out = fn(*args)
-        keep.recorded = True
+        if not keep.recorded:
+            keep.recorded = True
+            _note_kept_attention(keep)
         return out
 
     return run

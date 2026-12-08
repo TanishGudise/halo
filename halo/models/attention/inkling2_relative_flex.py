@@ -98,12 +98,24 @@ class AttentionKeep:
     running the kernel again. The recompute regenerates only the tensors the checkpoint dropped, the kernel's are not
     among them, so it skips the kernel with every saved tensor in step."""
 
-    __slots__ = ("cursor", "recorded", "results")
+    __slots__ = ("counted", "cursor", "kept_bytes", "rebuilt", "recorded", "results", "tokens")
 
     def __init__(self) -> None:
         self.results: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
         self.cursor = 0
         self.recorded = False
+        # What the first pass keeps, for the plan to price kept attention by (``kept_bytes / tokens``): each storage
+        # counted once, the relative logits rebuilt from factors not at all.
+        self.kept_bytes = 0
+        self.tokens = 0
+        self.rebuilt = 0
+        self.counted: set[int] = set()
+
+    def count(self, tensor: torch.Tensor) -> None:
+        storage = tensor.untyped_storage()
+        if storage.data_ptr() not in self.counted:
+            self.counted.add(storage.data_ptr())
+            self.kept_bytes += storage.nbytes()
 
     def replay(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.cursor >= len(self.results):
@@ -120,6 +132,8 @@ class AttentionKeep:
     def record(self, out: torch.Tensor, lse: torch.Tensor) -> None:
         # Detached: the outputs' graph holds the checkpoint, which holds this, so a live output would make a cycle.
         self.results.append((out.detach(), lse.detach(), out.requires_grad, lse.requires_grad))
+        self.count(out)
+        self.count(lse)
 
 
 _keep_state = threading.local()
@@ -161,19 +175,39 @@ class _RebuiltLogits:
         return logits.as_strided(self.size, self.stride, self.offset)
 
 
-def _keep_saved_tensors(position_bias: torch.Tensor):
+# Per (shape, dtype, device): whether a tensor the compiled kernel saves in the relative logits' shape, but in storage
+# of its own, holds the logits' values. Checked once per shape against the logits, then trusted.
+_logit_copies: dict[tuple, bool] = {}
+
+
+def _is_logits_copy(tensor: torch.Tensor, position_bias: torch.Tensor, head_dim: int) -> bool:
+    """Whether ``tensor`` is a copy of ``position_bias`` the kernel saved in place of the logits themselves. On the
+    H200 (bd493915, HF job 6b175f36), kept attention held at least 44-48 KiB a token a call where CPU measured 17.2:
+    the 48 KiB of Mini's logits, which the storage match does not recognize in a copy. The relative extent must differ
+    from the head width, so a query or output is never taken for one."""
+    if tensor.shape != position_bias.shape or tensor.dtype != position_bias.dtype or tensor.shape[-1] == head_dim:
+        return False
+    key = (tuple(tensor.shape), tensor.dtype, tensor.device)
+    verdict = _logit_copies.get(key)
+    if verdict is None:
+        verdict = _logit_copies[key] = bool(torch.equal(tensor, position_bias))
+    return verdict
+
+
+def _keep_saved_tensors(position_bias: torch.Tensor, keep: AttentionKeep, head_dim: int):
     """Saved-tensor hooks that keep the kernel's saved tensors outright, inside the checkpoint that would drop them,
-    the relative logits as their factors when :func:`relative_logits` made them."""
+    the relative logits as their factors when :func:`relative_logits` made them, and count what they keep."""
     factors = getattr(position_bias, _REL_FACTORS_ATTR, None)
     storage = position_bias.untyped_storage().data_ptr()
 
     def pack(tensor: torch.Tensor):
-        if (
-            factors is not None
-            and tensor.dtype == position_bias.dtype
-            and tensor.untyped_storage().data_ptr() == storage
+        same = factors is not None and tensor.dtype == position_bias.dtype
+        if same and (
+            tensor.untyped_storage().data_ptr() == storage or _is_logits_copy(tensor, position_bias, head_dim)
         ):
+            keep.rebuilt += 1
             return _RebuiltLogits(factors, tensor)
+        keep.count(tensor)
         return tensor
 
     def unpack(saved):
@@ -380,7 +414,13 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
         # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
-    kept = _keep_saved_tensors(position_bias) if keep is not None and records_grad else contextlib.nullcontext()
+    if keep is not None:
+        keep.tokens += batch * length
+    kept = (
+        _keep_saved_tensors(position_bias, keep, query.shape[-1])
+        if keep is not None and records_grad
+        else contextlib.nullcontext()
+    )
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value, position_bias = (
@@ -402,6 +442,8 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
             )
             outputs.append(out)
             normalizers.append(aux.lse)
+    if len(outputs) == 1:  # one call: its own outputs, no copy
+        return outputs[0][:, :, :length], normalizers[0][:, :, :length]
     return torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
 
 
