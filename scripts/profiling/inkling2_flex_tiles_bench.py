@@ -3,13 +3,15 @@
 attention shapes under candidate tile and launch options, against the options the kernel ships with
 (``halo/models/attention/inkling2_relative_flex.py``). The backward ran 605 ms a step at 4096x5 on the H200.
 
-    python scripts/profiling/inkling2_flex_tiles_bench.py [--batch 5] [--seq 4096] [--window 1024]
+    python scripts/profiling/inkling2_flex_tiles_bench.py [--batch 5] [--seq 4096] [--window 1024] [--reorder]
 
 Prints, per option set (each on top of the shipped ones, ``fwd_``/``bwd_`` prefixing one direction's launch options),
 the forward and forward+backward time of one sliding-window call and of one full-attention call, and the largest
-difference from the shipped options in the output and the three input gradients (a tile changes
-only the order of the kernel's fp32 sums). A set that does not fit the GPU's shared memory prints its error. Run the
-winner in a launch with ``HALO_INKLING2_FLEX_KERNEL_OPTIONS`` before changing the default.
+difference from the shipped options in the output and the three input gradients, then the three fastest sets at
+Mini's 40 sliding and 8 full calls a step. ``--reorder`` adds sets that change the order of the kernel's fp32 sums,
+which differ by a bf16 unit here and there (compare.py judges loss bands, not bits). A set that does not fit the
+GPU's shared memory prints its error. Run the winner in a launch with ``HALO_INKLING2_FLEX_KERNEL_OPTIONS`` before
+changing the default.
 """
 
 from __future__ import annotations
@@ -41,8 +43,20 @@ CANDIDATES = (
     "BLOCK_M2=128,BLOCK_N2=64",
     "BLOCK_M=64",
 )
+# Sets that change the order of the kernel's fp32 sums, so they differ from the shipped options by a bf16 unit here and
+# there: the forward's key tile (BLOCK_N, its online softmax's step) and the backward's reduction tiles (BLOCK_M1 over
+# queries for dK/dV, BLOCK_N2 over keys for dQ). compare.py judges loss bands, not bits; ``--reorder`` adds them.
+REORDER_CANDIDATES = (
+    "BLOCK_N=128",
+    "BLOCK_M=128,BLOCK_N=128,fwd_num_stages=2",
+    "BLOCK_M=64,BLOCK_N=128",
+    "BLOCK_N=128,fwd_num_warps=8",
+    "BLOCK_M1=64,BLOCK_N2=64",
+    "BLOCK_M1=64,BLOCK_N1=128,BLOCK_M2=128,BLOCK_N2=64,bwd_num_warps=8",
+    "BLOCK_N=128,BLOCK_M1=64,BLOCK_N2=64",
+)
 # Every set compiles a graph of its own; past Dynamo's default of 8 the kernel falls back to the unfused one.
-_RECOMPILE_LIMIT = 4 * len(CANDIDATES) + 8
+_RECOMPILE_LIMIT = 4 * (len(CANDIDATES) + len(REORDER_CANDIDATES)) + 8
 
 
 def _inputs(batch: int, seq: int, seed: int = 0):
@@ -104,6 +118,7 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=5)
     parser.add_argument("--seq", type=int, default=4096)
     parser.add_argument("--window", type=int, default=1024)
+    parser.add_argument("--reorder", action="store_true", help="also time the sets that reorder fp32 sums")
     args = parser.parse_args()
     for name in ("recompile_limit", "accumulated_recompile_limit"):
         if hasattr(torch._dynamo.config, name):
@@ -113,7 +128,8 @@ def main() -> None:
     grad = torch.randn(args.batch, args.seq, HEADS, HEAD_DIM, device="cuda").to(torch.bfloat16)
     print(f"{'options':66s} {'kind':8s} {'fwd ms':>8s} {'fwd+bwd':>8s} {'max |diff| out, dq, dk, dv':>30s}")
     reference: dict[str, list[torch.Tensor]] = {}
-    for spec in CANDIDATES:
+    timed: list[tuple[str, str, float, float, float]] = []
+    for spec in (*CANDIDATES, *(REORDER_CANDIDATES if args.reorder else ())):
         os.environ[kernel.KERNEL_OPTIONS_ENV] = spec
         for kind, window in (("sliding", args.window), ("full", None)):
             try:
@@ -123,11 +139,26 @@ def main() -> None:
                 torch._dynamo.reset()
                 continue
             base = reference.setdefault(kind, results)
-            diffs = ", ".join(
-                f"{(a.float() - b.float()).abs().max().item():.1e}" for a, b in zip(results[:4], base[:4], strict=True)
-            )
+            gaps = [(a.float() - b.float()).abs().max().item() for a, b in zip(results[:4], base[:4], strict=True)]
+            diffs = ", ".join(f"{gap:.1e}" for gap in gaps)
             print(f"{spec or '(shipped)':66s} {kind:8s} {forward_ms:8.3f} {step_ms:8.3f} {diffs:>30s}")
+            timed.append((spec or "(shipped)", kind, forward_ms, step_ms, max(gaps)))
     os.environ.pop(kernel.KERNEL_OPTIONS_ENV, None)
+    # The three fastest sets by forward+backward summed over both layer kinds at Mini's mix (40 sliding, 8 full calls
+    # a step), each with its largest difference from the shipped options (0 is bit for bit).
+    weights = {"sliding": 40, "full": 8}
+    totals: dict[str, list[float]] = {}
+    for spec, kind, _, step_ms, gap in timed:
+        entry = totals.setdefault(spec, [0.0, 0.0, 0])
+        entry[0] += weights[kind] * step_ms
+        entry[1] = max(entry[1], gap)
+        entry[2] += 1
+    ranked = sorted((value[0], spec, value[1]) for spec, value in totals.items() if value[2] == len(weights))
+    shipped = totals.get("(shipped)", [None])[0]
+    print("\nfastest by 40 sliding + 8 full calls' forward+backward:")
+    for total, spec, gap in ranked[:3]:
+        change = f"{total / shipped - 1:+.1%}" if shipped else ""
+        print(f"  {spec:66s} {total:9.1f} ms {change:>7s}  max |diff| {gap:.1e}")
 
 
 if __name__ == "__main__":
