@@ -859,6 +859,8 @@ def test_sync_weights_to_client_logs_per_phase_timing_line(caplog):
                 "server_load_ms": 12.3,
                 "open_ms": 21.0,
                 "overlap_rpc_ms": 65.4,
+                "producer_wait_ms": 3.4,
+                "sender_wait_ms": 5.6,
                 "session_close_ms": 4.5,
                 "resume_ms": 1.2,
             }
@@ -872,8 +874,82 @@ def test_sync_weights_to_client_logs_per_phase_timing_line(caplog):
     phase_lines = [rec.message for rec in caplog.records if "Weight sync phases" in rec.message]
     assert len(phase_lines) == 1
     line = phase_lines[0]
-    for field in ("trainer_gather=", "server_load=12.3ms", "session_close=4.5ms", "resume=1.2ms"):
+    for field in (
+        "trainer_gather=",
+        "producer_wait=3.4ms",
+        "server_load=12.3ms",
+        "sender_wait=5.6ms",
+        "session_close=4.5ms",
+        "resume=1.2ms",
+    ):
         assert field in line, f"missing {field!r} in phase timing line: {line!r}"
+
+
+def test_stream_queue_timers_isolate_producer_vs_sender_bottlenecks(monkeypatch):
+    # Case 1: slow producer -> sender_wait_ms captures worker starvation while producer_wait_ms stays near 0.
+    client, _comm, _declared = _make_streaming_client(monkeypatch, packed_budget=16)
+    manifest = [(f"w{i}", torch.bfloat16, (10,)) for i in range(3)]
+    client.begin_streaming_update(manifest)
+    for idx, (name, dtype, shape) in enumerate(manifest):
+        if idx > 0:
+            time.sleep(0.03)
+        client.stream_named_param(name, torch.ones(shape, dtype=dtype), owned=True)
+    client.finish_weight_update()
+    assert client.last_push_timings is not None
+    assert client.last_push_timings["sender_wait_ms"] >= 40.0
+    assert client.last_push_timings["producer_wait_ms"] < 20.0
+
+    # Case 2: slow consumer filling queue -> producer_wait_ms captures backpressure on the trainer thread.
+    client2, _comm2, _declared2 = _make_streaming_client(monkeypatch, packed_budget=16)
+    monkeypatch.setattr(client2, "_stream_queue_depth", lambda: 1)
+
+    def slow_broadcast(buffer, index, *, group, streams, ready, cancel=None, skip_sync=False):
+        time.sleep(0.03)
+        group.broadcasts.append((index, buffer.clone()))
+
+    monkeypatch.setattr(vllm_module, "broadcast_packed_buffer", slow_broadcast)
+    manifest2 = [(f"w{i}", torch.bfloat16, (10,)) for i in range(8)]
+    client2.begin_streaming_update(manifest2)
+    for name, dtype, shape in manifest2:
+        client2.stream_named_param(name, torch.ones(shape, dtype=dtype), owned=True)
+    client2.finish_weight_update()
+    assert client2.last_push_timings is not None
+    assert client2.last_push_timings["producer_wait_ms"] >= 40.0
+
+
+def test_copy_prefix_into_slab_coalesces_adjacent_packed_runs(monkeypatch):
+    # 4 contiguous slices of one packed buffer + 1 separate tensor (sinks) + 3 contiguous slices -> 3 copies, not 8!
+    packed = torch.arange(7 * 16, dtype=torch.uint8)
+    sinks = torch.arange(100, 108, dtype=torch.uint8).view(torch.bfloat16)
+    prefix = [
+        ("a0", packed[0:16].view(torch.bfloat16).view(2, 4)),
+        ("a1", packed[16:32].view(torch.bfloat16).view(2, 4)),
+        ("a2", packed[32:48].view(torch.bfloat16).view(2, 4)),
+        ("a3", packed[48:64].view(torch.bfloat16).view(2, 4)),
+        ("sinks", sinks),
+        ("b0", packed[64:80].view(torch.bfloat16).view(2, 4)),
+        ("b1", packed[80:96].view(torch.bfloat16).view(2, 4)),
+        ("b2", packed[96:112].view(torch.bfloat16).view(2, 4)),
+    ]
+    total_bytes = sum(t.nbytes for _, t in prefix)
+    slab = torch.empty(total_bytes, dtype=torch.uint8)
+
+    copy_calls = 0
+    orig_copy = torch.Tensor.copy_
+
+    def counting_copy(self, src, *args, **kwargs):
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", counting_copy)
+    views, end_off = weight_gather._copy_prefix_into_slab(slab, prefix)
+
+    assert end_off == total_bytes
+    assert copy_calls == 3, f"expected 3 coalesced D2D copies across 8 prefix tensors, got {copy_calls}"
+    for (name, ref), (got_name, got_t) in zip(prefix, views, strict=True):
+        assert got_name == name
+        assert torch.equal(got_t, ref)
 
 
 def test_stream_queue_depth_vram_safety_across_b300_and_tight_gpus(monkeypatch):

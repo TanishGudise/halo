@@ -1084,12 +1084,15 @@ def sync_weights_to_client(
             server_load_ms = timings.get("server_load_ms", 0.0)
             open_ms = timings.get("open_ms", 0.0)
             overlap_rpc_ms = timings.get("overlap_rpc_ms", 0.0)
+            producer_wait_ms = timings.get("producer_wait_ms", 0.0)
+            sender_wait_ms = timings.get("sender_wait_ms", 0.0)
             session_close_ms = timings.get("session_close_ms", 0.0)
             resume_ms = timings.get("resume_ms", 0.0)
             logger.info(
                 f"Weight sync phases (total={total_ms:.1f}ms): "
-                f"trainer_gather={trainer_gather_ms:.1f}ms, "
-                f"server_load={server_load_ms:.1f}ms (open={open_ms:.1f}ms, overlap_rpc={overlap_rpc_ms:.1f}ms), "
+                f"trainer_gather={trainer_gather_ms:.1f}ms (producer_wait={producer_wait_ms:.1f}ms), "
+                f"server_load={server_load_ms:.1f}ms (open={open_ms:.1f}ms, overlap_rpc={overlap_rpc_ms:.1f}ms, "
+                f"sender_wait={sender_wait_ms:.1f}ms), "
                 f"session_close={session_close_ms:.1f}ms, "
                 f"resume={resume_ms:.1f}ms"
             )

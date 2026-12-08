@@ -377,6 +377,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_queued_declare = False
         self._stream_open_ms = 0.0
         self._stream_rpc_ms = 0.0
+        self._stream_producer_wait_ms = 0.0
+        self._stream_sender_wait_ms = 0.0
 
     def _stream_queue_depth(self) -> int:
         """Adaptive queue depth for pre-gathered packed slabs so gathering overlaps vLLM's ``/pause`` +
@@ -507,9 +509,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         t_declare_start: float | None = None
         try:
             while True:
+                t_get_start = time.perf_counter()
                 item = work_queue.get()
                 if item is None or stop_event.is_set():
                     return
+                if self._chunks_sent > 0:
+                    self._stream_sender_wait_ms += (time.perf_counter() - t_get_start) * 1000.0
                 op = item[0]
                 if op == "declare":
                     _, slice_index, slice_entries = item
@@ -580,6 +585,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         stop_event = self._stream_stop_event
         if work_queue is None:
             return
+        t_put_start = time.perf_counter()
         while True:
             if self._stream_worker_error is not None:
                 raise self._stream_worker_error
@@ -587,6 +593,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                 raise RuntimeError("Weight-sync stream worker stopped unexpectedly.")
             try:
                 work_queue.put(item, timeout=0.05)
+                if item is not None:
+                    self._stream_producer_wait_ms += (time.perf_counter() - t_put_start) * 1000.0
                 return
             except queue.Full:
                 continue
@@ -704,6 +712,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         resume_ms = 0.0
         open_ms = 0.0
         rpc_ms = 0.0
+        producer_wait_ms = 0.0
+        sender_wait_ms = 0.0
         try:
             incomplete = self._stream_slice_index != len(self._stream_slices) or self._stream_slice_pos != 0
             if incomplete:
@@ -722,6 +732,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             server_load_ms = (time.perf_counter() - t_load_start) * 1000.0
             open_ms = self._stream_open_ms
             rpc_ms = self._stream_rpc_ms
+            producer_wait_ms = self._stream_producer_wait_ms
+            sender_wait_ms = self._stream_sender_wait_ms
             self.release_send_buffers()
             t_close_start = time.perf_counter()
             self.end_engine_update(flushed=True)
@@ -752,6 +764,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             "server_load_ms": server_load_ms,
             "open_ms": open_ms,
             "overlap_rpc_ms": rpc_ms,
+            "producer_wait_ms": producer_wait_ms,
+            "sender_wait_ms": sender_wait_ms,
             "session_close_ms": session_close_ms,
             "resume_ms": resume_ms,
         }

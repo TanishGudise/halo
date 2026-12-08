@@ -419,6 +419,62 @@ def _materialize_local_spec_for_send(spec: _EPSlabSpec, local: Mapping[str, torc
     raise AssertionError(f"Unknown EP slab spec kind {spec.kind!r}")
 
 
+def _copy_prefix_into_slab(
+    slab: torch.Tensor, prefix_tensors: Sequence[tuple[str, torch.Tensor]]
+) -> tuple[list[tuple[str, torch.Tensor]], int]:
+    """Copy ``prefix_tensors`` into ``slab[0:prefix_bytes]``, coalescing adjacent same-storage contiguous slices
+    (e.g. from ``gather_layer_dense_buckets``) into a single D2D copy per contiguous run."""
+    prefix_views: list[tuple[str, torch.Tensor]] = []
+    offset = 0
+    idx = 0
+    count = len(prefix_tensors)
+    while idx < count:
+        pname, ptensor = prefix_tensors[idx]
+        nbytes = ptensor.nbytes
+        if not ptensor.is_contiguous() or nbytes == 0:
+            end = offset + nbytes
+            pview = slab[offset:end].view(ptensor.dtype).view(ptensor.shape)
+            if nbytes:
+                pview.copy_(ptensor)
+            prefix_views.append((pname, pview))
+            offset = end
+            idx += 1
+            continue
+
+        # Collapse contiguous adjacent slices of the same underlying storage into one D2D copy.
+        run_storage = ptensor.untyped_storage()
+        run_storage_ptr = run_storage.data_ptr()
+        run_src_start = ptensor.data_ptr()
+        run_src_end = run_src_start + nbytes
+        run_dst_start = offset
+        end = offset + nbytes
+        prefix_views.append((pname, slab[offset:end].view(ptensor.dtype).view(ptensor.shape)))
+        offset = end
+        idx += 1
+        while idx < count:
+            next_name, next_t = prefix_tensors[idx]
+            next_bytes = next_t.nbytes
+            if (
+                next_bytes > 0
+                and next_t.is_contiguous()
+                and next_t.untyped_storage().data_ptr() == run_storage_ptr
+                and next_t.data_ptr() == run_src_end
+            ):
+                next_end = offset + next_bytes
+                prefix_views.append((next_name, slab[offset:next_end].view(next_t.dtype).view(next_t.shape)))
+                offset = next_end
+                run_src_end += next_bytes
+                idx += 1
+            else:
+                break
+
+        run_bytes = offset - run_dst_start
+        src_view = torch.empty(0, dtype=torch.uint8, device=ptensor.device)
+        src_view.set_(run_storage, run_src_start - run_storage_ptr, (run_bytes,))
+        slab[run_dst_start:offset].copy_(src_view)
+    return prefix_views, offset
+
+
 def _gather_ep_direct_to_slab(
     layer: EPMoELayerBase,
     layout: ExpertLayout,
@@ -470,13 +526,7 @@ def _gather_ep_direct_to_slab(
             slab = None
 
     if slab is not None:
-        offset = 0
-        for pname, ptensor in prefix_tensors:
-            end = offset + ptensor.nbytes
-            pview = slab[offset:end].view(ptensor.dtype).view(ptensor.shape)
-            pview.copy_(ptensor)
-            prefix_views.append((pname, pview))
-            offset = end
+        prefix_views, offset = _copy_prefix_into_slab(slab, prefix_tensors)
         for spec in specs:
             end = offset + spec.full_nbytes
             view = slab[offset:end].view(spec.dtype).view(spec.full_shape)
