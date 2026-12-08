@@ -54,8 +54,11 @@ from halo.trainers.grpo.rollout.weight_dirty_tracker import (
 )
 from halo.trainers.grpo.rollout.weight_gather import (
     _DENSE_GATHER_BATCH_BYTES,
+    _PackedBufferSlabCursor,
     gather_layer_dense_buckets,
+    globals_close_cleanly,
     iter_gathered_dense_weights,
+    packed_buffer_sizes_for_manifest,
     partition_dense_by_ep_layer,
     plan_streaming_manifest,
     start_fast_ep_gather,
@@ -63,7 +66,7 @@ from halo.trainers.grpo.rollout.weight_gather import (
 )
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
-from halo.weight_sync.transport.packed_broadcast import packed_group_ends
+from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, packed_group_ends
 
 logger = logging.getLogger(__name__)
 
@@ -688,11 +691,15 @@ def _send_interleaved_ep_and_dense(
     peft_prefix: str | None,
     buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
     forwarding_rank: int = FORWARDING_RANK,
+    streaming_manifest: list[tuple[str, torch.dtype, tuple[int, ...]]] | None = None,
+    packed_budget: int | None = None,
 ) -> None:
-    """COLLECTIVE. Layer-interleaved streaming schedule: push large global dense params first (zero-copy), then chunk
-    EP decoder layers so each chunk's ``Shard(0)`` dense weights coalesce into a single FSDP2 collective (never
-    fragmenting on replicated ``sinks``) and pack directly at the front of each layer's EP expert wire slab. Hides
-    vLLM's per-layer Python layerwise-reload CPU overhead inside the multi-stream expert NVLink broadcasts."""
+    """COLLECTIVE. Layer-interleaved streaming schedule aligned 1:1 to vLLM 0.32.0's packed buffer boundaries across
+    all ``HALO_WEIGHT_SYNC_PACKED_MB`` values (1–4 GiB): places large global dense params first when they close
+    cleanly before EP layer 0 (or at the tail otherwise so EP layers stay whole-layer aligned), coalesces per-chunk
+    ``Shard(0)`` dense weights across replicated ``sinks``, and writes EP + dense tensors directly into shared
+    per-buffer slabs via ``_PackedBufferSlabCursor`` for zero ``torch.cat`` copies."""
+    budget = PACKED_BUFFER_BYTES if packed_budget is None else packed_budget
     resolved_buffers = (
         buffer_entries
         if buffer_entries is not None
@@ -703,23 +710,63 @@ def _send_interleaved_ep_and_dense(
         ]
     )
     partition = partition_dense_by_ep_layer(ep_layers, dense_items, resolved_buffers)
+    put_globals_first = globals_close_cleanly(partition.large_global_dense, partition.extra_buffers, budget=budget)
     stream = collective_side_stream()
 
-    if partition.large_global_dense:
-        for name, data, is_owned in iter_gathered_dense_weights(
-            partition.large_global_dense,
-            folds,
-            dst=forwarding_rank,
-            retain=(forwarder is not None),
-            stream=stream,
-            guard=guard,
-        ):
-            if forwarder is not None and data is not None:
-                forwarder.send(name, data, owned=is_owned)
-            del data
+    slab_cursor: _PackedBufferSlabCursor | None = None
+    if forwarder is not None and streaming_manifest:
+        first_layer = next(iter(ep_layers.values()))
+        sync_dev = next((p.device for p in first_layer.parameters()), torch.device("cuda"))
+        buf_sizes = packed_buffer_sizes_for_manifest(streaming_manifest, budget=budget)
+        slab_cursor = _PackedBufferSlabCursor(buf_sizes, device=sync_dev)
 
-    if partition.extra_buffers:
-        _send_engine_loaded_buffers(ep_layers, forwarder, model_config, buffer_entries=partition.extra_buffers)
+    def send_globals() -> None:
+        if partition.large_global_dense:
+            open_buf = slab_cursor is not None and slab_cursor.has_open_buffer()
+            global_cuts = (
+                packed_group_ends(
+                    [p.numel() * p.element_size() for _, p in partition.large_global_dense], budget=budget
+                )
+                if not folds and not open_buf
+                else None
+            )
+            for name, data, is_owned in iter_gathered_dense_weights(
+                partition.large_global_dense,
+                folds,
+                dst=forwarding_rank,
+                retain=(forwarder is not None),
+                stream=stream,
+                guard=guard,
+                group_ends=global_cuts,
+            ):
+                if forwarder is not None and data is not None:
+                    if slab_cursor is not None:
+                        if slab_cursor.has_open_buffer():
+                            data = slab_cursor.copy_tensor(data)
+                            is_owned = True
+                        else:
+                            slab_cursor.skip_bytes(data.nbytes)
+                    forwarder.send(name, data, owned=is_owned)
+                del data
+
+        if partition.extra_buffers:
+            for layer_name, layer, attr in partition.extra_buffers:
+                buf = _engine_loaded_buffer(layer, attr)
+                live_ptr = to_local(buf).untyped_storage().data_ptr()
+                data = materialize_dtensor(buf)
+                if forwarder is not None:
+                    is_owned = data.untyped_storage().data_ptr() != live_ptr
+                    if slab_cursor is not None:
+                        if slab_cursor.has_open_buffer():
+                            data = slab_cursor.copy_tensor(data)
+                            is_owned = True
+                        else:
+                            slab_cursor.skip_bytes(data.nbytes)
+                    forwarder.send(f"{layer_name}.{attr}", data, owned=is_owned)
+                del data
+
+    if put_globals_first:
+        send_globals()
 
     # Chunk EP layers deterministically across all ranks so pre-gathered dense buckets stay <= 1 GiB peak VRAM.
     layer_list = list(ep_layers.items())
@@ -787,6 +834,7 @@ def _send_interleaved_ep_and_dense(
                 dst=forwarding_rank,
                 stream=ep_stream,
                 prefix_tensors=prefix,
+                slab_cursor=slab_cursor,
             )
             _issued.append(guard.run(gather) if retain else gather())
             del prefix
@@ -823,6 +871,9 @@ def _send_interleaved_ep_and_dense(
             del prefix_views, gathered
         dense_buckets.clear()
 
+    if not put_globals_first:
+        send_globals()
+
     _reject_unpushed_folds(model, folds, all_dense_ids)
     if forwarder is not None:
         forwarder.flush()
@@ -840,13 +891,13 @@ def _try_begin_streaming_update(
     all_ep_layers: dict[str, EPMoELayerBase] | None = None,
     buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
     interleave_dense: bool = False,
-) -> bool:
+) -> list[tuple[str, torch.dtype, tuple[int, ...]]] | None:
     """Enable overlapped multi-buffer vLLM streaming when the sender supports it and the manifest is static."""
     if forwarder.has_conversions or hand_sliced_suffixes(model):
-        return False
+        return None
     checker = getattr(sender, "supports_streaming_manifest", None)
     if not (callable(checker) and checker()):
-        return False
+        return None
     manifest = plan_streaming_manifest(
         ep_layers,
         dense_items,
@@ -860,8 +911,8 @@ def _try_begin_streaming_update(
     if manifest:
         sender.begin_streaming_update(manifest)
         forwarder.enable_streaming()
-        return True
-    return False
+        return manifest
+    return None
 
 
 def gather_and_send_weights(
@@ -933,8 +984,9 @@ def gather_and_send_weights(
 
     can_interleave = bool(active_ep) and fp8_plan is None and not hand_sliced_suffixes(model)
     interleaved_streaming = False
+    streaming_manifest: list[tuple[str, torch.dtype, tuple[int, ...]]] | None = None
     if forwarder is not None and sender is not None and fp8_plan is None:
-        started = guard.run(
+        streaming_manifest = guard.run(
             partial(
                 _try_begin_streaming_update,
                 sender,
@@ -949,7 +1001,7 @@ def gather_and_send_weights(
                 interleave_dense=can_interleave,
             )
         )
-        interleaved_streaming = bool(started) and can_interleave
+        interleaved_streaming = bool(streaming_manifest) and can_interleave
 
     if can_interleave and dist.is_initialized() and dist.get_world_size() > 1:
         flag = torch.tensor([1 if interleaved_streaming else 0], dtype=torch.uint8, device=collective_device())
@@ -969,6 +1021,7 @@ def gather_and_send_weights(
             all_dense_ids=all_dense_ids,
             peft_prefix=peft_prefix,
             buffer_entries=active_buffers,
+            streaming_manifest=streaming_manifest,
         )
     else:
         _send_ep_expert_weights(active_ep, forwarder, guard)

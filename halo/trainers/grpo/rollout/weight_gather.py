@@ -26,6 +26,11 @@ from halo.runtime.collectives import group_holds_rank, nccl_safe_broadcast
 from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import get_global_rank
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    STREAM_SLICE_BYTES,
+    packed_group_ends,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -475,6 +480,129 @@ def _copy_prefix_into_slab(
     return prefix_views, offset
 
 
+def _packed_buffer_sizes(
+    sizes: Sequence[int], budget: int = PACKED_BUFFER_BYTES, slice_bytes: int = STREAM_SLICE_BYTES
+) -> list[int]:
+    """Exact byte size of each packed buffer produced by ``sizes`` under vLLM 0.32.0's consumer cut rule."""
+    if not sizes:
+        return []
+    ends = packed_group_ends(sizes, budget=budget, slice_bytes=slice_bytes)
+    buf_sizes: list[int] = []
+    acc = 0
+    for idx, nbytes in enumerate(sizes):
+        acc += nbytes
+        if idx in ends:
+            buf_sizes.append(acc)
+            acc = 0
+    return buf_sizes
+
+
+def packed_buffer_sizes_for_manifest(
+    manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]],
+    *,
+    budget: int = PACKED_BUFFER_BYTES,
+    slice_bytes: int = STREAM_SLICE_BYTES,
+) -> list[int]:
+    """Exact packed buffer byte sizes for a declared streaming ``manifest``."""
+    sizes: list[int] = []
+    for _, dtype, shape in manifest:
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        sizes.append(numel * dtype.itemsize)
+    return _packed_buffer_sizes(sizes, budget=budget, slice_bytes=slice_bytes)
+
+
+class _PackedBufferSlabCursor:
+    """Rank-0 slab allocator aligned 1:1 to vLLM 0.32.0's packed buffer boundaries so multi-layer buffers (e.g.
+    2 layers at ``HALO_WEIGHT_SYNC_PACKED_MB=2176`` or 3 layers at ``4096``) share one contiguous byte buffer and
+    pack with zero ``torch.cat`` copies."""
+
+    def __init__(self, buf_sizes: Sequence[int], device: torch.device | str):
+        self._buf_sizes = list(buf_sizes)
+        self._device = torch.device(device)
+        self._buf_idx = 0
+        self._offset = 0
+        self._cur_slab: torch.Tensor | None = None
+
+    def skip_bytes(self, total_bytes: int) -> None:
+        """Advance past leading buffers already produced by another path (e.g. ``large_global_dense``)."""
+        remaining = total_bytes
+        while remaining > 0:
+            if self._buf_idx >= len(self._buf_sizes):
+                raise RuntimeError("Packed buffer slab cursor exhausted while skipping leading tensors.")
+            avail = self._buf_sizes[self._buf_idx] - self._offset
+            if remaining < avail:
+                self._offset += remaining
+                return
+            remaining -= avail
+            self._cur_slab = None
+            self._offset = 0
+            self._buf_idx += 1
+
+    def has_open_buffer(self) -> bool:
+        return self._cur_slab is not None and self._offset > 0
+
+    def remaining_in_current_buffer(self) -> int:
+        if self._buf_idx >= len(self._buf_sizes):
+            return 0
+        return self._buf_sizes[self._buf_idx] - self._offset
+
+    def abandon(self) -> None:
+        self._cur_slab = None
+
+    def _ensure_slab(self) -> torch.Tensor:
+        if self._cur_slab is None:
+            if self._buf_idx >= len(self._buf_sizes):
+                raise RuntimeError("Packed buffer slab cursor ran past declared buffer count.")
+            self._cur_slab = torch.empty(self._buf_sizes[self._buf_idx], dtype=torch.uint8, device=self._device)
+            self._offset = 0
+        return self._cur_slab
+
+    def _advance(self, nbytes: int) -> None:
+        self._offset += nbytes
+        if self._offset == self._buf_sizes[self._buf_idx]:
+            self._cur_slab = None
+            self._offset = 0
+            self._buf_idx += 1
+        elif self._offset > self._buf_sizes[self._buf_idx]:
+            raise RuntimeError(
+                f"Tensor ({nbytes} B) overran packed buffer {self._buf_idx} "
+                f"(offset={self._offset} > size={self._buf_sizes[self._buf_idx]})."
+            )
+
+    def next_slice(self, nbytes: int, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+        slab = self._ensure_slab()
+        start = self._offset
+        end = start + nbytes
+        self._advance(nbytes)
+        return slab[start:end].view(dtype).view(shape)
+
+    def copy_prefix(self, prefix_tensors: Sequence[tuple[str, torch.Tensor]]) -> list[tuple[str, torch.Tensor]]:
+        if not prefix_tensors:
+            return []
+        prefix_bytes = sum(t.nbytes for _, t in prefix_tensors)
+        if prefix_bytes <= self.remaining_in_current_buffer():
+            slab = self._ensure_slab()
+            start = self._offset
+            views, copied = _copy_prefix_into_slab(slab[start : start + prefix_bytes], prefix_tensors)
+            self._advance(copied)
+            return views
+        views = []
+        for pname, ptensor in prefix_tensors:
+            pview = self.next_slice(ptensor.nbytes, ptensor.dtype, tuple(ptensor.shape))
+            if ptensor.nbytes:
+                pview.copy_(ptensor)
+            views.append((pname, pview))
+        return views
+
+    def copy_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+        dst = self.next_slice(tensor.nbytes, tensor.dtype, tuple(tensor.shape))
+        if tensor.nbytes:
+            dst.copy_(tensor)
+        return dst
+
+
 def _gather_ep_direct_to_slab(
     layer: EPMoELayerBase,
     layout: ExpertLayout,
@@ -483,9 +611,11 @@ def _gather_ep_direct_to_slab(
     retain: bool,
     dst: int,
     prefix_tensors: Sequence[tuple[str, torch.Tensor]] = (),
+    slab_cursor: _PackedBufferSlabCursor | None = None,
 ) -> tuple[list[tuple[str, torch.Tensor]], dict[str, torch.Tensor]] | None:
-    """COLLECTIVE over ``dispatch_ep_group``. Allocate one contiguous wire slab on ``dst`` covering ``prefix_tensors``
-    plus all hub-layout EP tensors in biases-first order, write ``dst``'s own shards directly into the slab (via
+    """COLLECTIVE over ``dispatch_ep_group``. Allocate one contiguous wire slab on ``dst`` (or draw aligned slices
+    from ``slab_cursor`` when multiple layers share one packed buffer) covering ``prefix_tensors`` plus all
+    hub-layout EP tensors in ascending size order, write ``dst``'s own shards directly into the slab (via
     ``torch.stack(..., out=...)``), coalesce small biases into one broadcast, and receive remote ranks' large shards
     straight into their final slab slices with zero intermediate copies. Returns ``None`` for unsupported layouts."""
     group, ep_size = layer.ep_config.dispatch_ep_group, layer.ep_config.ep_size
@@ -508,32 +638,43 @@ def _gather_ep_direct_to_slab(
         my_pos = 0
         dst_pos = 0
 
-    slab: torch.Tensor | None = None
+    slab_ok = False
     failure: torch.cuda.OutOfMemoryError | None = None
     prefix_views: list[tuple[str, torch.Tensor]] = []
     full_views: dict[str, torch.Tensor] = {}
 
     if want_slab:
-        prefix_bytes = sum(t.nbytes for _, t in prefix_tensors)
-        total_bytes = prefix_bytes + sum(spec.full_nbytes for spec in specs)
         try:
-            slab = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+            if slab_cursor is not None:
+                prefix_views = slab_cursor.copy_prefix(prefix_tensors)
+                for spec in specs:
+                    view = slab_cursor.next_slice(spec.full_nbytes, spec.dtype, spec.full_shape)
+                    full_views[spec.hub_key] = view
+                    e_local = spec.local_shape[0]
+                    _write_local_spec_into(spec, local, view[dst_pos * e_local : (dst_pos + 1) * e_local])
+            else:
+                prefix_bytes = sum(t.nbytes for _, t in prefix_tensors)
+                total_bytes = prefix_bytes + sum(spec.full_nbytes for spec in specs)
+                slab = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+                prefix_views, offset = _copy_prefix_into_slab(slab, prefix_tensors)
+                for spec in specs:
+                    end = offset + spec.full_nbytes
+                    view = slab[offset:end].view(spec.dtype).view(spec.full_shape)
+                    full_views[spec.hub_key] = view
+                    e_local = spec.local_shape[0]
+                    _write_local_spec_into(spec, local, view[dst_pos * e_local : (dst_pos + 1) * e_local])
+                    offset = end
+            slab_ok = True
         except torch.cuda.OutOfMemoryError as oom:
             # Stay in step with remote ranks' collectives before re-raising on dst.
+            if slab_cursor is not None:
+                slab_cursor.abandon()
+            prefix_views = []
+            full_views = {}
             if ep_size <= 1:
                 raise
             failure = oom
-            slab = None
-
-    if slab is not None:
-        prefix_views, offset = _copy_prefix_into_slab(slab, prefix_tensors)
-        for spec in specs:
-            end = offset + spec.full_nbytes
-            view = slab[offset:end].view(spec.dtype).view(spec.full_shape)
-            full_views[spec.hub_key] = view
-            e_local = spec.local_shape[0]
-            _write_local_spec_into(spec, local, view[dst_pos * e_local : (dst_pos + 1) * e_local])
-            offset = end
+            slab_ok = False
 
     if ep_size > 1:
         small_specs = [spec for spec in specs if spec.local_nbytes < _SMALL_EP_COALESCE_BYTES]
@@ -555,7 +696,7 @@ def _gather_ep_direct_to_slab(
                         _write_local_spec_into(spec, local, small_buf[off:end].view(spec.dtype).view(spec.local_shape))
                         off = end
                 nccl_safe_broadcast(small_buf, src=src_global, group=group)
-                if slab is not None:
+                if slab_ok:
                     off = 0
                     for spec in small_specs:
                         end = off + spec.local_nbytes
@@ -575,7 +716,7 @@ def _gather_ep_direct_to_slab(
                     continue
                 if my_pos == src_pos:
                     buf = _materialize_local_spec_for_send(spec, local)
-                elif slab is not None:
+                elif slab_ok:
                     buf = full_views[spec.hub_key][src_pos * e_local : (src_pos + 1) * e_local]
                 else:
                     if scratch is None:
@@ -641,6 +782,7 @@ def start_fast_ep_gather(
     dst: int,
     stream: torch.cuda.Stream | None,
     prefix_tensors: Sequence[tuple[str, torch.Tensor]] = (),
+    slab_cursor: _PackedBufferSlabCursor | None = None,
 ) -> _FastExpertGather:
     """COLLECTIVE. Pre-transform each rank's local experts in parallel and gather directly into one contiguous wire
     slab on ``dst`` (carrying optional ``prefix_tensors`` such as the layer's dense weights at the front), overlapping
@@ -682,7 +824,13 @@ def start_fast_ep_gather(
             local[attr] = tensor
 
         direct = _gather_ep_direct_to_slab(
-            layer, layout, local, retain=retain, dst=dst, prefix_tensors=prefix_tensors if retain else ()
+            layer,
+            layout,
+            local,
+            retain=retain,
+            dst=dst,
+            prefix_tensors=prefix_tensors if retain else (),
+            slab_cursor=slab_cursor if retain else None,
         )
         if stream is not None and retain:
             for _, ptensor in prefix_tensors:
@@ -1216,6 +1364,32 @@ def _predict_buffer_entry(
     return (full_name, buf.dtype, tuple(buf.shape))
 
 
+def globals_close_cleanly(
+    large_global_dense: Sequence[tuple[str, torch.nn.Parameter]],
+    extra_buffers: Sequence[tuple[str, EPMoELayerBase, str]],
+    *,
+    budget: int = PACKED_BUFFER_BYTES,
+) -> bool:
+    """Whether ``large_global_dense`` + ``extra_buffers`` close a packed buffer with zero residual bytes entering EP
+    layer 0 (rank-uniform via ``HALO_WEIGHT_SYNC_PACKED_MB``). When ``False`` (e.g. ``PACKED_MB=4096`` where
+    ``embed_tokens + lm_head = 2.16 GiB <= 4 GiB``), placing globals at the tail lets EP layers start at offset 0 and
+    flush cleanly on exact whole-layer boundaries."""
+    if not large_global_dense and not extra_buffers:
+        return True
+    group = 0
+    for _, param in large_global_dense:
+        group += _param_full_bytes(param)
+        if group > budget:
+            group = 0
+    for _, layer, attr in extra_buffers:
+        owner, _, leaf = attr.rpartition(".")
+        buf = getattr(layer.get_submodule(owner), leaf)
+        group += buf.numel() * buf.element_size()
+        if group > budget:
+            group = 0
+    return group == 0
+
+
 def plan_streaming_manifest(
     ep_layers: dict[str, EPMoELayerBase],
     dense_items: list[tuple[str, torch.nn.Parameter]],
@@ -1226,6 +1400,7 @@ def plan_streaming_manifest(
     all_ep_layers: Mapping[str, EPMoELayerBase] | None = None,
     buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
     interleave_dense: bool = False,
+    packed_budget: int | None = None,
 ) -> list[tuple[str, torch.dtype, tuple[int, ...]]] | None:
     """Predict the exact ordered ``(hub_name, dtype, shape)`` manifest for a BF16 push with no reverse converters or
     hand-sliced TP params, or ``None`` when any parameter cannot be predicted statically."""
@@ -1249,19 +1424,24 @@ def plan_streaming_manifest(
     manifest: list[tuple[str, torch.dtype, tuple[int, ...]]] = []
 
     if interleave_dense and ep_layers:
+        budget = PACKED_BUFFER_BYTES if packed_budget is None else packed_budget
         partition = partition_dense_by_ep_layer(ep_layers, dense_items, resolved_buffers)
+        put_globals_first = globals_close_cleanly(partition.large_global_dense, partition.extra_buffers, budget=budget)
+        global_entries: list[tuple[str, torch.dtype, tuple[int, ...]]] = []
         for name, param in partition.large_global_dense:
             entry = _predict_dense_entry(name, param, rename_ep_layers, peft_prefix, sync_device)
             if entry is None:
                 return None
             if entry is not False:
-                manifest.append(entry)
+                global_entries.append(entry)
         for layer_name, layer, attr in partition.extra_buffers:
             entry = _predict_buffer_entry(layer_name, layer, attr, peft_prefix, sync_device)
             if entry is None:
                 return None
             if entry is not False:
-                manifest.append(entry)
+                global_entries.append(entry)
+        if put_globals_first:
+            manifest.extend(global_entries)
         for layer_name, layer in ep_layers.items():
             if not supports_fast_ep_gather(layer):
                 return None
@@ -1281,6 +1461,8 @@ def plan_streaming_manifest(
             if layer_entries is None:
                 return None
             manifest.extend(layer_entries)
+        if not put_globals_first:
+            manifest.extend(global_entries)
         return manifest
 
     for layer_name, layer in ep_layers.items():

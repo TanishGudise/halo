@@ -619,7 +619,8 @@ def _interleaved_e2e_worker(rank: int, out_dir: str) -> None:
 
     guard = weight_push.DeferredRankFailure("interleaved e2e test")
     try:
-        # Compute predicted manifest order (using _predict_ep_layer_manifest + partition order).
+        # Compute predicted manifest order (packed_budget=200 so embed_tokens/lm_head 256 B > 200 B close cleanly first).
+        test_budget = 200
         expected_manifest: list[tuple[str, torch.dtype, tuple[int, ...]]] = []
         for n, p in partition.large_global_dense:
             expected_manifest.append((n, p.dtype, tuple(p.shape)))
@@ -643,6 +644,8 @@ def _interleaved_e2e_worker(rank: int, out_dir: str) -> None:
             all_ep_layers=ep_layers,
             all_dense_ids=set(),
             peft_prefix=None,
+            streaming_manifest=expected_manifest if rank == 0 else None,
+            packed_budget=test_budget,
         )
         guard.reject()
     finally:
@@ -1033,6 +1036,152 @@ def _packed_cuts_zero_cat_worker(rank: int, out_dir: str) -> None:
 def test_dense_gather_cut_at_packed_group_ends_packs_with_zero_cat(tmp_path):
     run_gloo_ranks(_packed_cuts_zero_cat_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
     assert int((tmp_path / "cats.txt").read_text()) == 0
+
+
+@pytest.mark.parametrize(
+    ("packed_mb", "expect_whole_layer_bounds", "expected_buffers"),
+    [
+        (1024, True, 26),  # 1 whole layer/buf: embed + lm_head + 24 layers
+        (2048, False, 17),  # 0 torch.cat & 0 split dense modules even in dead-zone 2048 MiB
+        (2176, True, 13),  # 2 whole layers/buf sweet spot: (embed+lm_head) + 12 pairs (2x fewer params_dict rebuilds)
+        (3200, False, 11),  # 0 torch.cat & 0 split dense modules at 3200 MiB (globals moved to tail)
+        (4096, True, 9),  # 3 whole layers/buf sweet spot: 8 triples + (embed+lm_head) tail (3x fewer rebuilds)
+    ],
+)
+def test_gpt_oss_24layer_zero_cat_and_layer_boundaries_across_packed_mb(
+    monkeypatch, packed_mb, expect_whole_layer_bounds, expected_buffers
+):
+    # Exact GPT-OSS-20B 24-layer proportions scaled at 1 MiB -> 16 bytes (bf16 = 2 B/elem).
+    scale = 16
+    budget = packed_mb * scale
+    embed_shape = (8837,)  # 17,674 B == 1104.6 MiB
+    lm_head_shape = (8837,)
+    norm_shape = (1,)  # 2 B
+    dense_shapes = [
+        ("self_attn.q_proj.weight", (101,)),
+        ("self_attn.k_proj.weight", (101,)),
+        ("self_attn.v_proj.weight", (101,)),
+        ("self_attn.o_proj.weight", (101,)),
+    ]
+    ep_shapes = [
+        ("mlp.experts.gate_up_proj_bias", (2,)),
+        ("mlp.experts.down_proj_bias", (2,)),
+        ("mlp.experts.down_proj", (4050,)),
+        ("mlp.experts.gate_up_proj", (8100,)),
+    ]
+
+    torch.manual_seed(42)
+    globals_list = [
+        ("model.embed_tokens.weight", torch.randn(embed_shape, dtype=torch.bfloat16)),
+        ("lm_head.weight", torch.randn(lm_head_shape, dtype=torch.bfloat16)),
+    ]
+    globals_params = [(n, nn.Parameter(t)) for n, t in globals_list]
+    put_globals_first = weight_gather.globals_close_cleanly(globals_params, [], budget=budget)
+
+    layers_data: list[tuple[list[tuple[str, torch.Tensor]], list[tuple[str, torch.Tensor]]]] = []
+    for layer_idx in range(24):
+        prefix = []
+        if layer_idx == 0:
+            prefix.append(("model.norm.weight", torch.randn(norm_shape, dtype=torch.bfloat16)))
+        for suffix, shp in dense_shapes:
+            prefix.append((f"model.layers.{layer_idx}.{suffix}", torch.randn(shp, dtype=torch.bfloat16)))
+        ep = [
+            (f"model.layers.{layer_idx}.{suffix}", torch.randn(shp, dtype=torch.bfloat16)) for suffix, shp in ep_shapes
+        ]
+        layers_data.append((prefix, ep))
+
+    ordered_originals: list[tuple[str, torch.Tensor]] = []
+    if put_globals_first:
+        ordered_originals.extend(globals_list)
+    for prefix, ep in layers_data:
+        ordered_originals.extend(prefix)
+        ordered_originals.extend(ep)
+    if not put_globals_first:
+        ordered_originals.extend(globals_list)
+
+    manifest = [(n, t.dtype, tuple(t.shape)) for n, t in ordered_originals]
+    buf_sizes = weight_gather.packed_buffer_sizes_for_manifest(manifest, budget=budget)
+    assert len(buf_sizes) == expected_buffers, (
+        f"PACKED_MB={packed_mb}: expected {expected_buffers} buffers, got {len(buf_sizes)}"
+    )
+
+    client, comm, declared = _make_streaming_client(monkeypatch, packed_budget=budget)
+    cursor = weight_gather._PackedBufferSlabCursor(buf_sizes, device="cpu")
+
+    cat_calls = 0
+    orig_cat = torch.cat
+
+    def counting_cat(*args, **kwargs):
+        nonlocal cat_calls
+        cat_calls += 1
+        return orig_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", counting_cat)
+    client.begin_streaming_update(manifest)
+    if put_globals_first:
+        for n, t in globals_list:
+            client.stream_named_param(n, cursor.copy_tensor(t), owned=True)
+    for prefix, ep in layers_data:
+        for n, pv in cursor.copy_prefix(prefix):
+            client.stream_named_param(n, pv, owned=True)
+        for n, et in ep:
+            client.stream_named_param(n, cursor.copy_tensor(et), owned=True)
+    if not put_globals_first:
+        for n, t in globals_list:
+            client.stream_named_param(n, cursor.copy_tensor(t), owned=True)
+    client.finish_weight_update()
+
+    assert cat_calls == 0, f"PACKED_MB={packed_mb}: expected 0 torch.cat copies, got {cat_calls}"
+    assert len(declared) == 1
+    assert len(comm.broadcasts) == expected_buffers
+
+    buf_iter = iter(buf for _, buf in comm.broadcasts)
+    unpacked: dict[str, torch.Tensor] = {}
+    grp: list[tuple[str, list[int], torch.dtype, int]] = []
+    grp_bytes = 0
+    buf_name_lists: list[list[str]] = []
+
+    def consume() -> None:
+        nonlocal grp, grp_bytes
+        if not grp:
+            return
+        raw = next(buf_iter)
+        assert raw.numel() == grp_bytes
+        buf_name_lists.append([n for n, _, _, _ in grp])
+        for (n, shp, dt, _), sl in zip(grp, raw.split([sz for _, _, _, sz in grp]), strict=True):
+            unpacked[n] = sl.contiguous().view(dt).view(shp)
+        grp, grp_bytes = [], 0
+
+    for n, dt, shp in manifest:
+        sz = int(torch.Size(shp).numel()) * dt.itemsize
+        grp.append((n, list(shp), dt, sz))
+        grp_bytes += sz
+        if grp_bytes > budget:
+            consume()
+    consume()
+    assert next(buf_iter, None) is None
+
+    for layer_idx in range(24):
+        dense_bufs = {
+            b_idx
+            for b_idx, names in enumerate(buf_name_lists)
+            if any(f"model.layers.{layer_idx}.self_attn." in nm for nm in names)
+        }
+        assert len(dense_bufs) == 1, (
+            f"PACKED_MB={packed_mb}: layer {layer_idx} dense weights split across {dense_bufs}"
+        )
+        if expect_whole_layer_bounds:
+            all_layer_bufs = {
+                b_idx
+                for b_idx, names in enumerate(buf_name_lists)
+                if any(nm.startswith(f"model.layers.{layer_idx}.") for nm in names)
+            }
+            assert len(all_layer_bufs) == 1, (
+                f"PACKED_MB={packed_mb}: layer {layer_idx} split across buffers {all_layer_bufs}"
+            )
+
+    for n, ref in ordered_originals:
+        assert torch.equal(unpacked[n], ref), f"PACKED_MB={packed_mb}: bit mismatch on {n}"
 
 
 if __name__ == "__main__":
