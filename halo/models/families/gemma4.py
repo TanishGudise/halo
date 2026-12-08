@@ -29,6 +29,7 @@ from halo.kernels.gemma4_fused_ops import (
     get_mlp_overlap_stream,
     join_fused_mlp_fwd_from_side,
     join_fused_mlp_overlap_v2,
+    mxfp8_gemma4_mlp_unfused,
     start_fused_mlp_fwd_on_side,
     start_fused_mlp_overlap_v2,
 )
@@ -38,6 +39,11 @@ from halo.kernels.gemma4_norms import (
     gemma4_rms_norm_forward,
 )
 from halo.kernels.gemma4_router import fused_gemma4_router_gate
+from halo.kernels.lowp.mxfp8_blackwell import (
+    can_run_native_mxfp8_dense,
+    gemma4_mxfp8_dense_enabled,
+    mxfp8_linear,
+)
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.families.gemma4_dense_graphs import (
     dense_graphs_enabled,
@@ -48,6 +54,7 @@ from halo.models.families.gemma4_dense_graphs import (
     unflatten_kwargs,
     whole_layer_graphable,
 )
+from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.families.gemma4_sac import (
     gemma4_adaptive_gc_enabled,
     gemma4_gc_safety_gib,
@@ -217,6 +224,35 @@ def _num_tokens(x: torch.Tensor) -> int:
     return x.numel() // x.shape[-1] if x.ndim >= 1 and x.shape[-1] > 0 else 0
 
 
+def _can_use_mxfp8_linear(module: object, x: torch.Tensor) -> bool:
+    """True when ``module`` is a plain bias-free ``nn.Linear`` eligible for Blackwell MXFP8 ``F.scaled_mm``."""
+    if not _plain_no_bias_linear(module):
+        return False
+    w = module.weight  # type: ignore[union-attr]
+    return can_run_native_mxfp8_dense(x, w.shape[1], w.shape[0])
+
+
+def _can_use_mxfp8_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
+    if not gemma4_mxfp8_dense_enabled() or _has_hooks(mlp):
+        return False
+    gate = getattr(mlp, "gate_proj", None)
+    up = getattr(mlp, "up_proj", None)
+    down = getattr(mlp, "down_proj", None)
+    if not (_can_use_mxfp8_linear(gate, x) and _can_use_mxfp8_linear(up, x) and _can_use_mxfp8_linear(down, x)):
+        return False
+    if gate.weight.shape != up.weight.shape:
+        return False
+    return _is_gelu_tanh_mlp(mlp)
+
+
+def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    if _can_use_fused_mlp(mlp, x):
+        return fused_gemma4_mlp(mlp, x)
+    if _can_use_mxfp8_mlp(mlp, x):
+        return mxfp8_gemma4_mlp_unfused(mlp, x)
+    return mlp(x)
+
+
 def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
     if not (_FUSED_MLP_ENABLED and x.is_cuda):
         return False
@@ -329,6 +365,9 @@ def _can_use_fused_qkv(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
     """Whether ``attn`` can run the fused QKV/QK projection + single-pass strided QKV-RMSNorm."""
     if not (_FUSED_QKV_ENABLED and hidden_states.is_cuda):
         return False
+    # Under HALO_GEMMA4_MXFP8_DENSE=1, q_proj runs in MXFP8 while k_proj/v_proj stay BF16 to protect loss_band.
+    if gemma4_mxfp8_dense_enabled():
+        return False
     if _num_tokens(hidden_states) < _FUSED_PROJ_MIN_TOKENS:
         return False
     if getattr(attn, "is_kv_shared_layer", False):
@@ -393,7 +432,7 @@ def _segment_a(
         float(router.scalar_root_size),
         float(layer.post_attention_layernorm.eps),
     )
-    mlp_out = fused_gemma4_mlp(layer.mlp, h_mlp) if _can_use_fused_mlp(layer.mlp, h_mlp) else layer.mlp(h_mlp)
+    mlp_out = _run_gemma4_mlp(layer.mlp, h_mlp)
     # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
     expert_scores = router.proj(h_router_flat)
     top_k_weights, top_k_index = fused_gemma4_router_gate(
@@ -598,7 +637,7 @@ def _decoder_layer_forward(upstream):
                 experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
                 mlp_out = exit_mlp_overlap_stream(mlp_out_side, side)
             else:
-                mlp_out = fused_gemma4_mlp(self.mlp, h_mlp) if use_fused_mlp else self.mlp(h_mlp)
+                mlp_out = _run_gemma4_mlp(self.mlp, h_mlp)
                 # Call router.proj as a module so any PEFT adapter or FSDP hook on the linear runs normally.
                 expert_scores = router.proj(h_router_flat)
                 top_k_weights, top_k_index = fused_gemma4_router_gate(
@@ -713,7 +752,9 @@ def _can_use_fused_gemma4_head(
     if not effective_skip:
         return False
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        return False
+        target = labels if shift_labels is None else shift_labels
+        if not full_step_graph_enabled() or target is None or target.numel() > full_step_graph_max_tokens():
+            return False
     if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
         return False
     if kwargs.get("return_dict") is False or kwargs.get("use_token_scaling", False):
@@ -805,7 +846,10 @@ def _attention_forward(upstream):
         use_fused_qkv = _can_use_fused_qkv(self, hidden_states)
         use_fast_sliding = _can_use_fast_sliding_attn(self, hidden_states, attention_mask, cache, kwargs)
         use_fast_global = _can_use_fast_global_attn(self, hidden_states, attention_mask, cache, kwargs)
-        if not (use_fused_qkv or use_fast_sliding or use_fast_global):
+        mxfp8_dense = gemma4_mxfp8_dense_enabled()
+        use_mxfp8_q = mxfp8_dense and _can_use_mxfp8_linear(getattr(self, "q_proj", None), hidden_states)
+        use_mxfp8_o = mxfp8_dense and _can_use_mxfp8_linear(getattr(self, "o_proj", None), hidden_states)
+        if not (use_fused_qkv or use_fast_sliding or use_fast_global or use_mxfp8_q or use_mxfp8_o):
             return upstream(
                 self,
                 hidden_states,
@@ -861,7 +905,8 @@ def _attention_forward(upstream):
                 query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
                 key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
         else:
-            query_states = self.q_proj(hidden_states).view(hidden_shape)
+            q_proj_out = mxfp8_linear(hidden_states, self.q_proj.weight) if use_mxfp8_q else self.q_proj(hidden_states)
+            query_states = q_proj_out.view(hidden_shape)
             query_states = self.q_norm(query_states)
             query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
             if self.is_kv_shared_layer:
@@ -890,7 +935,9 @@ def _attention_forward(upstream):
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                attn_output = self.o_proj(attn_output)
+                attn_output = (
+                    mxfp8_linear(attn_output, self.o_proj.weight) if use_mxfp8_o else self.o_proj(attn_output)
+                )
                 return attn_output, None
 
         if use_fast_global and query_states.shape[1] == key_states.shape[1]:
@@ -906,7 +953,9 @@ def _attention_forward(upstream):
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                attn_output = self.o_proj(attn_output)
+                attn_output = (
+                    mxfp8_linear(attn_output, self.o_proj.weight) if use_mxfp8_o else self.o_proj(attn_output)
+                )
                 return attn_output, None
 
         # Fallback / global D=512 path: [B, H, S, D] layout into ALL_ATTENTION_FUNCTIONS (sdpa_flex_sliding / sdpa).
@@ -935,7 +984,7 @@ def _attention_forward(upstream):
         )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
+        attn_output = mxfp8_linear(attn_output, self.o_proj.weight) if use_mxfp8_o else self.o_proj(attn_output)
         return attn_output, attn_weights
 
     return forward

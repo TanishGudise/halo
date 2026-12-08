@@ -14,6 +14,7 @@ import torch.distributed as dist
 from halo.env import env_flag, env_positive_int
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_tail_mask import mask_past_end, mask_past_end_backward
 
 EP2_SYNC_FREE_ENV = "HALO_EP2_SYNC_FREE"
 EP2_SYNC_FREE_TOKENS_ENV = "HALO_EP2_SYNC_FREE_TOKENS"
@@ -32,12 +33,14 @@ def ep2_sync_free_tokens() -> int:
     return env_positive_int(EP2_SYNC_FREE_TOKENS_ENV, DEFAULT_SYNC_FREE_TOKENS)
 
 
-def fits_sync_free_exchange(num_tokens: int, group: dist.ProcessGroup) -> bool:
+def fits_sync_free_exchange(num_tokens: int, group: dist.ProcessGroup, *, max_tokens: int | None = None) -> bool:
     """COLLECTIVE the first time a group sees ``num_tokens``. Whether a micro-batch of ``num_tokens`` per rank takes the
-    exchange rather than DeepEP: at most :func:`ep2_sync_free_tokens`, a choice every rank makes alike once their
-    counts are checked equal (a rank on the other exchange would wait in a collective its peer never enters)."""
+    exchange rather than DeepEP: at most ``max_tokens`` (default :func:`ep2_sync_free_tokens`), a choice every rank
+    makes alike once their counts are checked equal (a rank on the other exchange would wait in a collective its peer
+    never enters)."""
     _check_equal_tokens(num_tokens, group)
-    return num_tokens <= ep2_sync_free_tokens()
+    cap = ep2_sync_free_tokens() if max_tokens is None else max_tokens
+    return num_tokens <= cap
 
 
 class _AllGatherRows(torch.autograd.Function):
@@ -126,6 +129,7 @@ def sync_free_expert_exchange(
     experts_per_rank: int,
     expert_ffn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     out_dtype: torch.dtype,
+    max_tokens: int | None = None,
 ) -> torch.Tensor:
     """``[N, H]``: each of this rank's tokens summed over its ``top_k`` experts on every rank, ``w * ffn(x)``.
 
@@ -134,7 +138,7 @@ def sync_free_expert_exchange(
     the local experts over rows sorted by expert, ``offs`` the int32 group ends; rows past the last end belong to no
     local expert and are discarded."""
     num_tokens = x.shape[0]
-    capacity = ep2_sync_free_tokens()
+    capacity = ep2_sync_free_tokens() if max_tokens is None else max_tokens
     if num_tokens > capacity:
         raise RuntimeError(
             f"{EP2_SYNC_FREE_ENV}=1 takes at most {EP2_SYNC_FREE_TOKENS_ENV}={capacity} tokens per rank, got "
@@ -155,14 +159,12 @@ def sync_free_expert_exchange(
     )
     sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map)
     expert_offs = offs[:experts_per_rank]
-    # A grouped GEMM writes nothing for rows past the last group end (the other rank's slots), in its output and in
-    # its input's gradient alike. Both are masked: the output before the weighted sum reads it, and the input so the
-    # gradient the permute scatters back into those slots' tokens is zero, not whatever that memory held.
-    rows = torch.arange(sorted_tokens.shape[0], device=sorted_tokens.device)
-    in_group = (rows < expert_offs[-1]).unsqueeze(-1)
-    sorted_tokens = torch.where(in_group, sorted_tokens, torch.zeros_like(sorted_tokens))
+    # A grouped GEMM ignores rows past expert_offs[-1] in forward and leaves them uninitialized in expert_out and in
+    # grad_sorted_tokens. Masking only the sentinel tail in-place avoids 4x full-tensor allocations & HBM copies.
+    end_row = expert_offs[-1]
+    sorted_tokens = mask_past_end_backward(sorted_tokens, end_row)
     expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids.clamp(max=experts_per_rank - 1))
-    expert_out = torch.where(in_group, expert_out, torch.zeros_like(expert_out))
+    expert_out = mask_past_end(expert_out, end_row)
     partial = MoEWeightedUnpermute.apply(
         expert_out.to(out_dtype).contiguous(),
         sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(out_dtype),

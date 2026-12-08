@@ -15,6 +15,12 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, wide_dtype
+from halo.kernels.lowp.mxfp8_blackwell import (
+    can_run_native_mxfp8_dense,
+    gemma4_mxfp8_dense_enabled,
+    mxfp8_fused_gate_up_linear,
+    mxfp8_linear,
+)
 
 try:
     import triton
@@ -266,9 +272,28 @@ def _packed_gelu_tanh_bwd(gate_up: torch.Tensor, grad_out: torch.Tensor) -> torc
 
 def fused_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` via one fused gate+up GEMM, packed tanh-GeGLU, and ``down_proj``."""
-    gate_up = fused_gate_up_linear(x, mlp.gate_proj.weight, mlp.up_proj.weight)
+    w_gate = mlp.gate_proj.weight
+    w_up = mlp.up_proj.weight
+    w_down = mlp.down_proj.weight
+    if (
+        gemma4_mxfp8_dense_enabled()
+        and can_run_native_mxfp8_dense(x, w_gate.shape[1], w_gate.shape[0])
+        and can_run_native_mxfp8_dense(x, w_down.shape[1], w_down.shape[0])
+    ):
+        gate_up = mxfp8_fused_gate_up_linear(x, w_gate, w_up)
+        activated = _packed_gelu_tanh(gate_up)
+        return mxfp8_linear(activated, w_down)
+    gate_up = fused_gate_up_linear(x, w_gate, w_up)
     activated = _packed_gelu_tanh(gate_up)
-    return F.linear(activated, mlp.down_proj.weight)
+    return F.linear(activated, w_down)
+
+
+def mxfp8_gemma4_mlp_unfused(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run ``Gemma4TextMLP`` with separate Blackwell MXFP8 ``gate_proj``, ``up_proj``, and ``down_proj``."""
+    gate = mxfp8_linear(x, mlp.gate_proj.weight)
+    up = mxfp8_linear(x, mlp.up_proj.weight)
+    activated = F.gelu(gate, approximate="tanh") * up
+    return mxfp8_linear(activated, mlp.down_proj.weight)
 
 
 class _FusedGemma4MLPFwdJoin(torch.autograd.Function):
@@ -3754,6 +3779,137 @@ def _fast_gemma4_lm_head_ce(
     return loss, token_accuracy
 
 
+_CAPTURE_CE_CHUNK_TOKENS = 1024
+
+
+class _CaptureSafeChunkedLMHeadCE(torch.autograd.Function):
+    """CUDA-graph-capturable chunked LM-head + softcap + CE (zero host syncs, <=3.2 GiB transient logits up to 4096 tok).
+
+    Forward and backward process fixed ``chunk_size`` (default 1024) token slices so ``2048x1`` and ``4096x1``
+    never materialize ``[4096, 262144]`` fp32 logits (~12.9 GiB), while matching upstream ``F.linear -> tanh softcap
+    -> F.cross_entropy`` with exact fp32 weight-gradient accumulation.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h_flat: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        shift_flat: torch.Tensor,
+        softcap: float | None,
+        ignore_index: int,
+        denom_override: torch.Tensor | None,
+        return_token_accuracy: bool,
+        chunk_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        n_tokens = h_flat.shape[0]
+        device = h_flat.device
+        loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        correct_sum = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
+        valid_count = (shift_flat != ignore_index).sum(dtype=torch.float32)
+        if denom_override is not None:
+            effective_denom = denom_override.to(device=device, dtype=torch.float32).reshape(())
+        else:
+            effective_denom = valid_count.clamp(min=1.0)
+
+        with torch.no_grad():
+            for start in range(0, n_tokens, chunk_size):
+                end = min(start + chunk_size, n_tokens)
+                h_c = h_flat[start:end]
+                t_c = shift_flat[start:end]
+                logits = F.linear(h_c, lm_head_weight)
+                if softcap is not None:
+                    logits = torch.tanh(logits / softcap) * softcap
+                loss_sum = loss_sum + F.cross_entropy(logits.float(), t_c, ignore_index=ignore_index, reduction="sum")
+                if correct_sum is not None:
+                    valid_c = t_c != ignore_index
+                    correct_sum = correct_sum + ((logits.argmax(dim=-1) == t_c) & valid_c).sum(dtype=torch.float32)
+
+        loss = loss_sum / effective_denom
+        token_accuracy = correct_sum / valid_count.clamp(min=1.0) if correct_sum is not None else None
+        ctx.save_for_backward(h_flat, lm_head_weight, shift_flat, effective_denom)
+        ctx.softcap = softcap
+        ctx.ignore_index = ignore_index
+        ctx.chunk_size = chunk_size
+        return loss, token_accuracy
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor, grad_acc: torch.Tensor | None):
+        h_flat, lm_head_weight, shift_flat, effective_denom = ctx.saved_tensors
+        softcap = ctx.softcap
+        ignore_index = ctx.ignore_index
+        chunk_size = ctx.chunk_size
+        n_tokens = h_flat.shape[0]
+        w_dtype = lm_head_weight.dtype
+
+        d_h = torch.empty_like(h_flat) if ctx.needs_input_grad[0] else None
+        d_w = torch.zeros_like(lm_head_weight, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+        inv_denom = grad_loss.to(torch.float32) / effective_denom
+
+        for start in range(0, n_tokens, chunk_size):
+            end = min(start + chunk_size, n_tokens)
+            h_c = h_flat[start:end]
+            t_c = shift_flat[start:end]
+            logits_raw = F.linear(h_c, lm_head_weight)
+            if softcap is not None:
+                tanh_val = torch.tanh(logits_raw / softcap)
+                logits_f32 = (tanh_val * softcap).float()
+            else:
+                tanh_val = None
+                logits_f32 = logits_raw.float()
+            probs = torch.softmax(logits_f32, dim=-1)
+            valid_mask = t_c != ignore_index
+            safe_t = torch.where(valid_mask, t_c, torch.zeros_like(t_c))
+            probs.scatter_add_(
+                -1,
+                safe_t.unsqueeze(-1),
+                torch.where(valid_mask, -1.0, 0.0).to(torch.float32).unsqueeze(-1),
+            )
+            scale = (valid_mask.to(torch.float32) * inv_denom).unsqueeze(-1)
+            d_logits = probs * scale
+            if tanh_val is not None:
+                d_logits = d_logits * (1.0 - tanh_val.float().square())
+            d_logits_cast = d_logits.to(w_dtype)
+            if d_h is not None:
+                d_h[start:end] = torch.matmul(d_logits_cast, lm_head_weight)
+            if d_w is not None:
+                d_w.add_(torch.matmul(d_logits_cast.t(), h_c).float())
+
+        d_w_out = d_w.to(w_dtype) if d_w is not None else None
+        return d_h, d_w_out, None, None, None, None, None, None
+
+
+def capture_safe_chunked_lm_head_ce(
+    h_flat: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    shift_flat: torch.Tensor,
+    *,
+    softcap: float | None = None,
+    ignore_index: int = -100,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    return_token_accuracy: bool = False,
+    chunk_size: int = _CAPTURE_CE_CHUNK_TOKENS,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Chunked, zero-host-sync LM-head + softcap + CE for CUDA-graph capture (up to 4096 tokens/rank)."""
+    denom_override = None
+    if num_items_in_batch is not None:
+        denom_override = (
+            num_items_in_batch
+            if torch.is_tensor(num_items_in_batch)
+            else torch.tensor(float(num_items_in_batch), dtype=torch.float32, device=h_flat.device)
+        )
+    return _CaptureSafeChunkedLMHeadCE.apply(
+        h_flat.contiguous(),
+        lm_head_weight,
+        shift_flat.contiguous(),
+        softcap,
+        int(ignore_index),
+        denom_override,
+        bool(return_token_accuracy),
+        int(chunk_size),
+    )
+
+
 def fused_gemma4_lm_head_ce(
     hidden_states: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -3782,6 +3938,18 @@ def fused_gemma4_lm_head_ce(
     if h_flat.dtype != lm_head_weight.dtype:
         h_flat = h_flat.to(lm_head_weight.dtype)
 
+    # Under CUDA-graph capture (the full-step graph, off by default) the capture-safe chunked CE; otherwise the
+    # zero-sync fast path (HALO_GEMMA4_FAST_FLCE), then Liger.
+    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+        return capture_safe_chunked_lm_head_ce(
+            h_flat,
+            lm_head_weight,
+            shift_flat,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+        )
     if hidden_states.is_cuda and gemma4_fast_flce_enabled():
         return _fast_gemma4_lm_head_ce(
             h_flat,

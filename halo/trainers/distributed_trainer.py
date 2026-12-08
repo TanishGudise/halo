@@ -5,6 +5,7 @@ import logging
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -16,6 +17,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.host_sync import CACHED_TAIL_SYNC
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -38,18 +40,28 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.gemma4_dense_graphs import release_dense_graphs
+from halo.models.families.gemma4_full_step_graph import (
+    full_step_graph_enabled,
+    full_step_graph_max_tokens,
+    get_full_step_graph,
+    log_full_step_graph_declined,
+    set_full_step_graph_armed,
+)
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
+    model_type_matches,
     restore_config_fields,
     set_config_field_run_scoped,
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -84,7 +96,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
-from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin, _stepped_optimizer
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
@@ -97,7 +109,11 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_unsaved_grown_vocabulary,
 )
 from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointing_args, resolve_use_reentrant
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
+from halo.trainers.parallelism.grad_clipping import (
+    GradientClippingMixin,
+    local_grad_norm_sq,
+    trainable_clip_params,
+)
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
@@ -155,6 +171,16 @@ def verify_no_meta_tensors(model: nn.Module) -> None:
             f"do not recompute — extend the _ROTARY_FIXERS / _NON_PERSISTENT_FIXERS chains that "
             f"finalize_loaded_model runs."
         )
+
+
+def _agree_bool_world(flag: bool) -> bool:
+    """COLLECTIVE when a process group exists: True iff every rank agrees to enter/replay the full-step graph."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return flag
+    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    val = torch.tensor(1 if flag else 0, dtype=torch.int32, device=device)
+    dist.all_reduce(val, op=dist.ReduceOp.MIN)
+    return bool(val.item())
 
 
 def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str, float]:
@@ -615,6 +641,158 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    def _clip_grad_norm(self, model):
+        """Reuse the device grad norm already computed inside a captured full-step CUDA graph when present."""
+        cached = getattr(self, "_full_step_graph_grad_norm", None)
+        if cached is not None:
+            self._full_step_graph_grad_norm = None
+            return cached
+        if full_step_graph_enabled():
+            self._last_active_grad_param_ids = frozenset(
+                id(p) for p in model.parameters() if p.requires_grad and p.grad is not None
+            )
+        return super()._clip_grad_norm(model)
+
+    def _try_gemma4_full_step_graph(self, model, inputs, num_items_in_batch) -> torch.Tensor | None:
+        """Capture and replay an entire small-batch Gemma 4 step (fwd + bwd + clip + AdamWBF16) as one CUDA graph."""
+        if not full_step_graph_enabled():
+            return None
+        if not self.accelerator.sync_gradients or self.args.gradient_accumulation_steps != 1:
+            return None
+        if getattr(self, "_materializing_optimizer_state", False) or not model.training:
+            return None
+        top_model = self._top_level_model()
+        top_config = getattr(top_model, "config", None)
+        if not model_type_matches(top_config, "gemma4"):
+            return None
+        if config_declares_multimodality(top_config) and not CACHED_TAIL_SYNC:
+            return None
+        raw_opt = _stepped_optimizer(getattr(self, "optimizer", None))
+        if not isinstance(raw_opt, AdamWBF16):
+            return None
+
+        # Pre-check token count BEFORE _prepare_inputs so large batches (>4096 tok) never double-copy inputs to GPU.
+        raw_ids = inputs.get("input_ids")
+        max_tok = full_step_graph_max_tokens()
+        if not isinstance(raw_ids, torch.Tensor) or raw_ids.numel() == 0 or raw_ids.numel() > max_tok:
+            set_full_step_graph_armed(False)
+            n_tok = raw_ids.numel() if isinstance(raw_ids, torch.Tensor) else 0
+            log_full_step_graph_declined(f"tokens={n_tok} outside 1..{max_tok}")
+            return None
+
+        prepared = self._prepare_inputs(inputs)
+        gfs = get_full_step_graph(top_model)
+        if not gfs.can_use(
+            prepared,
+            gradient_accumulation_steps=self.args.gradient_accumulation_steps,
+            is_training=model.training,
+        ):
+            set_full_step_graph_armed(False)
+            log_full_step_graph_declined(
+                f"batch incompatible or grad_accum={self.args.gradient_accumulation_steps} != 1"
+            )
+            return None
+        num_tokens = prepared["input_ids"].numel()
+        ep_layers = self._ep_layers()
+        if ep_layers and not all(layer.takes_sync_free_exchange(num_tokens) for layer in ep_layers):
+            set_full_step_graph_armed(False)
+            cap = min(layer.sync_free_token_cap() for layer in ep_layers)
+            log_full_step_graph_declined(
+                f"sync-free EP2 not eligible at tokens={num_tokens} (sync_free_token_cap={cap})"
+            )
+            return None
+        if any(getattr(m, "gradient_checkpointing", False) for m in top_model.modules()):
+            set_full_step_graph_armed(False)
+            log_full_step_graph_declined("gradient_checkpointing active")
+            return None
+
+        current_step = next((st["step"] for st in raw_opt.state.values() if "step" in st), 0)
+        lr_values = [float(g["lr"]) for g in raw_opt.param_groups]
+        max_norm = self.args.max_grad_norm if self.args.max_grad_norm > 0 else float("inf")
+
+        # Identify expert params that _run_deferred_grad_sweep will defer into AdamWBF16 so prepare_graph_step
+        # pre-builds their static device tables BEFORE stream capture (zero cache miss / unpinned H2D inside capture).
+        divided_params: list[torch.Tensor] = []
+        ep_cfg = self._ep_config
+        if ep_cfg is not None and ep_cfg.runs_post_backward_sweep and not ep_cfg.sweep_reduces_across_replicas:
+            expert_ids = self._get_sharded_expert_param_ids()
+            divided_params = [p for p in model.parameters() if p.requires_grad and id(p) in expert_ids]
+
+        # Snapshot per-step trainer markers so an aborted capture rolls back cleanly before eager fallback.
+        prev_deferred_sweep = getattr(self, "_deferred_sweep_last_step", None)
+        prev_deferred_divide = getattr(self, "_deferred_expert_divide", None)
+        prev_qlora_sweep = getattr(self, "_qlora_sweep_last_step", None)
+        train_metrics = getattr(self, "_loss_metrics", {}).get("train")
+        prev_metric_counts = (
+            {k: len(recs) for k, (_, recs) in train_metrics._records.items()}
+            if train_metrics is not None and hasattr(train_metrics, "_records")
+            else None
+        )
+
+        def on_capture_failed() -> None:
+            self._deferred_sweep_last_step = prev_deferred_sweep
+            self._deferred_expert_divide = prev_deferred_divide
+            self._qlora_sweep_last_step = prev_qlora_sweep
+            self._full_step_graph_grad_norm = None
+            self._full_step_graph_step_done = False
+            raw_opt._grad_scale = None
+            raw_opt._grad_divide = None
+            raw_opt._armed_skip = None
+            raw_opt._state_before_step = None
+            for attr in ("_async_expert_norm_seen", "_async_expert_norm_ready_batch", "_async_expert_norm_chunks"):
+                buf = getattr(self, attr, None)
+                if buf is not None:
+                    buf.clear()
+            if train_metrics is not None and prev_metric_counts is not None:
+                for key in list(train_metrics._records):
+                    if key not in prev_metric_counts:
+                        train_metrics._records.pop(key, None)
+                    else:
+                        kind, recs = train_metrics._records[key]
+                        del recs[prev_metric_counts[key] :]
+                        train_metrics._records[key] = (kind, recs)
+            reshard_fsdp2_modules(model)
+
+        def prepare_fn() -> None:
+            self._settle_device_verdict()
+            device = next(v.device for v in prepared.values() if isinstance(v, torch.Tensor))
+            for shards in self._bucket_grad_shards(trainable_clip_params(model.parameters())).values():
+                if shards:
+                    local_grad_norm_sq(shards, device=device)
+
+        def forward_backward_fn(static_inputs: dict[str, Any], static_num_items: Any) -> torch.Tensor:
+            loss = super(DistributedTrainerMixin, self).training_step(model, static_inputs, static_num_items)
+            self._finish_fsdp2_backward(model)
+            return loss
+
+        def clip_fn() -> torch.Tensor:
+            gn = self.accelerator.clip_grad_norm_(model.parameters(), max_norm)
+            raw_opt.skip_next_step_if(torch.isfinite(gn).logical_not())
+            return gn
+
+        result = gfs.try_step(
+            model=model,
+            inputs=prepared,
+            optimizer=raw_opt,
+            forward_backward_fn=forward_backward_fn,
+            clip_fn=clip_fn,
+            lr_values=lr_values,
+            current_step=current_step,
+            num_items_in_batch=num_items_in_batch,
+            agree_fn=_agree_bool_world,
+            prepare_fn=prepare_fn,
+            active_grad_param_ids=getattr(self, "_last_active_grad_param_ids", None),
+            divided_params=divided_params,
+            on_capture_failed=on_capture_failed,
+        )
+        if result is None:
+            return None
+        loss, grad_norm = result
+        raw_opt.sync_graph_step_host_state(applied_steps=1, record_skip_snapshot=True)
+        self._full_step_graph_grad_norm = grad_norm
+        self._full_step_graph_step_done = True
+        return loss
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -628,6 +806,9 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        if (graphed_loss := self._try_gemma4_full_step_graph(model, inputs, num_items_in_batch)) is not None:
+            free_retired_ep_buffers()
+            return graphed_loss
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

@@ -439,31 +439,30 @@ def test_gemma4_decoder_layer_fused_forward_matches_upstream_end_to_end():
 
 
 def test_fsdp2_forward_prefetch_hook_fires_in_forward_and_skips_in_backward():
-    """Unit test for ``_install_forward_prefetch``: triggers on forward, skips under ``is_bw()`` and already-unsharded."""
+    """Unit test for ``_install_fsdp_prefetch``: wires native forward prefetch (and backward prefetch under ZeRO-3)."""
 
     class _FakeGroup:
         def __init__(self, name: str):
             self.name = name
-            self.is_unsharded = False
-            self._all_gather_result = None
 
-    class _BaseMod(nn.Module):
-        def __init__(self, group: _FakeGroup):
-            super().__init__()
-            self._group = group
-
-        def _get_fsdp_state(self):
-            return type("_State", (), {"_fsdp_param_group": self._group})()
-
-        def forward(self, x):
-            return x
-
-    class _FakeFSDPModule(fsdp_mod.FSDPModule, _BaseMod):
+    class _FakeFSDPModule(fsdp_mod.FSDPModule, nn.Module):
         def __new__(cls, *args, **kwargs):
             return object.__new__(cls)
 
+        def __init__(self, group: _FakeGroup):
+            super().__init__()
+            self._group = group
+            self.fwd_targets: list[str] = []
+            self.bwd_targets: list[str] = []
+
         def _get_fsdp_state(self):
             return type("_State", (), {"_fsdp_param_group": self._group})()
+
+        def set_modules_to_forward_prefetch(self, modules):
+            self.fwd_targets = [m._group.name for m in modules]
+
+        def set_modules_to_backward_prefetch(self, modules):
+            self.bwd_targets = [m._group.name for m in modules]
 
     g_embed = _FakeGroup("embed")
     g_u0 = _FakeGroup("unit0")
@@ -479,38 +478,31 @@ def test_fsdp2_forward_prefetch_hook_fires_in_forward_and_skips_in_backward():
     units = [[0], [1]]
     splits = [[], [split1]]
 
-    wired = fsdp_mod._install_forward_prefetch(root, embed, units, layers, splits)
-    assert wired == 2
+    # Under ZeRO-2 (reshard_after_forward=False), forward prefetch wires embed -> unit0 -> (split1, unit1);
+    # backward prefetch is skipped because units stay unsharded into backward.
+    fwd_wired, bwd_wired = fsdp_mod._install_fsdp_prefetch(
+        root, embed, units, layers, splits, reshard_after_forward=False
+    )
+    assert (fwd_wired, bwd_wired) == (2, 0)
+    assert embed.fwd_targets == ["unit0"]
+    assert l0.fwd_targets == ["split1", "unit1"]
+    assert l1.bwd_targets == []
 
-    prefetched: list[tuple[str, str]] = []
+    # Under ZeRO-3 (reshard_after_forward=True), backward prefetch chains unit1 -> unit0 -> embed too.
+    fwd_z3, bwd_z3 = fsdp_mod._install_fsdp_prefetch(root, embed, units, layers, splits, reshard_after_forward=True)
+    assert (fwd_z3, bwd_z3) == (2, 2)
+    assert l1.bwd_targets == ["unit0"]
+    assert l0.bwd_targets == ["embed"]
 
-    def _record(group, pass_type):
-        prefetched.append((group.name, pass_type))
-
-    with patch.object(fsdp_mod.FSDPParamGroup, "_prefetch_unshard", staticmethod(_record)):
-        x = torch.zeros(1)
-        embed(x)
-        l0(x)
-        assert prefetched == [("unit0", "forward"), ("split1", "forward"), ("unit1", "forward")]
-
-        # Already-unsharded groups are skipped.
-        prefetched.clear()
-        g_u0.is_unsharded = True
-        embed(x)
-        assert prefetched == []
-
-        # Backward recompute (is_bw() == True) never prefetches.
-        g_u0.is_unsharded = False
-        with patch.object(fsdp_mod, "is_bw", return_value=True):
-            embed(x)
-            l0(x)
-        assert prefetched == []
-
-    # When embed_backbone IS model, only layer-to-layer prefetch is wired (no root pre-hook before refusal hooks).
+    # When embed_backbone IS model, root->unit0 and unit0->unit1 both wire cleanly.
     embed_as_root = _FakeFSDPModule(g_embed)
     l0_b = _FakeFSDPModule(g_u0)
     l1_b = _FakeFSDPModule(g_u1)
-    assert fsdp_mod._install_forward_prefetch(embed_as_root, embed_as_root, [[0], [1]], [l0_b, l1_b], [[], []]) == 1
+    assert fsdp_mod._install_fsdp_prefetch(
+        embed_as_root, embed_as_root, [[0], [1]], [l0_b, l1_b], [[], []], reshard_after_forward=False
+    ) == (2, 0)
+    assert embed_as_root.fwd_targets == ["unit0"]
+    assert l0_b.fwd_targets == ["unit1"]
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
