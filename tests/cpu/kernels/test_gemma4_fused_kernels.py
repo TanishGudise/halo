@@ -1763,22 +1763,34 @@ def test_fa4_sliding_uses_native_fa4_causal_bwd_when_seq_le_window(monkeypatch):
 
 
 def test_causal_block_global_attn_fwd_bwd_parity_and_budget(monkeypatch):
-    """``_CausalBlockGlobalAttn`` matches eager causal GQA across multiple query blocks and respects the 2 GiB budget."""
+    """``_CausalBlockGlobalAttn`` matches eager causal GQA across multiple query blocks and respects the 1 GiB budget."""
     from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
 
-    # Budget gate: only points exceeding sdpa_flex_sliding's 2 GiB full-square matmul budget trigger block_mm.
+    # Budget gate: points with > 1 GiB full-square scores (incl. 1024x16 and 4096x1 at 1.5 GiB) trigger block_mm;
+    # small shapes (1024x1=96 MiB, 2048x1=384 MiB) stay untouched on eager matmul.
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 1024) is False
-    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 4096) is False
-    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(16, 16, 1024) is False
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 2048) is False
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 4096) is True
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(16, 16, 1024) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(8, 16, 2048) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(5, 16, 4096) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(2, 16, 8192) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 16384) is True
 
-    # Each target point's chosen BQ keeps per-chunk fp32 scores <= 1 GiB.
-    for batch, seq in ((8, 2048), (5, 4096), (2, 8192), (1, 16384)):
+    # Each target point's chosen BQ keeps per-chunk fp32 scores <= 1 GiB and causal waste <= 12.5% (BQ <= seq // 4).
+    expected_bq = {
+        (16, 1024): 256,
+        (1, 4096): 1024,
+        (8, 2048): 512,
+        (5, 4096): 512,
+        (1, 8192): 1024,
+        (2, 8192): 1024,
+        (1, 16384): 1024,
+    }
+    for (batch, seq), want_bq in expected_bq.items():
         bq = gemma4_fused_ops._global_block_q(batch * 2, 8, seq)
-        assert 128 <= bq <= 2048
+        assert bq == want_bq
+        assert 128 <= bq <= 1024
         assert batch * 16 * bq * seq * 4 <= gemma4_fused_ops._GLOBAL_BLOCK_SCORE_BUDGET_BYTES
 
     monkeypatch.setattr(gemma4_fused_ops, "_global_block_q", lambda bk, g, seq, budget_bytes=0: min(seq, 12))
@@ -3535,6 +3547,89 @@ def test_wave4_global_bwd_pack_unpack_sm100_sm103_ptx_audit():
             assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 transactions"
             b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
             assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
+
+
+def test_wave5_global_1024x16_dispatch_and_zero_materialization_sliding_mask(monkeypatch):
+    """Verify Wave 5 routes 1024x16/4096x1 to ``block_mm`` and skips dense 4D sliding mask on pure-causal CUDA FA4/FA2."""
+    from transformers import Gemma4TextConfig  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+
+    # 1. Verify 1024x16 and 4096x1 now dispatch to gemma4_global_attention, while 1024x1/2048x1 return None.
+    monkeypatch.delenv("HALO_GEMMA4_GLOBAL_BACKEND", raising=False)
+    monkeypatch.setattr(gemma4_fused_ops._CausalBlockGlobalAttn, "apply", staticmethod(lambda *a: "dispatched"))
+    for b, s, expect in ((1, 1024, None), (1, 2048, None), (16, 1024, "dispatched"), (1, 4096, "dispatched")):
+        got = gemma4_fused_ops.gemma4_global_attention(
+            torch.empty(b, s, 16, 1), torch.empty(b, s, 2, 1), torch.empty(b, s, 2, 1), scale=1.0
+        )
+        assert got == expect
+
+    # 2. Verify zero-materialization sliding mask bypass on pure-causal CUDA bf16 Gemma 4 (and safety on packed/padded/stock).
+    class _FakeCudaBF16(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    text_cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=256,
+        global_head_dim=512,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        enable_moe_block=False,
+        hidden_size_per_layer_input=0,
+    )
+    text_cfg._attn_implementation = "sdpa"
+    x_cuda = torch.zeros(2, 16, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaBF16)
+    pos = torch.arange(16).unsqueeze(0).expand(2, -1)
+    packed_pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]
+    )
+    pad_mask = torch.ones(2, 16, dtype=torch.long)
+    pad_mask[1, 12:] = 0
+
+    monkeypatch.delenv("HALO_GEMMA4_SLIDING_BACKEND", raising=False)
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa4", lambda: True)
+    monkeypatch.setattr(gemma4_fused_ops, "_has_fa2", lambda: True)
+
+    upstream_calls = 0
+
+    def _spy_masks_for_gen(*args, **kwargs):
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return gemma4_family.UPSTREAM_CREATE_MASKS_FOR_GENERATE(*args, **kwargs)
+
+    wrapped = gemma4_family._wrapped_create_masks_for_generate(_spy_masks_for_gen)
+    # Pure-causal CUDA bf16 -> skips upstream sliding mask completely!
+    out_pure = wrapped(config=text_cfg, inputs_embeds=x_cuda, attention_mask=None, cache=None, position_ids=pos)
+    assert out_pure == {"full_attention": None, "sliding_attention": None}
+    assert upstream_calls == 0
+
+    # Packed documents -> UPSTREAM_CREATE_CAUSAL_MASK is non-None, so falls through to upstream (never skips!).
+    out_packed = wrapped(
+        config=text_cfg, inputs_embeds=x_cuda, attention_mask=None, cache=None, position_ids=packed_pos
+    )
+    assert upstream_calls == 1
+    assert isinstance(out_packed["sliding_attention"], torch.Tensor)
+    assert not gemma4_family._is_pure_causal_sliding_mask(out_packed["sliding_attention"])
+
+    # Padded mask -> falls through to upstream (never skips!).
+    out_padded = wrapped(config=text_cfg, inputs_embeds=x_cuda, attention_mask=pad_mask, cache=None, position_ids=pos)
+    assert upstream_calls == 2
+    assert isinstance(out_padded["sliding_attention"], torch.Tensor)
+
+    # Stock backend opt-out -> falls through to upstream!
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_BACKEND", "stock")
+    out_stock = wrapped(config=text_cfg, inputs_embeds=x_cuda, attention_mask=None, cache=None, position_ids=pos)
+    assert upstream_calls == 3
+    assert isinstance(out_stock["sliding_attention"], torch.Tensor)
 
 
 if __name__ == "__main__":
