@@ -979,8 +979,9 @@ def test_gemma4_perlayer_sync_free_cap_and_dense_graphs_at_2048_and_4096(monkeyp
 
 
 def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypatch):
-    """P1: ZeRO-2 uses LPU=10 at <=4096 tokens, LPU=5 above 4096 tokens (6 even units on 30-layer Gemma 4), keeps
-    forward prefetch ON at LPU=5, caps LPU=10 off above 8192 tokens, and unpins dense-graph storage above 4096."""
+    """P0: ZeRO-2 uses LPU=10 at <=4096 tokens and restores LPU=2 above 4096 tokens (Gate B9: avoids LPU=5 NVLink
+    contention with DeepEP), keeps forward prefetch ON at LPU=2, caps LPU=10 off above 8192, and unpins dense-graph
+    storage above 4096 tokens (saving ~2.4 GiB reserved on 4096x5 with zero allocator thrash)."""
     pytest.importorskip("peft")
     from halo.distributed import fsdp as fsdp_mod  # noqa: PLC0415
     from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
@@ -993,7 +994,7 @@ def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypat
     try:
         fsdp_mod.set_batch_tokens(None)
         assert fsdp_mod.zero2_layers_per_unit() == 2
-        for tokens, expected in ((1024, 10), (2048, 10), (4096, 10), (4097, 5), (8192, 5), (16384, 5), (20480, 5)):
+        for tokens, expected in ((1024, 10), (2048, 10), (4096, 10), (4097, 2), (8192, 2), (16384, 2), (20480, 2)):
             fsdp_mod.set_batch_tokens(tokens)
             assert fsdp_mod.zero2_layers_per_unit() == expected, (tokens, expected)
             assert fsdp_mod.layers_per_shard_group(reshard_after_forward=True) == 1
@@ -1003,10 +1004,10 @@ def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypat
     finally:
         fsdp_mod.set_batch_tokens(None)
 
-    # LPU=5 keeps forward prefetch ON even on 4096x5 (20480 tokens); LPU=10 disables forward prefetch there.
-    units_lpu5 = [list(range(i, i + 5)) for i in range(0, 30, 5)]
+    # LPU=2 keeps forward prefetch ON on 4096x5 (20480 tokens); LPU=10 disables forward prefetch there.
+    units_lpu2 = [list(range(i, i + 2)) for i in range(0, 30, 2)]
     units_lpu10 = [list(range(i, i + 10)) for i in range(0, 30, 10)]
-    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu5, reshard_after_forward=False, batch_tokens=20480) == (
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu2, reshard_after_forward=False, batch_tokens=20480) == (
         1,
         0,
     )
@@ -1023,6 +1024,253 @@ def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypat
     assert (
         fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=20480) is False
     )
+
+
+def _tiny_gemma4_text_model(seed: int = 7):
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig  # noqa: PLC0415
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel  # noqa: PLC0415
+
+    torch.manual_seed(seed)
+    cfg = Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        global_head_dim=8,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        sliding_window=8,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        hidden_size_per_layer_input=0,
+        rms_norm_eps=1e-6,
+        use_cache=False,
+        _attn_implementation="eager",
+    )
+    model = Gemma4TextModel(cfg).float()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            param.normal_(1.0, 0.05) if "norm" in name or "scale" in name else param.normal_(0.0, 0.02)
+    return model
+
+
+def _install_sync_free_marker(model) -> None:
+    """Mark every decoder layer's experts as sync-free eligible so unit-graph gating admits them on CPU."""
+    for layer in model.layers:
+        layer.experts._perf = torch.profiler.record_function
+        layer.experts.takes_sync_free_exchange = lambda num_tokens=None: num_tokens is None or num_tokens <= 4096
+
+
+def test_unit_graphs_discover_fsdp2_units_capture_and_train_bit_for_bit(tmp_path, monkeypatch):
+    """Unit-level graphs align 1-to-1 with FSDP2 multi-layer units, capture 1 graph per unit (not per layer),
+    train bit-for-bit identical to eager FSDP2, and release cleanly."""
+    pytest.importorskip("peft")
+    import torch.distributed as dist  # noqa: PLC0415
+    from torch.distributed.device_mesh import init_device_mesh  # noqa: PLC0415
+
+    from halo.distributed import fsdp as fsdp_mod  # noqa: PLC0415
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.setattr(graphs, "_capture_failed", None)
+    monkeypatch.setattr(graphs, "_unit_capture_failed", None)
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.setenv(graphs.UNIT_GRAPHS_ENV, "1")
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
+    monkeypatch.setattr(gemma4_family, "_can_use_fused_moe_chain", lambda layer, h: True)
+    # Bypass CUDA device checks in CPU unit tests while exercising the real FSDP2 hooks + autograd path.
+    monkeypatch.setattr(gemma4_family, "unit_refusal", lambda layers, h, c, kw: None if len(layers) >= 2 else "single")
+
+    captured = []
+
+    def fake_capture(module, samples, **kwargs):
+        captured.append((module, len(samples), len(list(module.parameters()))))
+        return module
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", fake_capture)
+    monkeypatch.setattr(graphs, "_side_stream_warmup", lambda seg, samples: None)
+
+    dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{tmp_path / 'pg_unit'}")
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=False)
+
+        ref_model = _tiny_gemma4_text_model(seed=13).train()
+        unit_model = _tiny_gemma4_text_model(seed=13).train()
+        _install_sync_free_marker(ref_model)
+        _install_sync_free_marker(unit_model)
+
+        fsdp_mod.apply_fsdp2_per_layer(ref_model, mesh, policy, False, fsdp_mod.IdentityParamSet(), layers_per_unit=2)
+        fsdp_mod.apply_fsdp2_per_layer(unit_model, mesh, policy, False, fsdp_mod.IdentityParamSet(), layers_per_unit=2)
+
+        assert graphs.unit_fsdp_groups(list(unit_model.layers)) == [(0, 2), (2, 4)]
+        assert all(graphs.has_only_fsdp_unit_hooks(layer) for layer in unit_model.layers)
+
+        # Both models run the same fused decoder-layer forward; ref runs per-layer, unit runs unit-level graphs.
+        patched_layer_fwd = gemma4_family._decoder_layer_forward(gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
+        for layer in (*ref_model.layers, *unit_model.layers):
+            layer.forward = patched_layer_fwd.__get__(layer, type(layer))
+        unit_text_fwd = gemma4_family._text_model_forward(gemma4_family.UPSTREAM_TEXT_MODEL_FORWARD)
+        unit_model.forward = unit_text_fwd.__get__(unit_model, type(unit_model))
+        orig_emb_fwd = unit_model.embed_tokens.forward
+        monkeypatch.setattr(
+            unit_model.embed_tokens, "forward", lambda x, _f=orig_emb_fwd: _f(x.as_subclass(torch.Tensor))
+        )
+
+        class _CudaLikeInput(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:
+                return True
+
+        torch.manual_seed(99)
+        for step in range(graphs.WARMUP_CALLS + 2):
+            ids = torch.randint(0, 64, (1, 6))
+            ref_model.zero_grad(set_to_none=True)
+            unit_model.zero_grad(set_to_none=True)
+
+            ref_out = ref_model(input_ids=ids, use_cache=False).last_hidden_state
+            ref_out.sum().backward()
+
+            unit_out = unit_model(input_ids=ids.as_subclass(_CudaLikeInput), use_cache=False).last_hidden_state
+            unit_out.sum().backward()
+
+            assert torch.equal(unit_out, ref_out)
+            for (n_ref, p_ref), (n_u, p_u) in zip(
+                ref_model.named_parameters(), unit_model.named_parameters(), strict=True
+            ):
+                assert n_ref == n_u and p_ref.grad is not None and p_u.grad is not None, n_u
+                assert torch.equal(p_u.grad.to_local(), p_ref.grad.to_local()), n_u
+
+            expected_captures = 0 if step < graphs.WARMUP_CALLS else 2
+            assert len(captured) == expected_captures, (step, len(captured))
+
+        assert graphs.captured_unit_graphs(unit_model) == 2
+        assert graphs.captured_segments(unit_model) == 2
+        # Each 2-layer unit graph owns parameters from both layers in its unit.
+        per_layer_params = len(graphs.segment_parameters(unit_model.layers[0], with_experts=True))
+        assert all(n_params == 2 * per_layer_params for _, _, n_params in captured)
+        assert graphs.release_dense_graphs(unit_model) == 2
+        assert graphs.captured_unit_graphs(unit_model) == 0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_unit_graphs_capture_failure_falls_back_cleanly_to_per_layer_graphs(tmp_path, monkeypatch):
+    """A unit-level capture failure trips only _unit_capture_failed (never _capture_failed), completes the current
+    step bit-for-bit via per-layer execution with zero duplicate FSDP2 hooks, and leaves per-layer graphs intact."""
+    pytest.importorskip("peft")
+    import torch.distributed as dist  # noqa: PLC0415
+    from torch.distributed.device_mesh import init_device_mesh  # noqa: PLC0415
+
+    from halo.distributed import fsdp as fsdp_mod  # noqa: PLC0415
+    from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.setattr(graphs, "_capture_failed", None)
+    monkeypatch.setattr(graphs, "_unit_capture_failed", None)
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.setenv(graphs.UNIT_GRAPHS_ENV, "1")
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
+    monkeypatch.setattr(gemma4_family, "_can_use_fused_moe_chain", lambda layer, h: True)
+    monkeypatch.setattr(gemma4_family, "unit_refusal", lambda layers, h, c, kw: None if len(layers) >= 2 else "single")
+    monkeypatch.setattr(graphs, "_side_stream_warmup", lambda seg, samples: None)
+    monkeypatch.setattr(graphs, "_release_failed_capture", lambda: None)
+
+    def fail_capture(module, samples, **kwargs):
+        raise RuntimeError("simulated unit capture error")
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", fail_capture)
+
+    dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{tmp_path / 'pg_fb'}")
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=False)
+
+        ref_model = _tiny_gemma4_text_model(seed=21).train()
+        fb_model = _tiny_gemma4_text_model(seed=21).train()
+        _install_sync_free_marker(ref_model)
+        _install_sync_free_marker(fb_model)
+
+        fsdp_mod.apply_fsdp2_per_layer(ref_model, mesh, policy, False, fsdp_mod.IdentityParamSet(), layers_per_unit=2)
+        fsdp_mod.apply_fsdp2_per_layer(fb_model, mesh, policy, False, fsdp_mod.IdentityParamSet(), layers_per_unit=2)
+
+        patched_layer_fwd = gemma4_family._decoder_layer_forward(gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
+        for layer in (*ref_model.layers, *fb_model.layers):
+            layer.forward = patched_layer_fwd.__get__(layer, type(layer))
+        unit_text_fwd = gemma4_family._text_model_forward(gemma4_family.UPSTREAM_TEXT_MODEL_FORWARD)
+        fb_model.forward = unit_text_fwd.__get__(fb_model, type(fb_model))
+        orig_emb_fwd = fb_model.embed_tokens.forward
+        monkeypatch.setattr(
+            fb_model.embed_tokens, "forward", lambda x, _f=orig_emb_fwd: _f(x.as_subclass(torch.Tensor))
+        )
+
+        class _CudaLikeInput(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:
+                return True
+
+        ids = torch.randint(0, 64, (1, 6))
+        for _step in range(graphs.WARMUP_CALLS + 2):
+            ref_model.zero_grad(set_to_none=True)
+            fb_model.zero_grad(set_to_none=True)
+            ref_out = ref_model(input_ids=ids, use_cache=False).last_hidden_state
+            ref_out.sum().backward()
+
+            fb_out = fb_model(input_ids=ids.as_subclass(_CudaLikeInput), use_cache=False).last_hidden_state
+            fb_out.sum().backward()
+
+            assert torch.equal(fb_out, ref_out)
+            for (_, p_ref), (_, p_fb) in zip(ref_model.named_parameters(), fb_model.named_parameters(), strict=True):
+                assert torch.equal(p_fb.grad.to_local(), p_ref.grad.to_local())
+
+        assert graphs.unit_capture_failed() is True
+        assert graphs._capture_failed is None, "unit capture failure must not disable per-layer dense graphs"
+        assert graphs.captured_unit_graphs(fb_model) == 0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_unit_graphs_respect_env_knob_and_refusals(monkeypatch):
+    """HALO_GEMMA4_UNIT_GRAPHS defaults ON, turns off with =0, and refuses non-FSDP hooks or >4096 tokens."""
+    pytest.importorskip("peft")
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.setattr(graphs, "_capture_failed", None)
+    monkeypatch.setattr(graphs, "_unit_capture_failed", None)
+    monkeypatch.delenv(graphs.UNIT_GRAPHS_ENV, raising=False)
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
+    assert graphs.unit_graphs_enabled() is True
+
+    class _CudaLike(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    model = _tiny_gemma4_text_model(seed=5)
+    _install_sync_free_marker(model)
+    pair = tuple(model.layers[:2])
+    h_ok = torch.zeros(1, 6, 32).as_subclass(_CudaLike)
+    h_big = torch.zeros(1, graphs.MAX_TOKENS + 1, 32).as_subclass(_CudaLike)
+    assert graphs.unit_refusal(pair, h_ok, None, {}) is None
+    assert "tokens" in graphs.unit_refusal(pair, h_big, None, {})
+    assert graphs.unit_refusal((pair[0],), h_ok, None, {}) == "single-layer unit"
+
+    # A non-FSDP user hook on any layer in the unit causes unit_refusal to decline cleanly.
+    handle = pair[1].register_forward_pre_hook(lambda m, a: None)
+    try:
+        assert graphs.has_only_fsdp_unit_hooks(pair[1]) is False
+        assert "hook" in graphs.unit_refusal(pair, h_ok, None, {})
+    finally:
+        handle.remove()
+
+    monkeypatch.setenv(graphs.UNIT_GRAPHS_ENV, "0")
+    assert graphs.unit_graphs_enabled() is False
+    assert graphs.unit_refusal(pair, h_ok, None, {}) == "disabled"
 
 
 if __name__ == "__main__":

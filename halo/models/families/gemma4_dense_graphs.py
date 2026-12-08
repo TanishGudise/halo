@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
 MAX_TOKENS_ENV = "HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS"
+UNIT_GRAPHS_ENV = "HALO_GEMMA4_UNIT_GRAPHS"
 # Tokens per rank above which segment a stays eager. The whole-layer graph stops lower, at the sync-free exchange's own
 # cap (HALO_EP2_SYNC_FREE_TOKENS, 1024), past which the experts take DeepEP and the MoE runs eager after segment a.
 MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
@@ -36,15 +37,28 @@ _EXPERT_PREFIX = "experts."
 # Tensor attributes a dispatch inside a segment reads (Gemma 4's pure-causal sliding-mask tag).
 _TAG_PREFIX = "_halo"
 _STATE_ATTR = "_halo_dense_graphs"
+_UNIT_STATE_ATTR = "_halo_unit_graphs"
 _SCALARS = (bool, int, float, str, type(None))
 _logged: set[str] = set()
 # The first failed capture, after which no layer captures: a cause outside one layer (a thread, a kernel every layer
 # runs) would fail every later capture too, and each failure leaves a pool's worth of memory to release.
 _capture_failed: str | None = None
+# Separate failure latch for unit-level graphs: a unit capture failure cleanly falls back to per-layer graphs.
+_unit_capture_failed: str | None = None
 
 
 def dense_graphs_enabled() -> bool:
     return env_flag(DENSE_GRAPHS_ENV, False)
+
+
+def unit_graphs_enabled() -> bool:
+    """Fuse each multi-layer FSDP2 unit (e.g. 3 x 10 layers at LPU=10) into one forward + one backward CUDA graph
+    when ``HALO_GEMMA4_DENSE_GRAPHS=1`` and ``HALO_EP2_SYNC_FREE=1`` (default on; ``0`` keeps per-layer graphs)."""
+    return env_flag(UNIT_GRAPHS_ENV, True)
+
+
+def unit_capture_failed() -> bool:
+    return _unit_capture_failed is not None
 
 
 def _log_once(key: str, message: str) -> None:
@@ -388,16 +402,17 @@ def run_segment(
 
 
 def release_dense_graphs(model: nn.Module) -> int:
-    """Drop every captured graph of ``model``'s layers and return their pools to the device; returns how many. Called
-    before the process group and the EP dispatchers are torn down: a whole-layer graph captures the sync-free
-    exchange's NCCL collectives, and Gate A3's launches hung after training while those graphs outlived the group."""
+    """Drop every captured graph of ``model``'s layers and units and return their pools to the device; returns how
+    many. Called before the process group and the EP dispatchers are torn down: whole-layer and unit graphs capture
+    the sync-free exchange's NCCL collectives, and Gate A3's launches hung while those graphs outlived the group."""
     released = release_full_step_graph(model)
     for module in model.modules():
-        state = module.__dict__.get(_STATE_ATTR)
-        if state is not None and state.graphed:
-            released += len(state.graphed)
-            state.graphed.clear()
-            state.refused = "released at the end of training"
+        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR):
+            state = module.__dict__.get(attr)
+            if state is not None and state.graphed:
+                released += len(state.graphed)
+                state.graphed.clear()
+                state.refused = "released at the end of training"
     if released:
         gc.collect()
         if torch.cuda.is_available():
@@ -407,7 +422,191 @@ def release_dense_graphs(model: nn.Module) -> int:
 
 
 def captured_segments(model: nn.Module) -> int:
-    """How many segment graphs the model's layers hold."""
+    """How many per-layer and unit segment graphs the model's layers hold."""
+    total = 0
+    for module in model.modules():
+        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR):
+            state = module.__dict__.get(attr)
+            if state is not None:
+                total += len(state.graphed)
+    return total
+
+
+def captured_unit_graphs(model: nn.Module) -> int:
+    """How many multi-layer FSDP2 unit graphs the model holds."""
     return sum(
-        len(module.__dict__[_STATE_ATTR].graphed) for module in model.modules() if _STATE_ATTR in module.__dict__
+        len(module.__dict__[_UNIT_STATE_ATTR].graphed)
+        for module in model.modules()
+        if _UNIT_STATE_ATTR in module.__dict__
     )
+
+
+def _unit_state(first_layer: nn.Module) -> _LayerGraphs:
+    state = first_layer.__dict__.get(_UNIT_STATE_ATTR)
+    if state is None:
+        state = _LayerGraphs()
+        object.__setattr__(first_layer, _UNIT_STATE_ATTR, state)
+    return state
+
+
+def unit_fsdp_groups(layers: Sequence[nn.Module]) -> list[tuple[int, int]]:
+    """Contiguous ``(start, end)`` spans of decoder layers sharing one FSDP2 shard group (``FSDPState``). Layers
+    outside FSDP2 each form a 1-layer span."""
+    groups: list[tuple[int, int]] = []
+    n = len(layers)
+    i = 0
+    while i < n:
+        get_state = getattr(layers[i], "_get_fsdp_state", None)
+        state = get_state() if callable(get_state) else None
+        if state is not None:
+            j = i + 1
+            while j < n:
+                next_get = getattr(layers[j], "_get_fsdp_state", None)
+                if not callable(next_get) or next_get() is not state:
+                    break
+                j += 1
+            groups.append((i, j))
+            i = j
+        else:
+            groups.append((i, i + 1))
+            i += 1
+    return groups
+
+
+def has_only_fsdp_unit_hooks(layer: nn.Module) -> bool:
+    """True when ``layer`` carries no forward/backward hooks other than Halo's ``_install_unit_hooks`` FSDP2 hooks."""
+    if layer._backward_hooks or layer._backward_pre_hooks:
+        return False
+    return all(getattr(h, "_halo_fsdp_unit_hook", False) for h in layer._forward_pre_hooks.values()) and all(
+        getattr(h, "_halo_fsdp_unit_hook", False) for h in layer._forward_hooks.values()
+    )
+
+
+def unit_parameters(layers: Sequence[nn.Module]) -> tuple[nn.Parameter, ...]:
+    """Every parameter across all layers of an FSDP2 unit (dense + experts), deduplicated in deterministic order."""
+    params: list[nn.Parameter] = []
+    seen: set[int] = set()
+    for layer in layers:
+        for param in segment_parameters(layer, with_experts=True):
+            pid = id(param)
+            if pid not in seen:
+                seen.add(pid)
+                params.append(param)
+    return tuple(params)
+
+
+def unit_refusal(layers: Sequence[nn.Module], hidden_states: torch.Tensor, cache, kwargs: dict) -> str | None:
+    """Why a multi-layer FSDP2 unit cannot run as one unit graph (falling back to per-layer graphs), else ``None``."""
+    if not (dense_graphs_enabled() and unit_graphs_enabled()):
+        return "disabled"
+    if _unit_capture_failed is not None:
+        return "an earlier unit capture that failed"
+    if len(layers) < 2:
+        return "single-layer unit"
+    n_tokens = hidden_states.shape[:-1].numel()
+    for layer in layers:
+        reason = _refusal(layer, hidden_states, cache, kwargs)
+        if reason is not None:
+            return reason
+        if not has_only_fsdp_unit_hooks(layer):
+            return "a non-FSDP hook on a unit layer"
+        if not whole_layer_graphable(layer, n_tokens):
+            return "a layer without sync-free EP2"
+    return None
+
+
+class _UnitSegment(nn.Module):
+    """Multi-layer callable for ``make_graphed_callables``, owning every parameter of its unit's layers without
+    registering those layers as children (FSDP2 owns them)."""
+
+    def __init__(
+        self,
+        fn: Callable,
+        layers: tuple[nn.Module, ...],
+        params: tuple[nn.Parameter, ...],
+        present: tuple[bool, ...],
+    ):
+        super().__init__()
+        object.__setattr__(self, "_fn", fn)
+        object.__setattr__(self, "_layers", layers)
+        object.__setattr__(self, "_params", params)
+        object.__setattr__(self, "_present", present)
+
+    def parameters(self, recurse: bool = True):
+        return iter(self._params)
+
+    def buffers(self, recurse: bool = True):
+        return iter(())
+
+    def forward(self, *inputs: torch.Tensor):
+        it = iter(inputs)
+        return self._fn(self._layers, *(next(it) if present else None for present in self._present))
+
+
+def run_unit_segment(
+    layers: Sequence[nn.Module],
+    fn: Callable,
+    inputs: Sequence[torch.Tensor | None],
+    *,
+    key_extra: tuple = (),
+) -> tuple[torch.Tensor | None, bool]:
+    """Run ``fn(layers, *inputs)`` as one unit-level CUDA graph covering all layers of an FSDP2 shard unit.
+
+    Returns ``(output, fell_back)``. When ``fell_back`` is True (capture failed or parameters moved), no output was
+    produced and the caller should seamlessly run each layer in ``layers`` through the normal per-layer path."""
+    global _unit_capture_failed
+    layers_t = tuple(layers)
+    first = layers_t[0]
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None, True
+    if any(t is not None and not isinstance(t, torch.Tensor) for t in inputs):
+        return None, True
+    state = _unit_state(first)
+    if state.refused is not None or _unit_capture_failed is not None:
+        return None, True
+    key = _key(f"unit_{len(layers_t)}", inputs, key_extra)
+    params = unit_parameters(layers_t)
+    entry = state.graphed.get(key)
+    if entry is not None:
+        graphed, identity = entry
+        if identity != _identity(params):
+            state.refused = "parameters moved between steps"
+            state.graphed.clear()
+            _log_once("unit:moved", f"Gemma 4 unit graphs: {state.refused}; falling back to per-layer graphs")
+            return None, True
+        return graphed(*(t for t in inputs if t is not None)), False
+    calls = state.calls.get(key, 0) + 1
+    state.calls[key] = calls
+    if calls <= WARMUP_CALLS:
+        return fn(layers_t, *inputs), False
+    present = tuple(t is not None for t in inputs)
+    segment = _UnitSegment(fn, layers_t, params, present)
+    samples = tuple(_sample(t) for t in inputs if t is not None)
+    phases = _CapturePhases()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _side_stream_warmup(segment, samples)
+            with _thread_local_capture(phases):
+                graphed = torch.cuda.make_graphed_callables(
+                    segment, samples, num_warmup_iters=0, allow_unused_input=True
+                )
+        for warning in caught:
+            warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
+    except Exception as error:  # noqa: BLE001 - any unit capture failure falls back cleanly to per-layer graphs
+        phase = phases.started[-1] if phases.started else "warm-up"
+        _unit_capture_failed = f"unit ({len(layers_t)} layers) {phase} capture failed: {type(error).__name__}: {error}"
+        state.refused = _unit_capture_failed
+        del segment, samples
+        _release_failed_capture()
+        threads = sorted(thread.name for thread in threading.enumerate())
+        logger.warning(
+            f"Gemma 4 unit graphs: {_unit_capture_failed}; falling back to per-layer graphs (threads: {threads})"
+        )
+        return None, True
+    state.graphed[key] = (graphed, _identity(params))
+    _log_once(
+        f"captured:unit_{len(layers_t)}",
+        f"Gemma 4 unit graphs: capturing {len(layers_t)}-layer FSDP2 unit graph at {tuple(inputs[0].shape)}",
+    )
+    return graphed(*(t for t in inputs if t is not None)), False

@@ -59,13 +59,9 @@ LAYERS_PER_UNIT = 2
 LAYERS_PER_UNIT_ENV = "HALO_FSDP_LAYERS_PER_UNIT"
 # A micro-batch of at most this many tokens per rank is host-bound, and fewer groups' hooks and collectives repay the
 # wider unit (Gate B4, Gemma 4 26B-A4B at EP2 on 2x B300: 2048x1 189-199 ms at 10 against 287 ms at 2, 4096x1 268
-# against 297 ms; 1024x16 561 ms at 2 against 581 ms at 10). Larger micro-batches (> 4096 tokens) hit a ~46.5 ms
-# FSDP2 collective floor at 2 layers/unit (15 units on 30 layers) while 10 layers/unit stalls DeepEP overlap (+20 ms
-# on 1024x16); 5 layers/unit cuts collectives 60% (6 even units on 30 layers) at +0.62 GiB peak backward memory, offset
-# by unpinning storage above 4096 tokens.
+# against 297 ms; 1024x16 561 ms at 2 against 581 ms at 10; Gate B9: LPU=5 slowed 8192x2/4096x5 by 1.1-1.4% vs LPU=2).
 SMALL_BATCH_TOKENS = 4096
 SMALL_BATCH_LAYERS_PER_UNIT = 10
-LARGE_BATCH_LAYERS_PER_UNIT = 5
 _batch_tokens: int | None = None
 
 # Explicit forward/backward prefetching overlaps the next FSDP2 shard unit's all-gather with the current unit's
@@ -270,15 +266,14 @@ def config_batch_tokens(args) -> int | None:
 
 def zero2_layers_per_unit() -> int:
     """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`SMALL_BATCH_LAYERS_PER_UNIT` for a micro-batch of at most
-    :data:`SMALL_BATCH_TOKENS` tokens (:func:`set_batch_tokens`), :data:`LARGE_BATCH_LAYERS_PER_UNIT` above it,
-    or :data:`LAYERS_PER_UNIT` when the micro-batch token count is unset. A larger unit runs fewer groups' hooks,
-    collectives and copies per step, and holds up to one more decoder layer's gathered weights, unreduced gradients
-    and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
+    :data:`SMALL_BATCH_TOKENS` tokens (:func:`set_batch_tokens`), else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer
+    groups' hooks, collectives and copies per step, and holds up to one more decoder layer's gathered weights,
+    unreduced gradients and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
     explicit = env_non_negative_int(LAYERS_PER_UNIT_ENV, 0)
     if explicit:
         return explicit
-    if _batch_tokens is not None:
-        return SMALL_BATCH_LAYERS_PER_UNIT if _batch_tokens <= SMALL_BATCH_TOKENS else LARGE_BATCH_LAYERS_PER_UNIT
+    if _batch_tokens is not None and _batch_tokens <= SMALL_BATCH_TOKENS:
+        return SMALL_BATCH_LAYERS_PER_UNIT
     return LAYERS_PER_UNIT
 
 
@@ -361,6 +356,8 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     def last_post_forward(module: nn.Module, args: tuple, output):
         return output if is_bw() else state._post_forward(module, args, output)
 
+    for hook in (first_pre_forward, first_post_forward, later_pre_forward, last_post_forward):
+        hook._halo_fsdp_unit_hook = True
     first.register_forward_pre_hook(first_pre_forward, prepend=True, with_kwargs=True)
     first.register_forward_hook(first_post_forward)
     for layer in unit[1:]:
@@ -422,8 +419,7 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
 
 # Large-unit HBM guard: above this unit width (e.g. LPU=10) on tight >8192-token batches (4096x5 @ 220.7 GiB),
 # skip forward prefetching so an extra 10-layer all-gather buffer (~1.1 GiB) cannot push HBM over the ceiling.
-# LPU=5 (0.55 GiB prefetch buffer on Gemma 4 26B-A4B) stays within the cap so all 6 units overlap forward all-gathers.
-_WIDE_UNIT_PREFETCH_LAYER_CAP = 5
+_WIDE_UNIT_PREFETCH_LAYER_CAP = 4
 _WIDE_UNIT_PREFETCH_MAX_TOKENS = 8192
 
 

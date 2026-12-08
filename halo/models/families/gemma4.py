@@ -47,15 +47,27 @@ from halo.kernels.lowp.mxfp8_blackwell import (
 )
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.families.gemma4_dense_graphs import (
+    MAX_TOKENS as DENSE_GRAPHS_MAX_TOKENS,
+)
+from halo.models.families.gemma4_dense_graphs import (
     dense_graphs_enabled,
     flatten_kwargs,
     layer_refusal,
     log_eager,
     run_segment,
+    run_unit_segment,
     unflatten_kwargs,
+    unit_capture_failed,
+    unit_fsdp_groups,
+    unit_graphs_enabled,
+    unit_refusal,
     whole_layer_graphable,
 )
-from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
+from halo.models.families.gemma4_full_step_graph import (
+    full_step_graph_active_for_tokens,
+    full_step_graph_enabled,
+    full_step_graph_max_tokens,
+)
 from halo.models.families.gemma4_sac import (
     gemma4_adaptive_gc_enabled,
     gemma4_gc_safety_gib,
@@ -91,6 +103,7 @@ _FUSED_PROJ_MIN_TOKENS = 4096
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_DECODER_LAYER_FORWARD = gemma4_modeling.Gemma4TextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = gemma4_modeling.Gemma4TextAttention.forward
+UPSTREAM_TEXT_MODEL_FORWARD = getattr(getattr(gemma4_modeling, "Gemma4TextModel", None), "forward", None)
 UPSTREAM_CONDITIONAL_GEN_FORWARD = getattr(gemma4_modeling, "Gemma4ForConditionalGeneration", None)
 UPSTREAM_CONDITIONAL_GEN_FORWARD = (
     UPSTREAM_CONDITIONAL_GEN_FORWARD.forward if UPSTREAM_CONDITIONAL_GEN_FORWARD is not None else None
@@ -103,6 +116,19 @@ UPSTREAM_CREATE_MASKS_FOR_GENERATE = getattr(gemma4_modeling, "create_masks_for_
 # (unpacked, unpadded, cache-free single-document sequence), proving pure causal sliding-window semantics.
 _PURE_CAUSAL_SLIDING_ATTR = "_halo_pure_causal_sliding"
 _mask_tag_state = threading.local()
+
+_EXPECTED_TEXT_MODEL_PARAMS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "per_layer_inputs",
+    "use_cache",
+    "logits_to_keep",
+    "kwargs",
+)
 
 _EXPECTED_DECODER_PARAMS = (
     "self",
@@ -458,6 +484,79 @@ def _graphed_layer(layer, hidden_states, cos, sin, attention_mask, position_ids,
     return _segment_b(layer, mlp_out, experts_out, residual)
 
 
+class _UnitRunPlan:
+    """Transient plan attached to a multi-layer FSDP2 unit's first layer during one unit-graph forward."""
+
+    __slots__ = ("fell_back", "kwarg_tensors", "layer_types", "layers", "spec", "type_tensors", "unique_types")
+
+    def __init__(
+        self,
+        layers: tuple[nn.Module, ...],
+        layer_types: tuple[str, ...],
+        unique_types: tuple[str, ...],
+        type_tensors: tuple[torch.Tensor | None, ...],
+        spec: tuple,
+        kwarg_tensors: tuple[torch.Tensor, ...],
+    ) -> None:
+        self.layers = layers
+        self.layer_types = layer_types
+        self.unique_types = unique_types
+        self.type_tensors = type_tensors
+        self.spec = spec
+        self.kwarg_tensors = kwarg_tensors
+        self.fell_back = False
+
+
+def _graphed_unit(
+    layers,
+    hidden_states,
+    position_ids,
+    *rest,
+    layer_types=(),
+    unique_types=(),
+    spec=(),
+):
+    """Run every decoder layer of one FSDP2 shard unit inside a single CUDA graph."""
+    n_type_tensors = 3 * len(unique_types)
+    type_slice = rest[:n_type_tensors]
+    kwarg_tensors = rest[n_type_tensors:]
+    kwargs = unflatten_kwargs(spec, kwarg_tensors)
+    by_type = {
+        ltype: (type_slice[3 * idx], type_slice[3 * idx + 1], type_slice[3 * idx + 2])
+        for idx, ltype in enumerate(unique_types)
+    }
+    for layer, ltype in zip(layers, layer_types, strict=True):
+        cos, sin, mask = by_type[ltype]
+        residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _segment_a(
+            layer, hidden_states, (cos, sin), mask, position_ids, {}, None, kwargs
+        )
+        experts_out = layer.experts(h_moe_flat, top_k_index, top_k_weights)
+        hidden_states = _segment_b(layer, mlp_out, experts_out, residual)
+    return hidden_states
+
+
+def _cast_unit_tensor_preserve_tags(tensor: torch.Tensor | None, dtype: torch.dtype | None) -> torch.Tensor | None:
+    """Match FSDP2's ``cast_forward_inputs`` for unit-graph auxiliary tensors while keeping ``_halo*`` tags."""
+    if tensor is None or dtype is None or not tensor.is_floating_point() or tensor.dtype == dtype:
+        return tensor
+    casted = tensor.to(dtype)
+    for name, value in tensor.__dict__.items():
+        if name.startswith("_halo"):
+            setattr(casted, name, value)
+    return casted
+
+
+def _unit_param_dtype(first_layer: nn.Module) -> torch.dtype | None:
+    """FSDP2 ``mp_policy.param_dtype`` for a unit's first layer when input casting is active, else ``None``."""
+    get_state = getattr(first_layer, "_get_fsdp_state", None)
+    if get_state is None:
+        return None
+    policy = getattr(get_state(), "_mp_policy", None)
+    if policy is not None and policy.cast_forward_inputs and policy.param_dtype:
+        return policy.param_dtype
+    return None
+
+
 def _segment_b(layer: nn.Module, mlp_out: torch.Tensor, experts_out: torch.Tensor, residual: torch.Tensor):
     """The post-FFN norm chain and residual (with ``layer_scalar`` unless per-layer inputs follow)."""
     has_ple = bool(layer.hidden_size_per_layer_input)
@@ -489,6 +588,26 @@ def _decoder_layer_forward(upstream):
         cache=None,
         **kwargs,
     ) -> torch.Tensor:
+        if getattr(self, "_halo_unit_passthrough", False):
+            return hidden_states
+        unit_plan = getattr(self, "_halo_unit_plan", None)
+        if unit_plan is not None:
+            unit_inputs = (hidden_states, position_ids, *unit_plan.type_tensors, *unit_plan.kwarg_tensors)
+            out, fell_back = run_unit_segment(
+                unit_plan.layers,
+                functools.partial(
+                    _graphed_unit,
+                    layer_types=unit_plan.layer_types,
+                    unique_types=unit_plan.unique_types,
+                    spec=unit_plan.spec,
+                ),
+                unit_inputs,
+                key_extra=(unit_plan.layer_types, unit_plan.spec),
+            )
+            if not fell_back:
+                return out
+            unit_plan.fell_back = True
+
         if not _can_use_fused_moe_chain(self, hidden_states):
             if dense_graphs_enabled() and hidden_states.is_cuda:
                 log_eager("the upstream layer forward (the fused MoE chain does not apply)")
@@ -1179,6 +1298,213 @@ def _conditional_gen_forward(upstream):
     return forward
 
 
+def _text_model_forward(upstream):
+    """Dispatches multi-layer FSDP2 decoder units (e.g. 3 x 10 layers at ``LPU=10``) as unit-level CUDA graphs
+    when ``HALO_GEMMA4_DENSE_GRAPHS=1`` + ``HALO_GEMMA4_UNIT_GRAPHS=1`` + ``HALO_EP2_SYNC_FREE=1`` on ``<= 4096``-token
+    training batches, keeping FSDP2 unit hooks outside the graphs and falling back seamlessly to per-layer graphs."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        per_layer_inputs: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs,
+    ):
+        effective_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
+        if (
+            not (self.training and torch.is_grad_enabled() and dense_graphs_enabled() and unit_graphs_enabled())
+            or unit_capture_failed()
+            or _MLP_OVERLAP_ENABLED
+            or _MLP_OVERLAP_FWD_ENABLED
+            or cache is not None
+            or effective_use_cache
+            or kwargs.get("past_key_values") is not None
+            or getattr(self, "hidden_size_per_layer_input", 0)
+            or per_layer_inputs is not None
+            or kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
+            or kwargs.get("output_attentions", getattr(self.config, "output_attentions", False))
+            or kwargs.get("output_router_logits", getattr(self.config, "output_router_logits", False))
+            or kwargs.get("return_shared_kv_states")
+            or (input_ids is None) != (inputs_embeds is not None)
+        ):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                per_layer_inputs=per_layer_inputs,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        ref_tensor = input_ids if input_ids is not None else inputs_embeds
+        n_tokens = ref_tensor.shape[0] * ref_tensor.shape[1] if ref_tensor.ndim >= 2 else 0
+        layers = list(self.layers[: self.config.num_hidden_layers])
+        groups = unit_fsdp_groups(layers)
+        if (
+            not ref_tensor.is_cuda
+            or n_tokens <= 0
+            or n_tokens > DENSE_GRAPHS_MAX_TOKENS
+            or full_step_graph_active_for_tokens(n_tokens)
+            or not any(end - start >= 2 for start, end in groups)
+        ):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                per_layer_inputs=per_layer_inputs,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        if input_ids is not None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": gemma4_modeling.create_causal_mask(**mask_kwargs),
+                "sliding_attention": gemma4_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+            }
+
+        hidden_states = inputs_embeds
+        position_embeddings = {
+            layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
+            for layer_type in self.unique_layer_types
+        }
+        shared_kv_states = kwargs.pop("shared_kv_states", None)
+        if not isinstance(shared_kv_states, gemma4_modeling.KVSharingDict):
+            shared_kv_states = gemma4_modeling.KVSharingDict(shared_kv_states)
+
+        flattened = flatten_kwargs(kwargs)
+        layer_types = self.config.layer_types
+        first_kv_shared = getattr(self, "first_kv_shared_layer_idx", len(layers))
+
+        def _run_eager_layer(idx: int, h: torch.Tensor) -> torch.Tensor:
+            ltype = layer_types[idx]
+            return layers[idx](
+                h,
+                None,
+                shared_kv_states=shared_kv_states,
+                position_embeddings=position_embeddings[ltype],
+                attention_mask=causal_mask_mapping[ltype],
+                position_ids=position_ids,
+                cache=None,
+                **kwargs,
+            )
+
+        for start, end in groups:
+            unit_layers = tuple(layers[start:end])
+            unit_ok = (
+                flattened is not None
+                and end - start >= 2
+                and not (start < first_kv_shared < end)
+                and all(_can_use_fused_moe_chain(layer, hidden_states) for layer in unit_layers)
+                and unit_refusal(unit_layers, hidden_states, None, kwargs) is None
+            )
+            if not unit_ok:
+                for i in range(start, end):
+                    if i == first_kv_shared:
+                        hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
+                            self._maybe_slice_kv_shared_inputs(
+                                hidden_states,
+                                per_layer_inputs,
+                                position_embeddings,
+                                causal_mask_mapping,
+                                logits_to_keep,
+                                cache=None,
+                                **kwargs,
+                            )
+                        )
+                    hidden_states = _run_eager_layer(i, hidden_states)
+                continue
+
+            if start == first_kv_shared:
+                hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
+                    self._maybe_slice_kv_shared_inputs(
+                        hidden_states,
+                        per_layer_inputs,
+                        position_embeddings,
+                        causal_mask_mapping,
+                        logits_to_keep,
+                        cache=None,
+                        **kwargs,
+                    )
+                )
+
+            spec, kwarg_tensors = flattened
+            unit_layer_types = tuple(layer_types[start:end])
+            unique_types = tuple(dict.fromkeys(unit_layer_types))
+            cast_dtype = _unit_param_dtype(unit_layers[0])
+            type_tensors: list[torch.Tensor | None] = []
+            for ltype in unique_types:
+                cos, sin = position_embeddings[ltype]
+                mask = causal_mask_mapping[ltype]
+                type_tensors.extend(
+                    (
+                        _cast_unit_tensor_preserve_tags(cos, cast_dtype),
+                        _cast_unit_tensor_preserve_tags(sin, cast_dtype),
+                        _cast_unit_tensor_preserve_tags(mask, cast_dtype),
+                    )
+                )
+            plan = _UnitRunPlan(
+                layers=unit_layers,
+                layer_types=unit_layer_types,
+                unique_types=unique_types,
+                type_tensors=tuple(type_tensors),
+                spec=spec,
+                kwarg_tensors=tuple(kwarg_tensors),
+            )
+            first_layer, last_layer = unit_layers[0], unit_layers[-1]
+            object.__setattr__(first_layer, "_halo_unit_plan", plan)
+            try:
+                hidden_states = _run_eager_layer(start, hidden_states)
+            finally:
+                object.__setattr__(first_layer, "_halo_unit_plan", None)
+
+            if not plan.fell_back:
+                # Invoke unit[-1] in pass-through mode so FSDP2's last_post_forward hook attaches pre_backward.
+                object.__setattr__(last_layer, "_halo_unit_passthrough", True)
+                try:
+                    hidden_states = _run_eager_layer(end - 1, hidden_states)
+                finally:
+                    object.__setattr__(last_layer, "_halo_unit_passthrough", False)
+            else:
+                for i in range(start + 1, end):
+                    hidden_states = _run_eager_layer(i, hidden_states)
+
+        hidden_states = self.norm(hidden_states)
+        return gemma4_modeling.Gemma4TextModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=None,
+            shared_kv_states=None,
+        )
+
+    return forward
+
+
 def apply_gemma4_patches() -> None:
     """Install Gemma 4's fused decoder-layer, attention, LM-head, and pure-causal mask patches. Idempotent."""
     global _patched
@@ -1196,6 +1522,13 @@ def apply_gemma4_patches() -> None:
     )
     patch_layer_forward(gemma4_modeling.Gemma4TextDecoderLayer, _decoder_layer_forward(UPSTREAM_DECODER_LAYER_FORWARD))
     patch_layer_forward(gemma4_modeling.Gemma4TextAttention, _attention_forward(UPSTREAM_ATTENTION_FORWARD))
+    if UPSTREAM_TEXT_MODEL_FORWARD is not None:
+        verify_upstream_parameters(
+            gemma4_modeling.Gemma4TextModel.forward,
+            _EXPECTED_TEXT_MODEL_PARAMS,
+            "Gemma4TextModel.forward",
+        )
+        patch_layer_forward(gemma4_modeling.Gemma4TextModel, _text_model_forward(UPSTREAM_TEXT_MODEL_FORWARD))
     if UPSTREAM_CONDITIONAL_GEN_FORWARD is not None:
         verify_upstream_parameters(
             gemma4_modeling.Gemma4ForConditionalGeneration.forward,
