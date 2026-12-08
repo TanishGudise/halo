@@ -37,6 +37,7 @@ from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
+from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.offline_grpo import (
     REF_PER_TOKEN_LOGPS_COLUMN,
     OfflineGRPOCPDataCollatorWithPadding,
@@ -44,11 +45,18 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import offline_grpo_packed_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.selection import (
+    effective_attn_implementation,
+    is_document_isolating_attn_implementation,
+)
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -290,6 +298,7 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._configure_offline_packed_microbatches()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -297,6 +306,45 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _configure_offline_packed_microbatches(self) -> None:
+        """Enable packed varlen scoring (``_packed_logps``) when offline GRPO uses chunked logprobs on multi-row
+        batches with a document-isolating attention backend and a family that supports packed document isolation.
+        Eliminates both right-padding waste (FA3/H200) and serial per-row loops (FA4/B300)."""
+        if (
+            not offline_grpo_packed_enabled()
+            or not self._use_chunked_grpo_logprobs
+            or self._pp_runner is not None
+            or self.parallelism_config.is_cp_mode
+            or self.args.per_device_train_batch_size <= 1
+        ):
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        config = getattr(unwrapped, "config", None)
+        if config is None or attention_reads_row_positions(config):
+            return
+        attn_impl = effective_attn_implementation(config)
+        if not is_document_isolating_attn_implementation(attn_impl):
+            return
+        if has_live_attention_sinks(unwrapped) and attn_impl != "flash_attention_4":
+            return
+        try:
+            reject_multi_document_rows(
+                config,
+                "packing",
+                attn_impl=attn_impl,
+                allow_cross_document_linear_attention=False,
+                keeps_packed_rows=False,
+                varlen_rows=True,
+            )
+        except ValueError:
+            return
+        self._packs_microbatches = True
+        if is_global_main_process():
+            logger.info(
+                f"[offline-grpo] packed varlen micro-batches active "
+                f"(batch_size={self.args.per_device_train_batch_size}, attn={attn_impl})"
+            )
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's

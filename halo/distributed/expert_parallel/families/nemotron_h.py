@@ -9,6 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.nemotron_fused_ops import (
+    fused_nemotron_router,
+    fused_relu2,
+    nemotron_fused_ops_enabled,
+    supports_fused_nemotron_router,
+)
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -22,6 +28,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+    # Nemotron-H declares ``moe_shared_expert_overlap: true``; overlap shared expert beside DeepEP unless opted out.
+    _DEFAULT_SHARED_OVERLAP = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -44,8 +52,29 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        if tokens.is_cuda and nemotron_fused_ops_enabled():
+            return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
+
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Use the single-launch Triton sigmoid+bias top-k router on CUDA when eligible (n_group=1, no replay)."""
+        if router_logits.is_cuda and supports_fused_nemotron_router(
+            router_logits, self.n_group, self.top_k, routing_replay=self._forced_topk_indices is not None
+        ):
+            target = self._native_balancing_target()
+            transient = self._transient_balancing_bias(router_logits)
+            if transient is None and (
+                target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal()
+            ):
+                return fused_nemotron_router(
+                    router_logits,
+                    target,
+                    top_k=self.top_k,
+                    norm_topk_prob=self.norm_topk_prob,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                )
+        return super().route_tokens_to_experts(router_logits)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")

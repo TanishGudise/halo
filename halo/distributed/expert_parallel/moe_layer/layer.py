@@ -21,15 +21,18 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.hardware import current_device
+from halo.kernels.nemotron_fused_ops import run_shared_overlap_bidirectional
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+_SHARED_OVERLAP_ENV = "HALO_EP_SHARED_OVERLAP"
+_SHARED_OVERLAP_EXPLICIT = env_str(_SHARED_OVERLAP_ENV, "") != ""
+_SHARED_OVERLAP_ENABLED = env_flag(_SHARED_OVERLAP_ENV)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -62,6 +65,10 @@ class EPMoELayerBase(
     # A declared shared expert is always built unless a family says otherwise, as adopting nothing after an upstream
     # rename would drop it from every output. False where the block may lack one, as a configuration and no rename.
     _SHARED_EXPERT_REQUIRED: bool = True
+
+    # Families whose config declares shared-expert overlap (Nemotron-H) default overlap ON unless
+    # ``HALO_EP_SHARED_OVERLAP=0`` explicitly disables it.
+    _DEFAULT_SHARED_OVERLAP: ClassVar[bool] = False
 
     # Attribute the router hangs off, on the wrapped HF block and on this EP layer, declared once per family so the
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
@@ -275,6 +282,12 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _shared_overlap_active(self) -> bool:
+        """Whether this layer runs its shared expert on a side stream beside DeepEP."""
+        if _SHARED_OVERLAP_EXPLICIT:
+            return _SHARED_OVERLAP_ENABLED
+        return self._DEFAULT_SHARED_OVERLAP
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -289,19 +302,17 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if self._shared_overlap_active() and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
-            side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            current.wait_stream(side)
-            shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return routed + shared
+            return run_shared_overlap_bidirectional(
+                shared_fn,
+                lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
+                side,
+                flat.device,
+            )
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return routed + shared_fn()

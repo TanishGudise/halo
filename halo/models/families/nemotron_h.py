@@ -15,7 +15,21 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.nemotron_fused_ops import fused_relu2, nemotron_fused_ops_enabled
+from halo.kernels.nemotron_ssd import (
+    nemotron_triton_ssd_enabled,
+    supports_triton_ssd,
+    triton_mamba2_chunk_scan,
+)
 from halo.models.attention.tensor_memo import TensorMemo
+from halo.models.families.nemotron_h_sac import (
+    current_nemotron_gc_plan_tokens,
+    nemotron_adaptive_gc_enabled,
+    nemotron_gc_safety_gib,
+    nemotron_sac_checkpoint,
+    nemotron_sac_enabled,
+    plan_nemotron_gc_tiers,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -182,6 +196,26 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        if (
+            hidden_states.is_cuda
+            and nemotron_triton_ssd_enabled()
+            and supports_triton_ssd(hidden_states, B, chunk_size)
+        ):
+            return triton_mamba2_chunk_scan(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size,
+                D,
+                dt_bias,
+                initial_states,
+                dt_softplus,
+                dt_limit,
+                return_final_states,
+                seq_idx=seq_idx,
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -285,6 +319,96 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+def _patch_nemotron_mlp() -> None:
+    """Use fused 128-bit Triton ``relu2`` on CUDA in ``NemotronHMLP`` (shared expert & dense blocks)."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    if getattr(mlp_cls.forward, "_halo_fused_relu2", False):
+        return
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x):
+        if (
+            x.is_cuda
+            and nemotron_fused_ops_enabled()
+            and getattr(getattr(self, "config", None), "mlp_hidden_act", None) == "relu2"
+        ):
+            return self.down_proj(fused_relu2(self.up_proj(x)))
+        return original_forward(self, x)
+
+    forward._halo_fused_relu2 = True
+    mlp_cls.forward = forward
+
+
+def _patch_nemotron_adaptive_gc() -> None:
+    """Install the deterministic rank-uniform 3-tier GC/SAC planner on ``NemotronHModel.forward`` (CUDA only)."""
+    model_cls = nemotron_modeling.NemotronHModel
+    if getattr(model_cls.forward, "_halo_adaptive_gc", False):
+        return
+    original_forward = model_cls.forward
+    logged_plans: set[tuple[int, int, int, int]] = set()
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
+        inputs_embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
+        ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+        if (
+            ref_tensor is None
+            or not ref_tensor.is_cuda
+            or not self.training
+            or not torch.is_grad_enabled()
+            or not getattr(self, "gradient_checkpointing", False)
+            or not nemotron_adaptive_gc_enabled()
+        ):
+            return original_forward(self, *args, **kwargs)
+
+        raw_tokens = int(ref_tensor.shape[0] * ref_tensor.shape[1])
+        plan_tokens = current_nemotron_gc_plan_tokens(raw_tokens)
+        total_mem_gib = torch.cuda.get_device_properties(ref_tensor.device).total_memory / (1024**3)
+        block_types = tuple(getattr(self.config, "layers_block_type", ("moe",) * len(self.layers)))
+        unckpt, sac, full = plan_nemotron_gc_tiers(
+            block_types[: len(self.layers)],
+            plan_tokens,
+            total_mem_gib,
+            safety_gib=nemotron_gc_safety_gib(),
+            sac_enabled=nemotron_sac_enabled(),
+        )
+
+        plan_key = (plan_tokens, len(unckpt), len(sac), len(full))
+        if plan_key not in logged_plans and is_global_main_process():
+            logged_plans.add(plan_key)
+            logger.info(
+                f"[nemotron_h] adaptive GC tiers active: tokens={plan_tokens} "
+                f"uncheckpointed={len(unckpt)} sac={len(sac)} full={len(full)} "
+                f"(device_hbm={total_mem_gib:.1f} GiB safety={nemotron_gc_safety_gib():.1f} GiB)"
+            )
+
+        if not unckpt and not sac:
+            return original_forward(self, *args, **kwargs)
+
+        saved_flags: list[tuple[nn.Module, bool, object]] = []
+        try:
+            for idx, layer in enumerate(self.layers):
+                was_gc = getattr(layer, "gradient_checkpointing", False)
+                was_fn = getattr(layer, "_gradient_checkpointing_func", None)
+                if idx in unckpt and was_gc:
+                    saved_flags.append((layer, was_gc, was_fn))
+                    layer.gradient_checkpointing = False
+                elif idx in sac and was_gc:
+                    saved_flags.append((layer, was_gc, was_fn))
+                    layer._gradient_checkpointing_func = nemotron_sac_checkpoint
+            return original_forward(self, *args, **kwargs)
+        finally:
+            for layer, was_gc, was_fn in saved_flags:
+                layer.gradient_checkpointing = was_gc
+                if was_fn is not None:
+                    layer._gradient_checkpointing_func = was_fn
+
+    forward._halo_adaptive_gc = True
+    model_cls.forward = forward
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -319,10 +443,12 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_nemotron_mlp()
+    _patch_nemotron_adaptive_gc()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA + grouped per-document on CPU), adaptive GC/SAC, "
+            "fused relu2, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
