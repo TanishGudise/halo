@@ -39,6 +39,8 @@ GEMMA4_GLOBAL_BWD_ACC_ENV = "HALO_GEMMA4_GLOBAL_BWD_ACC"
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
 _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
+GEMMA4_FAST_FLCE_ENV = "HALO_GEMMA4_FAST_FLCE"
+_GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS = 2048
 GEMMA4_FUSED_QKV_ROPE_ENV = "HALO_GEMMA4_FUSED_QKV_ROPE"
 GEMMA4_MLP_OVERLAP_V2_ENV = "HALO_GEMMA4_MLP_OVERLAP_V2"
 
@@ -401,6 +403,11 @@ def gemma4_mlp_overlap_v2_enabled() -> bool:
 def gemma4_fused_qkv_rope_enabled() -> bool:
     """Single-pass fused QKV RMSNorm + rotate-half RoPE (default on; eliminates 4 full-tensor HBM passes/layer)."""
     return env_flag(GEMMA4_FUSED_QKV_ROPE_ENV, True)
+
+
+def gemma4_fast_flce_enabled() -> bool:
+    """Direct zero-sync / zero-waste Liger CE kernel path for Gemma 4 LM head (default on on CUDA)."""
+    return env_flag(GEMMA4_FAST_FLCE_ENV, True)
 
 
 class _MLPOverlapBwdState:
@@ -1289,6 +1296,129 @@ if triton is not None:
 
         dst = ((b * H_KV + kh) * seq_len + s) * G + g
         tl.store(delta_ptr + dst, acc, mask=tok_ok)
+
+    @triton.jit(
+        do_not_specialize=[
+            "do_sb_u",
+            "do_ss_u",
+            "do_sh_u",
+            "o_sb_u",
+            "o_ss_u",
+            "o_sh_u",
+            "q_sb_u",
+            "q_ss_u",
+            "q_sh_u",
+            "n_tok",
+            "seq_len",
+        ]
+    )
+    def _global_attn_bwd_delta_pack_kernel(
+        do_ptr,
+        o_ptr,
+        q_ptr,
+        delta_ptr,
+        do_bk_ptr,
+        q_bk_ptr,
+        do_sb_u,
+        do_ss_u,
+        do_sh_u,
+        o_sb_u,
+        o_ss_u,
+        o_sh_u,
+        q_sb_u,
+        q_ss_u,
+        q_sh_u,
+        n_tok,
+        seq_len,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIDE_SCALE: tl.constexpr,
+    ):
+        """Fused 128-bit ``delta = sum(dO*O)`` + contiguous ``[BK, S, G, D]`` pack of ``dO`` and ``Q``."""
+        tok = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h = tl.program_id(1).to(tl.int64)
+        tok_ok = tok < n_tok
+        b = tok // seq_len
+        s = tok - b * seq_len
+        kh = h // G
+        g = h - kh * G
+        do_row = (b * do_sb_u + s * do_ss_u + h * do_sh_u) * STRIDE_SCALE
+        o_row = (b * o_sb_u + s * o_ss_u + h * o_sh_u) * STRIDE_SCALE
+        q_row = (b * q_sb_u + s * q_ss_u + h * q_sh_u) * STRIDE_SCALE
+        dst_idx = ((b * H_KV + kh) * seq_len + s) * G + g
+        dst_row = dst_idx * D
+
+        acc = tl.zeros((ROWS,), dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            if D % BLOCK_D == 0:  # noqa: SIM108
+                mask = tok_ok[:, None]
+            else:
+                mask = tok_ok[:, None] & (cols[None, :] < D)
+            do_raw = tl.load(
+                do_ptr + do_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            o_raw = tl.load(
+                o_ptr + o_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            q_raw = tl.load(
+                q_ptr + q_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            tl.store(do_bk_ptr + dst_row[:, None] + cols[None, :], do_raw, mask=mask)
+            tl.store(q_bk_ptr + dst_row[:, None] + cols[None, :], q_raw, mask=mask)
+            acc += tl.sum(do_raw.to(tl.float32) * o_raw.to(tl.float32), axis=1)
+
+        tl.store(delta_ptr + dst_idx, acc, mask=tok_ok)
+
+    @triton.jit(do_not_specialize=["n_tok", "seq_len"])
+    def _global_attn_bwd_unpack_dq_kernel(
+        dq_bk_ptr,
+        dq_ptr,
+        n_tok,
+        seq_len,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """128-bit ``v4.b32`` unpack of ``dq_bk [BK, S, G, D]`` to contiguous ``dq [B, S, H_Q, D]``."""
+        tok = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h = tl.program_id(1).to(tl.int64)
+        tok_ok = tok < n_tok
+        b = tok // seq_len
+        s = tok - b * seq_len
+        kh = h // G
+        g = h - kh * G
+        src_row = (((b * H_KV + kh) * seq_len + s) * G + g) * D
+        dst_row = (tok * H_Q + h) * D
+
+        for d0 in range(0, D, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            if D % BLOCK_D == 0:  # noqa: SIM108
+                mask = tok_ok[:, None]
+            else:
+                mask = tok_ok[:, None] & (cols[None, :] < D)
+            val = tl.load(
+                dq_bk_ptr + src_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            tl.store(dq_ptr + dst_row[:, None] + cols[None, :], val, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "kv_len", "row0", "qk_scale", "scale"])
     def _global_attn_bwd_p_ds_kernel(
@@ -2832,6 +2962,118 @@ def _compute_global_bwd_delta(grad_out: torch.Tensor, out: torch.Tensor, *, h_kv
     )
 
 
+def _compute_global_bwd_delta_and_pack(
+    grad_out: torch.Tensor,
+    out: torch.Tensor,
+    q: torch.Tensor,
+    *,
+    h_kv: int,
+    group: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``delta [BK, S, G]`` and pack ``(do_bk, q_bk) [BK, S, G, D]`` in one 128-bit Triton pass."""
+    batch, seq, h_q, head_dim = out.shape
+    bk = batch * h_kv
+    do_4d = _as_4d_last_contig(grad_out, batch, seq, h_q, head_dim)
+    o_4d = _as_4d_last_contig(out, batch, seq, h_q, head_dim)
+    q_4d = _as_4d_last_contig(q, batch, seq, h_q, head_dim)
+    if _use_triton(out):
+        strides = (
+            do_4d.stride(0),
+            do_4d.stride(1),
+            do_4d.stride(2),
+            o_4d.stride(0),
+            o_4d.stride(1),
+            o_4d.stride(2),
+            q_4d.stride(0),
+            q_4d.stride(1),
+            q_4d.stride(2),
+        )
+        stride_scale = 8 if (head_dim % 8 == 0 and all(st % 8 == 0 for st in strides)) else 1
+        delta = torch.empty((bk, seq, group), device=out.device, dtype=torch.float32)
+        do_bk = torch.empty((bk, seq, group, head_dim), device=out.device, dtype=do_4d.dtype)
+        q_bk = torch.empty((bk, seq, group, head_dim), device=out.device, dtype=q_4d.dtype)
+        n_tok = batch * seq
+        block_d = min(256, _next_pow2(head_dim))
+        warps = 4 if block_d >= 256 else 2
+        _global_attn_bwd_delta_pack_kernel[(triton.cdiv(n_tok, _GLOBAL_DELTA_ROWS), h_q)](
+            do_4d,
+            o_4d,
+            q_4d,
+            delta,
+            do_bk,
+            q_bk,
+            do_4d.stride(0) // stride_scale,
+            do_4d.stride(1) // stride_scale,
+            do_4d.stride(2) // stride_scale,
+            o_4d.stride(0) // stride_scale,
+            o_4d.stride(1) // stride_scale,
+            o_4d.stride(2) // stride_scale,
+            q_4d.stride(0) // stride_scale,
+            q_4d.stride(1) // stride_scale,
+            q_4d.stride(2) // stride_scale,
+            n_tok,
+            seq,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            ROWS=_GLOBAL_DELTA_ROWS,
+            BLOCK_D=block_d,
+            STRIDE_SCALE=stride_scale,
+            num_warps=warps,
+        )
+        return delta, do_bk, q_bk
+
+    delta = _compute_global_bwd_delta(do_4d, o_4d, h_kv=h_kv, group=group)
+    q_bk = (
+        q_4d.contiguous()
+        .view(batch, seq, h_kv, group, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .view(bk, seq, group, head_dim)
+    )
+    do_bk = (
+        do_4d.contiguous()
+        .view(batch, seq, h_kv, group, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .view(bk, seq, group, head_dim)
+    )
+    return delta, do_bk, q_bk
+
+
+def _unpack_global_bwd_dq(
+    dq_bk: torch.Tensor,
+    *,
+    batch: int,
+    seq: int,
+    h_q: int,
+    h_kv: int,
+    group: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Unpack ``dq_bk [BK, S, G, D]`` to contiguous ``dq [B, S, H_Q, D]`` via 128-bit Triton kernel."""
+    if _use_triton(dq_bk):
+        dq = torch.empty((batch, seq, h_q, head_dim), device=dq_bk.device, dtype=dq_bk.dtype)
+        n_tok = batch * seq
+        block_d = min(256, _next_pow2(head_dim))
+        warps = 4 if block_d >= 256 else 2
+        _global_attn_bwd_unpack_dq_kernel[(triton.cdiv(n_tok, _GLOBAL_DELTA_ROWS), h_q)](
+            dq_bk.contiguous(),
+            dq,
+            n_tok,
+            seq,
+            H_Q=h_q,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            ROWS=_GLOBAL_DELTA_ROWS,
+            BLOCK_D=block_d,
+            num_warps=warps,
+        )
+        return dq
+    return dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+
+
 def _log_global_active_once(
     q: torch.Tensor, k: torch.Tensor, bq: int, fwd_mode: str, backend: str = "block_mm"
 ) -> None:
@@ -3071,27 +3313,15 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             return dq, dk, dv, None, None
         use_triton = _use_triton(q)
 
-        delta = _compute_global_bwd_delta(grad_out, out, h_kv=h_kv, group=group)  # [BK, S, G] fp32
+        delta, do_bk, q_bk = _compute_global_bwd_delta_and_pack(
+            grad_out, out, q, h_kv=h_kv, group=group
+        )  # [BK, S, G] fp32, [BK, S, G, D]
         lse_bkg = (
             lse_bhs.view(batch, h_kv, group, seq).permute(0, 1, 3, 2).contiguous().view(bk, seq, group)
         )  # [BK, S, G] fp32
 
-        q_bk = (
-            q.contiguous()
-            .view(batch, seq, h_kv, group, head_dim)
-            .permute(0, 2, 1, 3, 4)
-            .contiguous()
-            .view(bk, seq, group, head_dim)
-        )
         k_bk = k.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
         v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
-        do_bk = (
-            grad_out.contiguous()
-            .view(batch, seq, h_kv, group, head_dim)
-            .permute(0, 2, 1, 3, 4)
-            .contiguous()
-            .view(bk, seq, group, head_dim)
-        )
 
         dq_bk = torch.empty_like(q_bk) if needs_q else None
         dk_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None
@@ -3200,20 +3430,12 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         del scores_buf, dp_buf, p_buf, ds_buf, acc_buf
 
         dq = (
-            dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+            _unpack_global_bwd_dq(dq_bk, batch=batch, seq=seq, h_q=h_q, h_kv=h_kv, group=group, head_dim=head_dim)
             if dq_bk is not None
             else None
         )
-        dk = (
-            dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
-            if dk_f32 is not None
-            else None
-        )
-        dv = (
-            dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
-            if dv_f32 is not None
-            else None
-        )
+        dk = dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dk_f32 is not None else None
+        dv = dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dv_f32 is not None else None
         return dq, dk, dv, None, None
 
 
@@ -3253,17 +3475,283 @@ def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: in
 
 
 def _log_fused_head_active_once(
-    n_total: int, n_valid: int, vocab: int, chunk_mem_const: int, softcap: float | None, dtype: torch.dtype
+    n_total: int,
+    n_valid: int,
+    vocab: int,
+    chunk_mem_const: int,
+    softcap: float | None,
+    dtype: torch.dtype,
+    *,
+    mode: str = "liger_flce",
 ) -> None:
     """Emit a single per-rank INFO line the first time the Gemma 4 fused LM-head CE fast path executes."""
     global _fused_head_active_logged
     if not _fused_head_active_logged:
         _fused_head_active_logged = True
         logger.info(
-            f"[gemma4] fused LM-head CE active: valid={n_valid}/{n_total} vocab={vocab} "
+            f"[gemma4] fused LM-head CE active: mode={mode} valid={n_valid}/{n_total} vocab={vocab} "
             f"softcap={softcap} chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()} "
             f"dtype={dtype}"
         )
+
+
+class _FusedGemma4LMHeadCE(torch.autograd.Function):
+    """Direct zero-sync / zero-waste LM-head + softcap + CE invoking Liger's Triton CE kernel per chunk.
+
+    Eliminates Liger FLCE's two per-step CUDA stream syncs (``target_mask.sum().item()`` and
+    ``torch.equal(grad_output, 1.0)``), skips 11.8 GiB of fp32 ``grad_weight`` zero-fill/read/cast traffic when
+    ``num_chunks == 1``, uses ``beta=0`` on chunk 0 when ``num_chunks > 1``, and scales gradients in backward with
+    PyTorch's 128-bit vectorized ``mul_`` instead of Liger's 32-warp scalar ``element_mul_kernel``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h_in: torch.Tensor,
+        weight: torch.Tensor,
+        target: torch.Tensor,
+        ignore_index: int,
+        softcap: float | None,
+        return_token_accuracy: bool,
+        target_chunk: int,
+        compute_grad: bool,
+        ce_kernel: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        n_rows = h_in.shape[0]
+        vocab_size = weight.shape[0]
+        device = h_in.device
+        # Inside Function.forward PyTorch disables autograd recording, so compute_grad is captured by the caller.
+        need_input_grad = bool(compute_grad) and h_in.requires_grad
+        need_weight_grad = bool(compute_grad) and weight.requires_grad
+        has_gradients = need_input_grad or need_weight_grad
+
+        chunk_size = min(n_rows, max(1, int(target_chunk)))
+        num_chunks = (n_rows + chunk_size - 1) // chunk_size
+
+        # liger_cross_entropy_kernel returns early on ignored rows without writing loss_ptr, so zero-init loss_1d.
+        loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=device)
+        acc_1d = torch.zeros(n_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+        grad_input = torch.empty_like(h_in) if need_input_grad else None
+
+        grad_weight: torch.Tensor | None = None
+        grad_weight_acc: torch.Tensor | None = None
+        if need_weight_grad:
+            if num_chunks == 1:
+                # Single-chunk Tensor-Core GEMM accumulates K internally in fp32 and rounds once to weight.dtype.
+                grad_weight = torch.empty_like(weight)
+            else:
+                grad_weight_acc = torch.empty_like(weight, dtype=torch.float32)
+
+        use_fp32_out_dtype = (
+            h_in.is_cuda
+            and h_in.dtype in (torch.float16, torch.bfloat16)
+            and torch.cuda.get_device_capability(device)[0] >= 8
+        )
+        if ce_kernel is None:
+            from liger_kernel.ops.cross_entropy import (  # noqa: PLC0415
+                MAX_FUSED_SIZE,
+                liger_cross_entropy_kernel,
+            )
+
+            ce_kernel_fn = liger_cross_entropy_kernel
+            max_fused_size = int(MAX_FUSED_SIZE)
+        else:
+            ce_kernel_fn = ce_kernel
+            max_fused_size = 32768
+
+        block_size = min(max_fused_size, _next_pow2(vocab_size))
+        ce_warps = 16 if getattr(torch.version, "hip", None) is not None else 32
+        logits_storage = torch.empty((chunk_size, vocab_size), dtype=h_in.dtype, device=device)
+
+        with torch.no_grad():
+            for chunk_id in range(num_chunks):
+                start = chunk_id * chunk_size
+                end = min(start + chunk_size, n_rows)
+                h_chunk = h_in[start:end]
+                t_chunk = target[start:end]
+                logits_chunk = logits_storage[: end - start]
+                torch.mm(h_chunk, weight.t(), out=logits_chunk)
+
+                loss_slice = loss_1d[start:end]
+                acc_slice = acc_1d[start:end] if acc_1d is not None else None
+                ce_kernel_fn[(end - start,)](
+                    X_ptr=logits_chunk,
+                    X_stride=logits_chunk.stride(-2),
+                    Y_ptr=t_chunk,
+                    Y_stride=t_chunk.stride(-1),
+                    weight_ptr=None,
+                    loss_ptr=loss_slice,
+                    z_loss_ptr=None,
+                    loss_stride=loss_slice.stride(-1),
+                    token_accuracy_ptr=acc_slice,
+                    token_accuracy_stride=acc_slice.stride(-1) if acc_slice is not None else 0,
+                    predicted_tokens_ptr=None,
+                    predicted_tokens_stride=0,
+                    n_cols=vocab_size,
+                    n_non_ignore=1,
+                    sum_non_ignore_weight=1,
+                    weight_sum=0.0,
+                    ignore_index=ignore_index,
+                    lse_square_scale=0.0,
+                    label_smoothing=0.0,
+                    reduction="sum",
+                    softcap=softcap,
+                    RETURN_Z_LOSS=False,
+                    RETURN_TOKEN_ACCURACY=return_token_accuracy,
+                    RETURN_PREDICTED_TOKENS=False,
+                    HAS_WEIGHT=False,
+                    HAS_SOFTCAPPING=softcap is not None,
+                    HAS_GRADIENTS=has_gradients,
+                    BLOCK_SIZE=block_size,
+                    num_warps=ce_warps,
+                )
+
+                if grad_input is not None:
+                    torch.mm(logits_chunk, weight, out=grad_input[start:end])
+                if grad_weight is not None:
+                    torch.mm(logits_chunk.t(), h_chunk, out=grad_weight)
+                elif grad_weight_acc is not None:
+                    grad_logits_t = logits_chunk.t()
+                    if chunk_id == 0:
+                        if use_fp32_out_dtype:
+                            torch.mm(grad_logits_t, h_chunk, out_dtype=torch.float32, out=grad_weight_acc)
+                        else:
+                            grad_weight_acc.copy_(torch.mm(grad_logits_t, h_chunk).float())
+                    elif use_fp32_out_dtype:
+                        torch.addmm(
+                            grad_weight_acc, grad_logits_t, h_chunk, out_dtype=torch.float32, out=grad_weight_acc
+                        )
+                    else:
+                        grad_weight_acc.add_(torch.mm(grad_logits_t, h_chunk).float())
+
+            del logits_storage
+            if grad_weight_acc is not None:
+                grad_weight = grad_weight_acc.to(weight.dtype)
+                del grad_weight_acc
+
+            loss_sum = loss_1d.sum()
+            acc_sum = acc_1d.sum() if acc_1d is not None else None
+
+        if acc_sum is not None:
+            ctx.mark_non_differentiable(acc_sum)
+        ctx.save_for_backward(grad_input, grad_weight)
+        return loss_sum, acc_sum
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor, _grad_acc: torch.Tensor | None):
+        grad_input, grad_weight = ctx.saved_tensors
+        if grad_input is not None:
+            grad_input = grad_input.mul_(grad_output) if ctx.needs_input_grad[0] else None
+        if grad_weight is not None:
+            grad_weight = grad_weight.mul_(grad_output) if ctx.needs_input_grad[1] else None
+        return grad_input, grad_weight, None, None, None, None, None, None, None
+
+
+def _fast_gemma4_lm_head_ce(
+    h_flat: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    shift_flat: torch.Tensor,
+    *,
+    softcap: float | None,
+    ignore_index: int,
+    num_items_in_batch: torch.Tensor | int | None,
+    return_token_accuracy: bool,
+    ce_kernel: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Zero-sync (``<=2048`` tokens or graph capture) / zero-waste chunked LM-head CE via Liger's CE kernel."""
+    n_total = shift_flat.numel()
+    if n_total == 0:
+        loss = (h_flat[:1, :1].float().sum() * 0.0) + (lm_head_weight[:1, :1].float().sum() * 0.0)
+        acc = torch.zeros((), device=h_flat.device, dtype=torch.float32) if return_token_accuracy else None
+        return loss, acc
+
+    compute_grad = torch.is_grad_enabled()
+    target_chunk = gemma4_flce_chunk_tokens()
+    capturing = h_flat.is_cuda and torch.cuda.is_current_stream_capturing()
+    if capturing or n_total <= _GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS:
+        h_in = h_flat.contiguous()
+        t_in = shift_flat.contiguous()
+        _log_fused_head_active_once(
+            n_total,
+            n_total,
+            lm_head_weight.shape[0],
+            0,
+            softcap,
+            lm_head_weight.dtype,
+            mode="fast_zero_sync",
+        )
+        loss_sum, acc_sum = _FusedGemma4LMHeadCE.apply(
+            h_in,
+            lm_head_weight,
+            t_in,
+            int(ignore_index),
+            softcap,
+            bool(return_token_accuracy),
+            target_chunk,
+            compute_grad,
+            ce_kernel,
+        )
+        valid_count = (
+            (t_in != ignore_index).sum(dtype=torch.float32).clamp(min=1.0)
+            if (num_items_in_batch is None or return_token_accuracy)
+            else None
+        )
+        if num_items_in_batch is not None:
+            denom = (
+                num_items_in_batch.to(loss_sum.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+            )
+        else:
+            assert valid_count is not None
+            denom = valid_count
+        loss = loss_sum / denom
+        token_accuracy = (
+            (acc_sum / valid_count)
+            if (return_token_accuracy and acc_sum is not None and valid_count is not None)
+            else None
+        )
+        return loss, token_accuracy
+
+    valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
+    n_valid = valid_idx.numel()
+    if n_valid == 0:
+        loss = (h_flat[:1, :1].float().sum() * 0.0) + (lm_head_weight[:1, :1].float().sum() * 0.0)
+        acc = torch.zeros((), device=h_flat.device, dtype=torch.float32) if return_token_accuracy else None
+        return loss, acc
+
+    if n_valid == n_total:
+        h_in = h_flat.contiguous()
+        t_in = shift_flat.contiguous()
+    else:
+        h_in = h_flat.index_select(0, valid_idx)
+        t_in = shift_flat.index_select(0, valid_idx)
+
+    _log_fused_head_active_once(
+        n_total,
+        n_valid,
+        lm_head_weight.shape[0],
+        0,
+        softcap,
+        lm_head_weight.dtype,
+        mode="fast_compacted",
+    )
+    loss_sum, acc_sum = _FusedGemma4LMHeadCE.apply(
+        h_in,
+        lm_head_weight,
+        t_in,
+        int(ignore_index),
+        softcap,
+        bool(return_token_accuracy),
+        target_chunk,
+        compute_grad,
+        ce_kernel,
+    )
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.to(loss_sum.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+    else:
+        denom = float(n_valid)
+    loss = loss_sum / denom
+    token_accuracy = (acc_sum / float(n_valid)) if (return_token_accuracy and acc_sum is not None) else None
+    return loss, token_accuracy
 
 
 def fused_gemma4_lm_head_ce(
@@ -3279,13 +3767,11 @@ def fused_gemma4_lm_head_ce(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused LM-head + softcap + CE with supervised-token compaction and tuned Liger ``chunk_mem_const``.
 
-    Compacts out ``ignore_index`` positions (exact 0 loss and 0 gradient) before invoking Liger FLCE so
-    ``train_on_completions_only`` skips ~50% of ``[BT, H] @ [H, V]`` GEMM FLOPs and avoids materializing
-    ``[B, S, 262144]`` logits / softcap / fp32 buffers (~51-64 GiB VRAM at 16k-20k tokens).
+    On CUDA with ``HALO_GEMMA4_FAST_FLCE=1`` (default), invokes Liger's Triton CE kernel directly via
+    ``_FusedGemma4LMHeadCE`` (zero stream syncs at ``<=2048`` tokens, single-chunk bf16 ``grad_weight``,
+    ``beta=0`` chunk-0 fp32 accumulation, and vectorized ``mul_`` backward). Compacts out ``ignore_index``
+    positions on larger batches so ``train_on_completions_only`` skips ~50% of ``[BT, H] @ [H, V]`` GEMM FLOPs.
     """
-    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
-    from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result  # noqa: PLC0415
-
     hidden_size = lm_head_weight.shape[-1]
     vocab_size = lm_head_weight.shape[0]
     if shift_labels is None:
@@ -3295,6 +3781,20 @@ def fused_gemma4_lm_head_ce(
     h_flat = hidden_states.reshape(-1, hidden_size)
     if h_flat.dtype != lm_head_weight.dtype:
         h_flat = h_flat.to(lm_head_weight.dtype)
+
+    if hidden_states.is_cuda and gemma4_fast_flce_enabled():
+        return _fast_gemma4_lm_head_ce(
+            h_flat,
+            lm_head_weight,
+            shift_flat,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+        )
+
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
+    from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result  # noqa: PLC0415
 
     valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
     n_total = shift_flat.numel()

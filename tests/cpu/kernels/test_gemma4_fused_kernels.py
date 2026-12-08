@@ -3212,5 +3212,338 @@ def test_grad_norm_v4_fastpath_and_negative_offset_triton_interpret():
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-4)
 
 
+def test_wave4_fast_gemma4_lm_head_ce_zero_sync_and_chunked_parity(monkeypatch):
+    """Verify ``_fast_gemma4_lm_head_ce`` matches eager CE across zero-sync, single-chunk, multi-chunk, and all-ignored."""
+    import torch.nn.functional as F  # noqa: PLC0415
+    from transformers.loss.loss_utils import ForCausalLMLoss  # noqa: PLC0415
+
+    from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_GEMMA4_FAST_FLCE", raising=False)
+    assert gemma4_fused_ops.gemma4_fast_flce_enabled() is True
+    assert rank_uniform_settings()["HALO_GEMMA4_FAST_FLCE"] is True
+    monkeypatch.setenv("HALO_GEMMA4_FAST_FLCE", "0")
+    assert gemma4_fused_ops.gemma4_fast_flce_enabled() is False
+    assert rank_uniform_settings()["HALO_GEMMA4_FAST_FLCE"] is False
+    monkeypatch.delenv("HALO_GEMMA4_FAST_FLCE", raising=False)
+    monkeypatch.setattr(gemma4_fused_ops, "_fused_head_active_logged", True)
+
+    ce_calls: list[dict[str, object]] = []
+
+    class _MockLigerCEKernel:
+        """Exact mirror of ``liger_cross_entropy_kernel`` (including early return on ignored rows without writing loss_ptr)."""
+
+        def __getitem__(self, grid):
+            def _launch(**kw):
+                ce_calls.append({"grid": grid, "reduction": kw["reduction"], "has_grad": kw["HAS_GRADIENTS"]})
+                x = kw["X_ptr"]
+                y = kw["Y_ptr"]
+                loss_ptr = kw["loss_ptr"]
+                acc_ptr = kw["token_accuracy_ptr"]
+                ign = kw["ignore_index"]
+                softcap = kw["softcap"]
+                has_softcap = kw["HAS_SOFTCAPPING"]
+                has_grad = kw["HAS_GRADIENTS"]
+                ret_acc = kw["RETURN_TOKEN_ACCURACY"]
+                assert kw["reduction"] == "sum"
+                for i in range(x.shape[0]):
+                    yi = int(y[i].item())
+                    if yi == ign:
+                        if has_grad:
+                            x[i].zero_()
+                        if ret_acc and acc_ptr is not None:
+                            acc_ptr[i] = 0.0
+                        # Intentionally do NOT write loss_ptr[i] (mirrors real liger_cross_entropy_kernel).
+                        continue
+                    with torch.enable_grad():
+                        row = x[i].float().detach().clone().requires_grad_(True)
+                        capped = torch.tanh(row / softcap) * softcap if (has_softcap and softcap is not None) else row
+                        li = F.cross_entropy(
+                            capped.unsqueeze(0), torch.tensor([yi], dtype=torch.long), reduction="sum"
+                        )
+                        loss_ptr[i] = li.detach()
+                        if ret_acc and acc_ptr is not None:
+                            acc_ptr[i] = float(int(capped.argmax().item()) == yi)
+                        if has_grad:
+                            (gx,) = torch.autograd.grad(li, (row,))
+                            x[i].copy_(gx.to(x.dtype))
+
+            return _launch
+
+    mock_ce = _MockLigerCEKernel()
+
+    torch.manual_seed(73)
+    batch, seq, h_dim, v_size = 2, 24, 32, 96
+    h = torch.randn(batch, seq, h_dim, dtype=torch.float32)
+    w = 0.05 * torch.randn(v_size, h_dim, dtype=torch.float32)
+    labels = torch.randint(0, v_size, (batch, seq))
+    labels[:, : seq // 2] = -100
+    shift_labels = F.pad(labels, (0, 1), value=-100)[..., 1:].contiguous()
+    valid_mask = shift_labels.reshape(-1) != -100
+    num_items = int(valid_mask.sum().item())
+
+    # Reference eager Gemma 4 softcap CE with upstream scale != 1.0 (e.g. world_size=2).
+    h_ref = h.clone().requires_grad_(True)
+    w_ref = w.clone().requires_grad_(True)
+    logits_ref = torch.tanh(F.linear(h_ref, w_ref) / 30.0) * 30.0
+    loss_ref = ForCausalLMLoss(logits_ref, labels, v_size, num_items_in_batch=num_items)
+    acc_ref = (
+        (logits_ref.detach().reshape(-1, v_size)[valid_mask].argmax(dim=-1) == shift_labels.reshape(-1)[valid_mask])
+        .float()
+        .mean()
+    )
+    gh_ref, gw_ref = torch.autograd.grad(loss_ref * 2.0, (h_ref, w_ref))
+
+    # 1. Zero-sync uncompacted path (n_total = 48 <= 2048): must NOT call torch.nonzero.
+    ce_calls.clear()
+    orig_nonzero = torch.nonzero
+    nonzero_calls = 0
+
+    def _counting_nonzero(*args, **kwargs):
+        nonlocal nonzero_calls
+        nonzero_calls += 1
+        return orig_nonzero(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "nonzero", _counting_nonzero)
+    h1 = h.clone().requires_grad_(True)
+    w1 = w.clone().requires_grad_(True)
+    loss1, acc1 = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h1.reshape(-1, h_dim),
+        w1,
+        shift_labels.reshape(-1),
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=torch.tensor(num_items, dtype=torch.float32),
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh1, gw1 = torch.autograd.grad(loss1 * 2.0, (h1, w1))
+    assert nonzero_calls == 0
+    assert len(ce_calls) == 1 and ce_calls[0]["grid"] == (batch * seq,)
+    torch.testing.assert_close(loss1, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc1, acc_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gh1, gh_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw1, gw_ref, rtol=1e-5, atol=1e-5)
+
+    # 2. All-ignored uncompacted batch: zero loss, zero acc, zero grads, no NaN, zero nonzero() calls.
+    all_ign = torch.full((batch * seq,), -100, dtype=torch.long)
+    h_ign = h.clone().requires_grad_(True)
+    w_ign = w.clone().requires_grad_(True)
+    loss_ign, acc_ign = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h_ign.reshape(-1, h_dim),
+        w_ign,
+        all_ign,
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=None,
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh_ign, gw_ign = torch.autograd.grad(loss_ign, (h_ign, w_ign))
+    assert nonzero_calls == 0
+    assert float(loss_ign.detach()) == 0.0 and float(acc_ign.detach()) == 0.0
+    assert float(gh_ign.abs().max()) == 0.0 and float(gw_ign.abs().max()) == 0.0
+
+    # 3. Compacted single-chunk (num_chunks=1) & multi-chunk (num_chunks>1) paths.
+    monkeypatch.setattr(torch, "nonzero", orig_nonzero)
+    monkeypatch.setattr(gemma4_fused_ops, "_GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS", 16)
+    for chunk_tok, expected_min_chunks in ((64, 1), (8, 2)):
+        monkeypatch.setenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", str(chunk_tok))
+        ce_calls.clear()
+        hc = h.clone().requires_grad_(True)
+        wc = w.clone().requires_grad_(True)
+        lossc, accc = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+            hc.reshape(-1, h_dim),
+            wc,
+            shift_labels.reshape(-1),
+            softcap=30.0,
+            ignore_index=-100,
+            num_items_in_batch=None,
+            return_token_accuracy=True,
+            ce_kernel=mock_ce,
+        )
+        ghc, gwc = torch.autograd.grad(lossc * 2.0, (hc, wc))
+        assert len(ce_calls) >= expected_min_chunks
+        torch.testing.assert_close(lossc, loss_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(accc, acc_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ghc, gh_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(gwc, gw_ref, rtol=1e-5, atol=1e-5)
+
+    # 4. Production bfloat16 dtype (mixed fp32 grad_output.mul_ into bf16) and torch.no_grad() skip-grad path.
+    h_bf = h.to(torch.bfloat16).requires_grad_(True)
+    w_bf = w.to(torch.bfloat16).requires_grad_(True)
+    loss_bf, acc_bf = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h_bf.reshape(-1, h_dim),
+        w_bf,
+        shift_labels.reshape(-1),
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh_bf, gw_bf = torch.autograd.grad(loss_bf * 2.0, (h_bf, w_bf))
+    assert gh_bf.dtype == torch.bfloat16 and gw_bf.dtype == torch.bfloat16
+    torch.testing.assert_close(loss_bf, loss_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(gh_bf.float(), gh_ref, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(gw_bf.float(), gw_ref, rtol=5e-2, atol=5e-2)
+
+    ce_calls.clear()
+    with torch.no_grad():
+        loss_ng, _ = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+            h_bf.detach().reshape(-1, h_dim),
+            w_bf.detach(),
+            shift_labels.reshape(-1),
+            softcap=30.0,
+            ignore_index=-100,
+            num_items_in_batch=num_items,
+            return_token_accuracy=False,
+            ce_kernel=mock_ce,
+        )
+    assert ce_calls and all(c["has_grad"] is False for c in ce_calls)
+    torch.testing.assert_close(loss_ng, loss_bf.detach())
+
+
+def test_wave4_global_bwd_pack_unpack_triton_interpret():
+    """Verify 128-bit ``_global_attn_bwd_delta_pack_kernel`` and ``_global_attn_bwd_unpack_dq_kernel`` under interpret."""
+    import os  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    pytest.importorskip("triton")
+
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _compute_global_bwd_delta_and_pack,
+        _unpack_global_bwd_dq,
+    )
+
+    torch.manual_seed(91)
+    # Test Gemma 4 D=512 (exact 128-bit stride_scale=8) with non-divisible seq=11 and transposed non-contiguous view.
+    for batch, seq, h_q, h_kv, head_dim, transpose_in in ((2, 11, 16, 2, 512, False), (1, 9, 8, 2, 64, True)):
+        group = h_q // h_kv
+        bk = batch * h_kv
+        if transpose_in:
+            do = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+            o = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+            q = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+        else:
+            do = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+            o = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+            q = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+
+        delta, do_bk, q_bk = _compute_global_bwd_delta_and_pack(do, o, q, h_kv=h_kv, group=group)
+        delta_ref = (
+            (do.float() * o.float())
+            .sum(dim=-1)
+            .view(batch, seq, h_kv, group)
+            .permute(0, 2, 1, 3)
+            .contiguous()
+            .view(bk, seq, group)
+        )
+        do_bk_ref = (
+            do.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        q_bk_ref = (
+            q.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        torch.testing.assert_close(delta, delta_ref, rtol=1e-4, atol=1e-4)
+        assert torch.equal(do_bk, do_bk_ref)
+        assert torch.equal(q_bk, q_bk_ref)
+
+        dq_bk = torch.randn(bk, seq, group, head_dim, dtype=torch.bfloat16)
+        dq = _unpack_global_bwd_dq(dq_bk, batch=batch, seq=seq, h_q=h_q, h_kv=h_kv, group=group, head_dim=head_dim)
+        dq_ref = (
+            dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+        )
+        assert dq.is_contiguous()
+        assert torch.equal(dq, dq_ref)
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1", reason="triton.compile requires non-interpret mode")
+def test_wave4_global_bwd_pack_unpack_sm100_sm103_ptx_audit():
+    """Verify real ``ptxas-blackwell`` cubin + 128-bit ``v4.b32`` (0 spills, 0 scalar ``.b16``) on Wave 4 pack/unpack."""
+    import re  # noqa: PLC0415
+
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    for arch in (100, 103):
+        target = GPUTarget("cuda", arch, 64)
+        c_pack = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_delta_pack_kernel,
+                signature={
+                    "do_ptr": "*bf16",
+                    "o_ptr": "*bf16",
+                    "q_ptr": "*bf16",
+                    "delta_ptr": "*fp32",
+                    "do_bk_ptr": "*bf16",
+                    "q_bk_ptr": "*bf16",
+                    "do_sb_u": "i32",
+                    "do_ss_u": "i32",
+                    "do_sh_u": "i32",
+                    "o_sb_u": "i32",
+                    "o_ss_u": "i32",
+                    "o_sh_u": "i32",
+                    "q_sb_u": "i32",
+                    "q_ss_u": "i32",
+                    "q_sh_u": "i32",
+                    "n_tok": "i32",
+                    "seq_len": "i32",
+                },
+                constexprs={"H_KV": 2, "G": 8, "D": 512, "ROWS": 4, "BLOCK_D": 256, "STRIDE_SCALE": 8},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (2,): [["tt.divisibility", 16]],
+                    (3,): [["tt.divisibility", 16]],
+                    (4,): [["tt.divisibility", 16]],
+                    (5,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        c_unpack = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_unpack_dq_kernel,
+                signature={
+                    "dq_bk_ptr": "*bf16",
+                    "dq_ptr": "*bf16",
+                    "n_tok": "i32",
+                    "seq_len": "i32",
+                },
+                constexprs={"H_Q": 16, "H_KV": 2, "G": 8, "D": 512, "ROWS": 4, "BLOCK_D": 256},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        for name, comp in (("global_bwd_delta_pack_512", c_pack), ("global_bwd_unpack_dq_512", c_unpack)):
+            ptx = comp.asm["ptx"]
+            cubin = comp.asm.get("cubin", b"")
+            assert len(cubin) > 0, f"{name} sm_{arch} failed to assemble cubin"
+            assert "trap" not in ptx and "ld.local" not in ptx and "st.local" not in ptx
+            assert "rsqrt.approx" not in ptx and "fma.rn.bf16" not in ptx
+            assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 transactions"
+            b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
+            assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
