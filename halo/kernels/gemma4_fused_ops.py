@@ -1166,14 +1166,18 @@ if triton is not None:
     ):
         """2D-tiled fused causal mask + online base-2 logsumexp + bf16/fp16 probs write."""
         n = tl.program_id(1).to(tl.int64)
-        r0_i = tl.program_id(0) * ROWS
-        r0 = r0_i.to(tl.int64)
+        pid_r = tl.program_id(0)
+        r0_i = pid_r * ROWS
+        r0 = pid_r.to(tl.int64) * ROWS
         rows = r0 + tl.arange(0, ROWS)
         row_ok = rows < n_rows
+        row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, BLOCK_K))
         q_pos = (row0 + rows) // G
         max_row = r0_i + ROWS - 1
         max_row = max_row if max_row < n_rows - 1 else n_rows - 1
         max_q_pos = (row0 + max_row) // G
+        s_row_base = n * stride_sn + rows[:, None] * stride_sm
+        p_row_base = n * stride_pn + rows[:, None] * stride_pm
 
         m_i = tl.full([ROWS], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([ROWS], dtype=tl.float32)
@@ -1181,12 +1185,17 @@ if triton is not None:
         while k0 < kv_len:
             if k0 <= max_q_pos:
                 cols = k0 + tl.arange(0, BLOCK_K)
-                valid = row_ok[:, None] & (cols[None, :] < kv_len) & (cols[None, :] <= q_pos[:, None])
-                s = tl.load(
-                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
-                    mask=valid,
-                    other=-float("inf"),
-                ).to(tl.float32)
+                if k0 + BLOCK_K <= kv_len:
+                    causal_ok = cols[None, :] <= q_pos[:, None]
+                    valid = row_mask_2d & causal_ok
+                    s = tl.load(scores_ptr + s_row_base + cols[None, :], mask=row_mask_2d, other=-float("inf")).to(
+                        tl.float32
+                    )
+                else:
+                    valid = row_ok[:, None] & (cols[None, :] < kv_len) & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(scores_ptr + s_row_base + cols[None, :], mask=valid, other=-float("inf")).to(
+                        tl.float32
+                    )
                 x = tl.where(valid, s * qk_scale, -float("inf"))
                 m_new = tl.maximum(m_i, tl.max(x, axis=1))
                 m_diff = tl.where(m_new > -float("inf"), m_i - m_new, 0.0)
@@ -1199,26 +1208,41 @@ if triton is not None:
         lse2 = m_i + tl.math.log2(l_i)
         tl.store(lse_ptr + n * stride_ln + row0 + rows, lse2 * _LN_2_CONST, mask=row_ok)
 
-        zeros = tl.zeros((ROWS, BLOCK_K), dtype=tl.float32)
+        zeros = tl.zeros((ROWS, BLOCK_K), dtype=probs_ptr.dtype.element_ty)
         k0 = 0
         while k0 < kv_len:
             cols = k0 + tl.arange(0, BLOCK_K)
-            in_kv = row_ok[:, None] & (cols[None, :] < kv_len)
-            if k0 <= max_q_pos:
-                valid = in_kv & (cols[None, :] <= q_pos[:, None])
-                s = tl.load(
-                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
-                    mask=valid,
-                    other=-float("inf"),
-                ).to(tl.float32)
-                p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+            if k0 + BLOCK_K <= kv_len:
+                if k0 <= max_q_pos:
+                    valid = row_mask_2d & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(
+                        scores_ptr + s_row_base + cols[None, :],
+                        mask=row_mask_2d,
+                        other=-float("inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    p = tl.where(
+                        valid, tl.math.exp2(tl.where(valid, s, -float("inf")) * qk_scale - lse2[:, None]), 0.0
+                    )
+                    tl.store(
+                        probs_ptr + p_row_base + cols[None, :], p.to(probs_ptr.dtype.element_ty), mask=row_mask_2d
+                    )
+                else:
+                    tl.store(probs_ptr + p_row_base + cols[None, :], zeros, mask=row_mask_2d)
             else:
-                p = zeros
-            tl.store(
-                probs_ptr + n * stride_pn + rows[:, None] * stride_pm + cols[None, :],
-                p.to(probs_ptr.dtype.element_ty),
-                mask=in_kv,
-            )
+                in_kv = row_ok[:, None] & (cols[None, :] < kv_len)
+                if k0 <= max_q_pos:
+                    valid = in_kv & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(
+                        scores_ptr + s_row_base + cols[None, :],
+                        mask=valid,
+                        other=-float("inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+                    tl.store(probs_ptr + p_row_base + cols[None, :], p.to(probs_ptr.dtype.element_ty), mask=in_kv)
+                else:
+                    tl.store(probs_ptr + p_row_base + cols[None, :], zeros, mask=in_kv)
             k0 += BLOCK_K
 
     @triton.jit(do_not_specialize=["n_tok", "seq_len"])

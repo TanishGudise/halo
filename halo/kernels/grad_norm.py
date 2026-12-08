@@ -56,10 +56,21 @@ def _sum_squares_kernel(
         BLOCKS_PER_PROGRAM * BLOCK_SIZE
     )
     acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    for block in tl.static_range(BLOCKS_PER_PROGRAM):
-        idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(base_ptr + offset + idx, mask=idx < n_elements, other=0.0).to(tl.float32)
-        acc += x * x
+    # Fast path (~99.9% of programs): 16-byte aligned shard offset and full program span in bounds ->
+    # unmasked 128-bit v4.b32 streaming loads instead of scalar ld.global.b16 (bit-identical summation order).
+    if ((offset & 7) == 0) and (first + BLOCKS_PER_PROGRAM * BLOCK_SIZE <= n_elements):
+        aligned_offset = (offset >> 3) * 8
+        for block in tl.static_range(BLOCKS_PER_PROGRAM):
+            idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(base_ptr + aligned_offset + idx, eviction_policy="evict_first").to(tl.float32)
+            acc += x * x
+    else:
+        for block in range(BLOCKS_PER_PROGRAM):
+            idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(base_ptr + offset + idx, mask=idx < n_elements, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            acc += x * x
     tl.store(partials_ptr + pid, tl.sum(acc, axis=0))
 
 

@@ -2977,6 +2977,66 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
         if "cubin" in cpds.asm:
             assert len(cpds.asm["cubin"]) > 0, f"p_ds sm_{arch} produced empty cubin"
 
+        # Global D=512 forward softmax kernel: full-width path emits 128-bit v4.b32 with 0 spills.
+        cfwd = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_fwd_softmax_kernel,
+                signature={
+                    "scores_ptr": "*fp32",
+                    "probs_ptr": "*bf16",
+                    "lse_ptr": "*fp32",
+                    "stride_sn": "i32",
+                    "stride_sm": "i32",
+                    "stride_pn": "i32",
+                    "stride_pm": "i32",
+                    "stride_ln": "i32",
+                    "n_rows": "i32",
+                    "kv_len": "i32",
+                    "row0": "i32",
+                    "qk_scale": "fp32",
+                },
+                constexprs={"G": 8, "ROWS": 8, "BLOCK_K": 256},
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        fwd_ptx = cfwd.asm["ptx"]
+        assert "trap" not in fwd_ptx and "ld.local" not in fwd_ptx and "st.local" not in fwd_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", fwd_ptx)) >= 8, (
+            f"global_fwd_softmax sm_{arch} lost 128-bit v4.b32 loads"
+        )
+        assert len(re.findall(r"st\.global[^\n]*\.v4\.b32", fwd_ptx)) >= 4, (
+            f"global_fwd_softmax sm_{arch} lost 128-bit v4.b32 stores"
+        )
+        if "cubin" in cfwd.asm:
+            assert len(cfwd.asm["cubin"]) > 0, f"global_fwd_softmax sm_{arch} produced empty cubin"
+
+        # Fused grad-norm sum_squares kernel: aligned full-span fast path emits 32x streaming 128-bit v4.b32 loads.
+        from halo.kernels import grad_norm  # noqa: PLC0415
+
+        cgn = triton.compile(
+            ASTSource(
+                fn=grad_norm._sum_squares_kernel,
+                signature={"base_ptr": "*bf16", "index_table": "*i64", "num_tensors": "i32", "partials_ptr": "*fp32"},
+                constexprs={"TABLE_SIZE": 64, "BLOCKS_PER_PROGRAM": 16, "BLOCK_SIZE": 2048},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (3,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        gn_ptx = cgn.asm["ptx"]
+        assert "trap" not in gn_ptx and "ld.local" not in gn_ptx and "st.local" not in gn_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", gn_ptx)) >= 16, (
+            f"grad_norm sum_squares sm_{arch} lost 128-bit v4.b32 loads"
+        )
+        if "cubin" in cgn.asm:
+            assert len(cgn.asm["cubin"]) > 0, f"grad_norm sum_squares sm_{arch} produced empty cubin"
+
         # Verify moe_permute STRIDE_SCALE=8 lowers both kernels to 128-bit v4.b32 with ZERO scalar b16 loads/stores.
         cp = triton.compile(
             ASTSource(
@@ -3030,6 +3090,126 @@ def test_gemma4_wave2_sm100_sm103_ptx_audit():
             assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 transactions"
             b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
             assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
+
+
+def test_wave2_mlp_overlap_and_qkv_rope_grad_norm_parity_at_gemma4_dims():
+    """Verify bit-exact ``grad_norm`` for ``MLP_OVERLAP_V2`` at Gemma 4 ``H=2816, I=2112`` and proportional-RoPE QKV."""
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        fused_gemma4_mlp,
+        fused_qkv_rms_norm_rope,
+        join_fused_mlp_overlap_v2,
+        start_fused_mlp_overlap_v2,
+    )
+    from halo.kernels.rotate_half_rotary import rotate_half_rotary_eager  # noqa: PLC0415
+
+    torch.manual_seed(42)
+    hidden, inter, seq = 2816, 2112, 32
+    mlp_ref = nn.Module()
+    mlp_ref.gate_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_ref.up_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_ref.down_proj = nn.Linear(inter, hidden, bias=False, dtype=torch.bfloat16)
+
+    mlp_v2 = nn.Module()
+    mlp_v2.gate_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_v2.up_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_v2.down_proj = nn.Linear(inter, hidden, bias=False, dtype=torch.bfloat16)
+    mlp_v2.load_state_dict(mlp_ref.state_dict())
+
+    h_mlp_r = torch.randn(1, seq, hidden, dtype=torch.bfloat16, requires_grad=True)
+    h_moe_r = torch.randn(seq, hidden, dtype=torch.bfloat16, requires_grad=True)
+    h_mlp_v = h_mlp_r.detach().clone().requires_grad_(True)
+    h_moe_v = h_moe_r.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(1, seq, hidden, dtype=torch.bfloat16)
+
+    out_r = fused_gemma4_mlp(mlp_ref, h_mlp_r) + (h_moe_r * 0.5).view(1, seq, hidden)
+    out_r.backward(grad_out)
+
+    mlp_raw, h_moe_g, st = start_fused_mlp_overlap_v2(mlp_v2, h_mlp_v, h_moe_v, None)
+    y_moe_v, y_mlp_v = join_fused_mlp_overlap_v2((h_moe_g * 0.5).view(1, seq, hidden), mlp_raw, st, None)
+    out_v = y_mlp_v + y_moe_v
+    out_v.backward(grad_out)
+
+    assert torch.equal(out_r, out_v)
+    assert torch.equal(h_mlp_r.grad, h_mlp_v.grad)
+    assert torch.equal(h_moe_r.grad, h_moe_v.grad)
+    for (_, pr), (_, pv) in zip(mlp_ref.named_parameters(), mlp_v2.named_parameters(), strict=True):
+        assert torch.equal(pr.grad, pv.grad)
+
+    # Global D=512 proportional RoPE (k_eq_v=True) CPU fallback parity check.
+    hq, hkv, dim = 16, 2, 512
+    qkv = torch.randn(1, 8, (hq + hkv) * dim, dtype=torch.bfloat16, requires_grad=True)
+    qw = torch.randn(dim, dtype=torch.bfloat16, requires_grad=True)
+    kw = torch.randn(dim, dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(1, 8, dim, dtype=torch.bfloat16)
+    sin = torch.randn(1, 8, dim, dtype=torch.bfloat16)
+    cos[:, :, dim // 8 : dim // 2] = 1.0
+    cos[:, :, dim // 2 + dim // 8 :] = 1.0
+    sin[:, :, dim // 8 : dim // 2] = 0.0
+    sin[:, :, dim // 2 + dim // 8 :] = 0.0
+    q_o, k_o, v_o = fused_qkv_rms_norm_rope(qkv, qw, kw, cos, sin, hq, hkv, dim, 1e-6, k_eq_v=True)
+    assert q_o.shape == (1, 8, hq, dim) and k_o.shape == (1, 8, hkv, dim) and v_o.shape == (1, 8, hkv, dim)
+    q_chk = rotate_half_rotary_eager(
+        (
+            qkv[..., : hq * dim].reshape(1, 8, hq, dim).float()
+            * torch.rsqrt(qkv[..., : hq * dim].reshape(1, 8, hq, dim).float().pow(2).mean(-1, keepdim=True) + 1e-6)
+            * qw.float()
+        ).to(torch.bfloat16),
+        cos,
+        sin,
+        unsqueeze_dim=2,
+    )
+    assert torch.equal(q_o, q_chk)
+
+
+def test_grad_norm_v4_fastpath_and_negative_offset_triton_interpret():
+    """Verify ``grad_norm._sum_squares_kernel`` aligned 128-bit fast path (incl. negative offsets and ragged tails)."""
+    import os  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    from halo.kernels import grad_norm  # noqa: PLC0415
+
+    torch.manual_seed(17)
+    # One backing buffer sliced into aligned + unaligned + negative-offset + full-span + tail-span shards.
+    block_sz, blocks_per = 64, 4
+    span = block_sz * blocks_per  # 256 elements per program
+    backing = torch.randn(4 * span + 137, dtype=torch.bfloat16)
+    # Place anchor in the middle so shard0 has a NEGATIVE byte offset relative to shards[0]!
+    anchor = backing[span : 2 * span + 17]  # offset 0, 1 full program + 17-elem tail
+    neg_aligned = backing[0:span]  # offset -256 (negative, multiple of 8, exact full span -> fast path!)
+    pos_aligned = backing[
+        2 * span + 24 : 3 * span + 24
+    ]  # offset +280 (positive, multiple of 8, full span -> fast path!)
+    pos_unaligned = backing[3 * span + 27 : 4 * span + 27]  # offset +539 (not multiple of 8 -> fallback!)
+    shards = [anchor, neg_aligned, pos_aligned, pos_unaligned]
+
+    base, size = shards[0].data_ptr(), shards[0].element_size()
+    rows = [[], [], []]
+    programs = 0
+    for sh in shards:
+        off = (sh.data_ptr() - base) // size
+        rows[0].append(programs)
+        rows[1].append(sh.numel())
+        rows[2].append(off)
+        programs += -(-sh.numel() // span)
+    assert rows[2][1] < 0 and rows[2][1] % 8 == 0
+    assert rows[2][2] > 0 and rows[2][2] % 8 == 0
+    assert rows[2][3] % 8 != 0
+
+    index = torch.tensor(rows, dtype=torch.int64)
+    partials = torch.empty(programs, dtype=torch.float32)
+    grad_norm._sum_squares_kernel[(programs,)](
+        shards[0],
+        index,
+        len(shards),
+        partials,
+        TABLE_SIZE=4,
+        BLOCKS_PER_PROGRAM=blocks_per,
+        BLOCK_SIZE=block_sz,
+    )
+    got = partials.sum()
+    ref = sum(sh.float().pow(2).sum() for sh in shards)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-4)
 
 
 if __name__ == "__main__":
