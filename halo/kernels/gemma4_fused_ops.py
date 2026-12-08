@@ -39,6 +39,10 @@ GEMMA4_GLOBAL_BWD_ACC_ENV = "HALO_GEMMA4_GLOBAL_BWD_ACC"
 
 GEMMA4_FLCE_CHUNK_TOKENS_ENV = "HALO_GEMMA4_FLCE_CHUNK_TOKENS"
 _GEMMA4_FLCE_CHUNK_TOKENS_DEFAULT = 4096
+GEMMA4_FAST_FLCE_ENV = "HALO_GEMMA4_FAST_FLCE"
+_GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS = 2048
+GEMMA4_FUSED_QKV_ROPE_ENV = "HALO_GEMMA4_FUSED_QKV_ROPE"
+GEMMA4_MLP_OVERLAP_V2_ENV = "HALO_GEMMA4_MLP_OVERLAP_V2"
 
 # Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
 _GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
@@ -391,6 +395,251 @@ def join_fused_mlp_fwd_from_side(
     return _FusedGemma4MLPFwdJoin.apply(x, w_gate, w_up, w_down, mlp_out, gate_up, activated, side)
 
 
+def gemma4_mlp_overlap_v2_enabled() -> bool:
+    """Bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap on side stream (default on at >=4096 tok, ep>1)."""
+    return env_flag(GEMMA4_MLP_OVERLAP_V2_ENV, True)
+
+
+def gemma4_fused_qkv_rope_enabled() -> bool:
+    """Single-pass fused QKV RMSNorm + rotate-half RoPE (default on; eliminates 4 full-tensor HBM passes/layer)."""
+    return env_flag(GEMMA4_FUSED_QKV_ROPE_ENV, True)
+
+
+def gemma4_fast_flce_enabled() -> bool:
+    """Direct zero-sync / zero-waste Liger CE kernel path for Gemma 4 LM head (default on on CUDA)."""
+    return env_flag(GEMMA4_FAST_FLCE_ENV, True)
+
+
+class _MLPOverlapBwdState:
+    """Per-call state shared between ``_MLPOverlapBarrier`` and ``_MLPOverlapLaunchBwd``."""
+
+    __slots__ = ("bwd_grads", "needs_grad", "saved")
+
+    def __init__(self) -> None:
+        self.saved: tuple[torch.Tensor, ...] | None = None
+        self.needs_grad: tuple[bool, bool, bool, bool] = (False, False, False, False)
+        self.bwd_grads: tuple[torch.Tensor | None, ...] | None = None
+
+
+def _run_mlp_bwd_kernels(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    gate_up: torch.Tensor,
+    activated: torch.Tensor,
+    needs_x: bool,
+    needs_gate: bool,
+    needs_up: bool,
+    needs_down: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Compute exact dense-MLP backward ``(dx, dw_gate, dw_up, dw_down)`` inside ``torch.no_grad()``."""
+    m = w_gate.shape[0]
+    dw_down = None
+    if needs_down:
+        grad_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        act_2d = activated.reshape(-1, activated.shape[-1])
+        dw_down = torch.matmul(grad_2d.t(), act_2d)
+
+    dx = dw_gate = dw_up = None
+    if needs_x or needs_gate or needs_up:
+        grad_act = torch.matmul(grad_out, w_down)
+        grad_gate_up = _packed_gelu_tanh_bwd(gate_up, grad_act)
+        if needs_gate or needs_up:
+            gu_2d = grad_gate_up.reshape(-1, grad_gate_up.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1])
+            if needs_gate and needs_up:
+                dw_cat = torch.matmul(gu_2d.t(), x_2d)
+                dw_gate = dw_cat[:m]
+                dw_up = dw_cat[m:]
+            elif needs_gate:
+                dw_gate = torch.matmul(gu_2d[:, :m].t(), x_2d)
+            else:
+                dw_up = torch.matmul(gu_2d[:, m:].t(), x_2d)
+        if needs_x:
+            w_cat = torch.cat((w_gate, w_up), dim=0)
+            dx = torch.matmul(grad_gate_up, w_cat)
+    return dx, dw_gate, dw_up, dw_down
+
+
+class _MLPOverlapBarrier(torch.autograd.Function):
+    """Forward entry + backward barrier for bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap.
+
+    Forward launches dense MLP on ``side`` stream concurrently with router + DeepEP + experts on ``current``.
+    Backward executes ONLY AFTER both ``_MLPOverlapLaunchBwd.backward`` (which fired MLP backward on ``side``)
+    and the entire MoE backward (DeepEP combine_bwd -> experts -> dispatch_bwd on ``current``) complete, then
+    joins ``side`` onto ``current`` BEFORE returning ``(dx, dw_gate, dw_up, dw_down)`` to ``AccumulateGrad``/FSDP2.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        h_moe: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+        state: _MLPOverlapBwdState,
+        side: torch.cuda.Stream | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.state = state
+        ctx.side = side
+        needs_x, _, needs_gate, needs_up, needs_down = ctx.needs_input_grad[:5]
+        state.needs_grad = (needs_x, needs_gate, needs_up, needs_down)
+
+        if x.is_cuda and side is not None:
+            current = torch.cuda.current_stream(x.device)
+            side.wait_stream(current)
+            x.record_stream(side)
+            w_gate.record_stream(side)
+            w_up.record_stream(side)
+            w_down.record_stream(side)
+            with torch.cuda.stream(side), torch.no_grad():
+                w_cat = torch.cat((w_gate, w_up), dim=0)
+                gate_up = F.linear(x, w_cat)
+                activated = _packed_gelu_tanh(gate_up)
+                mlp_out = F.linear(activated, w_down)
+        else:
+            with torch.no_grad():
+                w_cat = torch.cat((w_gate, w_up), dim=0)
+                gate_up = F.linear(x, w_cat)
+                activated = _packed_gelu_tanh(gate_up)
+                mlp_out = F.linear(activated, w_down)
+
+        if needs_x or needs_gate or needs_up or needs_down:
+            state.saved = (x.detach(), w_gate.detach(), w_up.detach(), w_down.detach(), gate_up, activated)
+        return mlp_out, h_moe.view_as(h_moe)
+
+    @staticmethod
+    def backward(ctx, _grad_mlp_unused: torch.Tensor | None, grad_h_moe: torch.Tensor | None):
+        state: _MLPOverlapBwdState = ctx.state
+        side: torch.cuda.Stream | None = ctx.side
+        grads = state.bwd_grads
+        state.bwd_grads = None
+        state.saved = None
+
+        if grads is None:
+            return None, grad_h_moe, None, None, None, None, None
+
+        dx, dw_gate, dw_up, dw_down = grads
+        if side is not None:
+            ref = next((t for t in grads if t is not None and t.is_cuda), None)
+            if ref is not None:
+                current = torch.cuda.current_stream(ref.device)
+                current.wait_stream(side)
+                for tensor in grads:
+                    if tensor is not None:
+                        tensor.record_stream(current)
+        return dx, grad_h_moe, dw_gate, dw_up, dw_down, None, None
+
+
+class _MLPOverlapLaunchBwd(torch.autograd.Function):
+    """Forward join + backward launcher for bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap.
+
+    Backward runs right after ``post_ffn_dual_norm_residual.backward``: immediately launches the full dense
+    MLP backward on ``side`` stream and returns ``grad_experts`` on ``current`` so MoE backward runs in parallel.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        experts_out: torch.Tensor,
+        mlp_out_raw: torch.Tensor,
+        state: _MLPOverlapBwdState,
+        side: torch.cuda.Stream | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.state = state
+        ctx.side = side
+        if mlp_out_raw.is_cuda and side is not None:
+            current = torch.cuda.current_stream(mlp_out_raw.device)
+            current.wait_stream(side)
+            mlp_out_raw.record_stream(current)
+        return experts_out.view_as(experts_out), mlp_out_raw.view_as(mlp_out_raw)
+
+    @staticmethod
+    def backward(ctx, grad_experts: torch.Tensor | None, grad_mlp: torch.Tensor | None):
+        state: _MLPOverlapBwdState = ctx.state
+        side: torch.cuda.Stream | None = ctx.side
+        saved = state.saved
+        state.saved = None
+        if grad_mlp is not None and saved is not None:
+            x, w_gate, w_up, w_down, gate_up, activated = saved
+            needs_x, needs_gate, needs_up, needs_down = state.needs_grad
+            if grad_mlp.is_cuda and side is not None:
+                current = torch.cuda.current_stream(grad_mlp.device)
+                side.wait_stream(current)
+                grad_mlp.record_stream(side)
+                x.record_stream(side)
+                w_gate.record_stream(side)
+                w_up.record_stream(side)
+                w_down.record_stream(side)
+                gate_up.record_stream(side)
+                activated.record_stream(side)
+                with torch.cuda.stream(side), torch.no_grad():
+                    state.bwd_grads = _run_mlp_bwd_kernels(
+                        grad_mlp,
+                        x,
+                        w_gate,
+                        w_up,
+                        w_down,
+                        gate_up,
+                        activated,
+                        needs_x,
+                        needs_gate,
+                        needs_up,
+                        needs_down,
+                    )
+            else:
+                with torch.no_grad():
+                    state.bwd_grads = _run_mlp_bwd_kernels(
+                        grad_mlp,
+                        x,
+                        w_gate,
+                        w_up,
+                        w_down,
+                        gate_up,
+                        activated,
+                        needs_x,
+                        needs_gate,
+                        needs_up,
+                        needs_down,
+                    )
+        return grad_experts, None, None, None
+
+
+def start_fused_mlp_overlap_v2(
+    mlp: nn.Module,
+    h_mlp: torch.Tensor,
+    h_moe_flat: torch.Tensor,
+    side: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor, _MLPOverlapBwdState]:
+    """Start bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap; pair with :func:`join_fused_mlp_overlap_v2`."""
+    state = _MLPOverlapBwdState()
+    mlp_out_raw, h_moe_gated = _MLPOverlapBarrier.apply(
+        h_mlp,
+        h_moe_flat,
+        mlp.gate_proj.weight,
+        mlp.up_proj.weight,
+        mlp.down_proj.weight,
+        state,
+        side,
+    )
+    return mlp_out_raw, h_moe_gated, state
+
+
+def join_fused_mlp_overlap_v2(
+    experts_out: torch.Tensor,
+    mlp_out_raw: torch.Tensor,
+    state: _MLPOverlapBwdState,
+    side: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Join side-stream MLP forward and install the backward launcher that overlaps MLP bwd with DeepEP/MoE bwd."""
+    return _MLPOverlapLaunchBwd.apply(experts_out, mlp_out_raw, state, side)
+
+
 # ---------------------------------------------------------------------------
 # 3. Fused QKV / QK Linear Projection (0 extra weight VRAM saved)
 # ---------------------------------------------------------------------------
@@ -632,6 +881,264 @@ if triton is not None:
         if NEEDS_KW:
             tl.store(partial_dkw_ptr + pid_off, dkw_acc, mask=col_mask)
 
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb_vec", "stride_cs_vec", "eps"])
+    def _qkv_rms_norm_rope_fwd_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        rstd_ptr,
+        n_tok,
+        seq_len,
+        stride_cb_vec,
+        stride_cs_vec,
+        eps,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        D: tl.constexpr,
+        HALF: tl.constexpr,
+        K_EQ_V: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        ROWS: tl.constexpr,
+        COS_STRIDE_SCALE: tl.constexpr,
+    ):
+        """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE on Q/K (V unrotated, zero intermediate HBM)."""
+        toks = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h_global = tl.program_id(1)
+        d = tl.arange(0, BLOCK_HALF)
+        tok_mask = toks < n_tok
+        d_mask = d < HALF
+        mask = tok_mask[:, None] & d_mask[None, :]
+        io_dtype = q_out_ptr.dtype.element_ty
+
+        total_h = H_Q + H_KV if K_EQ_V else H_Q + 2 * H_KV
+        src_off = (toks[:, None] * total_h + h_global) * D + d[None, :]
+        x_lo = tl.load(qkv_ptr + src_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x_hi = tl.load(qkv_ptr + src_off + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        var = tl.div_rn(tl.sum(x_lo * x_lo + x_hi * x_hi, axis=1), D * 1.0)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(var + eps))
+        tl.store(rstd_ptr + toks * total_h + h_global, rstd, mask=tok_mask)
+
+        norm_lo = x_lo * rstd[:, None]
+        norm_hi = x_hi * rstd[:, None]
+        if h_global < H_Q:
+            w_lo = tl.load(qw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(qw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+            a = (norm_lo * w_lo[None, :]).to(io_dtype).to(tl.float32)
+            b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
+            b_idx = toks // seq_len
+            pos = toks - b_idx * seq_len
+            c_off = (b_idx[:, None] * stride_cb_vec + pos[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
+            c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            lo = (a * c1).to(io_dtype).to(tl.float32) - (b_val * s1).to(io_dtype).to(tl.float32)
+            hi = (b_val * c2).to(io_dtype).to(tl.float32) + (a * s2).to(io_dtype).to(tl.float32)
+            out_off = (toks[:, None] * H_Q + h_global) * D + d[None, :]
+            tl.store(q_out_ptr + out_off, lo.to(io_dtype), mask=mask)
+            tl.store(q_out_ptr + out_off + HALF, hi.to(io_dtype), mask=mask)
+        elif h_global < H_Q + H_KV:
+            kh = h_global - H_Q
+            w_lo = tl.load(kw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(kw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+            a = (norm_lo * w_lo[None, :]).to(io_dtype).to(tl.float32)
+            b_val = (norm_hi * w_hi[None, :]).to(io_dtype).to(tl.float32)
+            b_idx = toks // seq_len
+            pos = toks - b_idx * seq_len
+            c_off = (b_idx[:, None] * stride_cb_vec + pos[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
+            c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+            lo = (a * c1).to(io_dtype).to(tl.float32) - (b_val * s1).to(io_dtype).to(tl.float32)
+            hi = (b_val * c2).to(io_dtype).to(tl.float32) + (a * s2).to(io_dtype).to(tl.float32)
+            out_off = (toks[:, None] * H_KV + kh) * D + d[None, :]
+            tl.store(k_out_ptr + out_off, lo.to(io_dtype), mask=mask)
+            tl.store(k_out_ptr + out_off + HALF, hi.to(io_dtype), mask=mask)
+            if K_EQ_V:
+                tl.store(v_out_ptr + out_off, norm_lo.to(io_dtype), mask=mask)
+                tl.store(v_out_ptr + out_off + HALF, norm_hi.to(io_dtype), mask=mask)
+        else:
+            vh = h_global - (H_Q + H_KV)
+            out_off = (toks[:, None] * H_KV + vh) * D + d[None, :]
+            tl.store(v_out_ptr + out_off, norm_lo.to(io_dtype), mask=mask)
+            tl.store(v_out_ptr + out_off + HALF, norm_hi.to(io_dtype), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_tok", "seq_len", "stride_cb_vec", "stride_cs_vec", "num_ctas"])
+    def _qkv_rms_norm_rope_bwd_persistent_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        rstd_ptr,
+        dq_out_ptr,
+        dk_out_ptr,
+        dv_out_ptr,
+        dqkv_ptr,
+        partial_dqw_ptr,
+        partial_dkw_ptr,
+        n_tok,
+        seq_len,
+        stride_cb_vec,
+        stride_cs_vec,
+        dq_sb,
+        dq_ss,
+        dq_sh,
+        dk_sb,
+        dk_ss,
+        dk_sh,
+        dv_sb,
+        dv_ss,
+        dv_sh,
+        num_ctas,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        TOTAL_H: tl.constexpr,
+        D: tl.constexpr,
+        HALF: tl.constexpr,
+        K_EQ_V: tl.constexpr,
+        NEEDS_QW: tl.constexpr,
+        NEEDS_KW: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        ROWS: tl.constexpr,
+        COS_STRIDE_SCALE: tl.constexpr,
+    ):
+        """Persistent fused backward: in-register inverse rotate-half RoPE + QKV RMSNorm bwd into packed ``dqkv``."""
+        pid = tl.program_id(0).to(tl.int64)
+        d = tl.arange(0, BLOCK_HALF)
+        d_mask = d < HALF
+        row_offs = tl.arange(0, ROWS)
+        inv_d = 1.0 / D
+        n_tok_tiles = (n_tok + ROWS - 1) // ROWS
+        total_tiles = n_tok_tiles * TOTAL_H
+        io_dtype = dqkv_ptr.dtype.element_ty
+
+        qw_lo = tl.load(qw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+        qw_hi = tl.load(qw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+        kw_lo = tl.load(kw_ptr + d, mask=d_mask, other=0.0).to(tl.float32)
+        kw_hi = tl.load(kw_ptr + HALF + d, mask=d_mask, other=0.0).to(tl.float32)
+        if NEEDS_QW:
+            dqw_lo_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            dqw_hi_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+        if NEEDS_KW:
+            dkw_lo_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            dkw_hi_acc = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+
+        tile_idx = pid
+        while tile_idx < total_tiles:
+            tok_tile = tile_idx // TOTAL_H
+            h_global = tile_idx - tok_tile * TOTAL_H
+            toks = tok_tile * ROWS + row_offs
+            tok_mask = toks < n_tok
+            mask = tok_mask[:, None] & d_mask[None, :]
+            b = toks // seq_len
+            s = toks - b * seq_len
+            row_ids = toks * TOTAL_H + h_global
+            qkv_offs = row_ids[:, None] * D + d[None, :]
+
+            x_lo = tl.load(qkv_ptr + qkv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x_hi = tl.load(qkv_ptr + qkv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            rstd = tl.load(rstd_ptr + row_ids, mask=tok_mask, other=0.0).to(tl.float32)
+
+            if h_global < H_Q:
+                dy_offs = b[:, None] * dq_sb + s[:, None] * dq_ss + h_global * dq_sh + d[None, :]
+                g_lo = tl.load(dq_out_ptr + dy_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                g_hi = tl.load(dq_out_ptr + dy_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                c_off = (b[:, None] * stride_cb_vec + s[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
+                c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                dy_lo = (
+                    ((g_lo * c1).to(io_dtype).to(tl.float32) + (g_hi * s2).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                dy_hi = (
+                    ((g_hi * c2).to(io_dtype).to(tl.float32) - (g_lo * s1).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                if NEEDS_QW:
+                    dqw_lo_acc += tl.sum(dy_lo * (x_lo * rstd[:, None]), axis=0)
+                    dqw_hi_acc += tl.sum(dy_hi * (x_hi * rstd[:, None]), axis=0)
+                gg_lo = dy_lo * qw_lo[None, :]
+                gg_hi = dy_hi * qw_hi[None, :]
+            elif h_global < H_Q + H_KV:
+                kh = h_global - H_Q
+                dk_offs = b[:, None] * dk_sb + s[:, None] * dk_ss + kh * dk_sh + d[None, :]
+                gk_lo = tl.load(dk_out_ptr + dk_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                gk_hi = tl.load(dk_out_ptr + dk_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                c_off = (b[:, None] * stride_cb_vec + s[:, None] * stride_cs_vec) * COS_STRIDE_SCALE + d[None, :]
+                c1 = tl.load(cos_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                c2 = tl.load(cos_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                s1 = tl.load(sin_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
+                s2 = tl.load(sin_ptr + c_off + HALF, mask=mask, other=0.0).to(tl.float32)
+                dyk_lo = (
+                    ((gk_lo * c1).to(io_dtype).to(tl.float32) + (gk_hi * s2).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                dyk_hi = (
+                    ((gk_hi * c2).to(io_dtype).to(tl.float32) - (gk_lo * s1).to(io_dtype).to(tl.float32))
+                    .to(io_dtype)
+                    .to(tl.float32)
+                )
+                if NEEDS_KW:
+                    dkw_lo_acc += tl.sum(dyk_lo * (x_lo * rstd[:, None]), axis=0)
+                    dkw_hi_acc += tl.sum(dyk_hi * (x_hi * rstd[:, None]), axis=0)
+                gg_lo = dyk_lo * kw_lo[None, :]
+                gg_hi = dyk_hi * kw_hi[None, :]
+                if K_EQ_V:
+                    dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + kh * dv_sh + d[None, :]
+                    gg_lo = gg_lo + tl.load(
+                        dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    gg_hi = gg_hi + tl.load(
+                        dv_out_ptr + dv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+            else:
+                vh = h_global - (H_Q + H_KV)
+                dv_offs = b[:, None] * dv_sb + s[:, None] * dv_ss + vh * dv_sh + d[None, :]
+                gg_lo = tl.load(dv_out_ptr + dv_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                gg_hi = tl.load(dv_out_ptr + dv_offs + HALF, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+
+            c = tl.sum(gg_lo * x_lo + gg_hi * x_hi, axis=1) * inv_d
+            rstd2_c = rstd[:, None] * rstd[:, None] * c[:, None]
+            dx_lo = rstd[:, None] * (gg_lo - x_lo * rstd2_c)
+            dx_hi = rstd[:, None] * (gg_hi - x_hi * rstd2_c)
+            tl.store(dqkv_ptr + qkv_offs, dx_lo.to(io_dtype), mask=mask)
+            tl.store(dqkv_ptr + qkv_offs + HALF, dx_hi.to(io_dtype), mask=mask)
+            tile_idx += num_ctas
+
+        pid_off = pid.to(tl.int64) * D + d
+        if NEEDS_QW:
+            tl.store(partial_dqw_ptr + pid_off, dqw_lo_acc, mask=d_mask)
+            tl.store(partial_dqw_ptr + pid_off + HALF, dqw_hi_acc, mask=d_mask)
+        if NEEDS_KW:
+            tl.store(partial_dkw_ptr + pid_off, dkw_lo_acc, mask=d_mask)
+            tl.store(partial_dkw_ptr + pid_off + HALF, dkw_hi_acc, mask=d_mask)
+
     @triton.jit
     def _reduce_qkv_dw_kernel(partial_ptr, out_ptr, num_ctas, D: tl.constexpr, BLOCK_D: tl.constexpr):
         cols = tl.program_id(0) * BLOCK_D + tl.arange(0, BLOCK_D)
@@ -666,14 +1173,18 @@ if triton is not None:
     ):
         """2D-tiled fused causal mask + online base-2 logsumexp + bf16/fp16 probs write."""
         n = tl.program_id(1).to(tl.int64)
-        r0_i = tl.program_id(0) * ROWS
-        r0 = r0_i.to(tl.int64)
+        pid_r = tl.program_id(0)
+        r0_i = pid_r * ROWS
+        r0 = pid_r.to(tl.int64) * ROWS
         rows = r0 + tl.arange(0, ROWS)
         row_ok = rows < n_rows
+        row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, BLOCK_K))
         q_pos = (row0 + rows) // G
         max_row = r0_i + ROWS - 1
         max_row = max_row if max_row < n_rows - 1 else n_rows - 1
         max_q_pos = (row0 + max_row) // G
+        s_row_base = n * stride_sn + rows[:, None] * stride_sm
+        p_row_base = n * stride_pn + rows[:, None] * stride_pm
 
         m_i = tl.full([ROWS], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([ROWS], dtype=tl.float32)
@@ -681,12 +1192,17 @@ if triton is not None:
         while k0 < kv_len:
             if k0 <= max_q_pos:
                 cols = k0 + tl.arange(0, BLOCK_K)
-                valid = row_ok[:, None] & (cols[None, :] < kv_len) & (cols[None, :] <= q_pos[:, None])
-                s = tl.load(
-                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
-                    mask=valid,
-                    other=-float("inf"),
-                ).to(tl.float32)
+                if k0 + BLOCK_K <= kv_len:
+                    causal_ok = cols[None, :] <= q_pos[:, None]
+                    valid = row_mask_2d & causal_ok
+                    s = tl.load(scores_ptr + s_row_base + cols[None, :], mask=row_mask_2d, other=-float("inf")).to(
+                        tl.float32
+                    )
+                else:
+                    valid = row_ok[:, None] & (cols[None, :] < kv_len) & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(scores_ptr + s_row_base + cols[None, :], mask=valid, other=-float("inf")).to(
+                        tl.float32
+                    )
                 x = tl.where(valid, s * qk_scale, -float("inf"))
                 m_new = tl.maximum(m_i, tl.max(x, axis=1))
                 m_diff = tl.where(m_new > -float("inf"), m_i - m_new, 0.0)
@@ -699,26 +1215,41 @@ if triton is not None:
         lse2 = m_i + tl.math.log2(l_i)
         tl.store(lse_ptr + n * stride_ln + row0 + rows, lse2 * _LN_2_CONST, mask=row_ok)
 
-        zeros = tl.zeros((ROWS, BLOCK_K), dtype=tl.float32)
+        zeros = tl.zeros((ROWS, BLOCK_K), dtype=probs_ptr.dtype.element_ty)
         k0 = 0
         while k0 < kv_len:
             cols = k0 + tl.arange(0, BLOCK_K)
-            in_kv = row_ok[:, None] & (cols[None, :] < kv_len)
-            if k0 <= max_q_pos:
-                valid = in_kv & (cols[None, :] <= q_pos[:, None])
-                s = tl.load(
-                    scores_ptr + n * stride_sn + rows[:, None] * stride_sm + cols[None, :],
-                    mask=valid,
-                    other=-float("inf"),
-                ).to(tl.float32)
-                p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+            if k0 + BLOCK_K <= kv_len:
+                if k0 <= max_q_pos:
+                    valid = row_mask_2d & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(
+                        scores_ptr + s_row_base + cols[None, :],
+                        mask=row_mask_2d,
+                        other=-float("inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    p = tl.where(
+                        valid, tl.math.exp2(tl.where(valid, s, -float("inf")) * qk_scale - lse2[:, None]), 0.0
+                    )
+                    tl.store(
+                        probs_ptr + p_row_base + cols[None, :], p.to(probs_ptr.dtype.element_ty), mask=row_mask_2d
+                    )
+                else:
+                    tl.store(probs_ptr + p_row_base + cols[None, :], zeros, mask=row_mask_2d)
             else:
-                p = zeros
-            tl.store(
-                probs_ptr + n * stride_pn + rows[:, None] * stride_pm + cols[None, :],
-                p.to(probs_ptr.dtype.element_ty),
-                mask=in_kv,
-            )
+                in_kv = row_ok[:, None] & (cols[None, :] < kv_len)
+                if k0 <= max_q_pos:
+                    valid = in_kv & (cols[None, :] <= q_pos[:, None])
+                    s = tl.load(
+                        scores_ptr + s_row_base + cols[None, :],
+                        mask=valid,
+                        other=-float("inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    p = tl.where(valid, tl.math.exp2(s * qk_scale - lse2[:, None]), 0.0)
+                    tl.store(probs_ptr + p_row_base + cols[None, :], p.to(probs_ptr.dtype.element_ty), mask=in_kv)
+                else:
+                    tl.store(probs_ptr + p_row_base + cols[None, :], zeros, mask=in_kv)
             k0 += BLOCK_K
 
     @triton.jit(do_not_specialize=["n_tok", "seq_len"])
@@ -766,6 +1297,129 @@ if triton is not None:
         dst = ((b * H_KV + kh) * seq_len + s) * G + g
         tl.store(delta_ptr + dst, acc, mask=tok_ok)
 
+    @triton.jit(
+        do_not_specialize=[
+            "do_sb_u",
+            "do_ss_u",
+            "do_sh_u",
+            "o_sb_u",
+            "o_ss_u",
+            "o_sh_u",
+            "q_sb_u",
+            "q_ss_u",
+            "q_sh_u",
+            "n_tok",
+            "seq_len",
+        ]
+    )
+    def _global_attn_bwd_delta_pack_kernel(
+        do_ptr,
+        o_ptr,
+        q_ptr,
+        delta_ptr,
+        do_bk_ptr,
+        q_bk_ptr,
+        do_sb_u,
+        do_ss_u,
+        do_sh_u,
+        o_sb_u,
+        o_ss_u,
+        o_sh_u,
+        q_sb_u,
+        q_ss_u,
+        q_sh_u,
+        n_tok,
+        seq_len,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIDE_SCALE: tl.constexpr,
+    ):
+        """Fused 128-bit ``delta = sum(dO*O)`` + contiguous ``[BK, S, G, D]`` pack of ``dO`` and ``Q``."""
+        tok = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h = tl.program_id(1).to(tl.int64)
+        tok_ok = tok < n_tok
+        b = tok // seq_len
+        s = tok - b * seq_len
+        kh = h // G
+        g = h - kh * G
+        do_row = (b * do_sb_u + s * do_ss_u + h * do_sh_u) * STRIDE_SCALE
+        o_row = (b * o_sb_u + s * o_ss_u + h * o_sh_u) * STRIDE_SCALE
+        q_row = (b * q_sb_u + s * q_ss_u + h * q_sh_u) * STRIDE_SCALE
+        dst_idx = ((b * H_KV + kh) * seq_len + s) * G + g
+        dst_row = dst_idx * D
+
+        acc = tl.zeros((ROWS,), dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            if D % BLOCK_D == 0:  # noqa: SIM108
+                mask = tok_ok[:, None]
+            else:
+                mask = tok_ok[:, None] & (cols[None, :] < D)
+            do_raw = tl.load(
+                do_ptr + do_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            o_raw = tl.load(
+                o_ptr + o_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            q_raw = tl.load(
+                q_ptr + q_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            tl.store(do_bk_ptr + dst_row[:, None] + cols[None, :], do_raw, mask=mask)
+            tl.store(q_bk_ptr + dst_row[:, None] + cols[None, :], q_raw, mask=mask)
+            acc += tl.sum(do_raw.to(tl.float32) * o_raw.to(tl.float32), axis=1)
+
+        tl.store(delta_ptr + dst_idx, acc, mask=tok_ok)
+
+    @triton.jit(do_not_specialize=["n_tok", "seq_len"])
+    def _global_attn_bwd_unpack_dq_kernel(
+        dq_bk_ptr,
+        dq_ptr,
+        n_tok,
+        seq_len,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """128-bit ``v4.b32`` unpack of ``dq_bk [BK, S, G, D]`` to contiguous ``dq [B, S, H_Q, D]``."""
+        tok = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        h = tl.program_id(1).to(tl.int64)
+        tok_ok = tok < n_tok
+        b = tok // seq_len
+        s = tok - b * seq_len
+        kh = h // G
+        g = h - kh * G
+        src_row = (((b * H_KV + kh) * seq_len + s) * G + g) * D
+        dst_row = (tok * H_Q + h) * D
+
+        for d0 in range(0, D, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            if D % BLOCK_D == 0:  # noqa: SIM108
+                mask = tok_ok[:, None]
+            else:
+                mask = tok_ok[:, None] & (cols[None, :] < D)
+            val = tl.load(
+                dq_bk_ptr + src_row[:, None] + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            tl.store(dq_ptr + dst_row[:, None] + cols[None, :], val, mask=mask)
+
     @triton.jit(do_not_specialize=["n_rows", "kv_len", "row0", "qk_scale", "scale"])
     def _global_attn_bwd_p_ds_kernel(
         scores_ptr,
@@ -788,23 +1442,66 @@ if triton is not None:
     ):
         """2D-tiled single-pass ``P = exp2(S*scale*log2(e) - LSE*log2(e))`` and ``dS = P * (dP - D) * scale``."""
         n = tl.program_id(2).to(tl.int64)
-        r0_i = tl.program_id(0) * ROWS
-        k0_i = tl.program_id(1) * COLS
-        r0 = r0_i.to(tl.int64)
-        k0 = k0_i.to(tl.int64)
+        pid_r = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        r0_i = pid_r * ROWS
+        k0_i = pid_k * COLS
+        r0 = pid_r.to(tl.int64) * ROWS
+        k0 = pid_k.to(tl.int64) * COLS
         rows = r0 + tl.arange(0, ROWS)
         cols = k0 + tl.arange(0, COLS)
         row_ok = rows < n_rows
         in_tile = row_ok[:, None] & (cols[None, :] < kv_len)
         max_row = r0_i + ROWS - 1
         max_row = max_row if max_row < n_rows - 1 else n_rows - 1
+        min_q_pos = (row0 + r0_i) // G
         max_q_pos = (row0 + max_row) // G
-        base = n * stride_sn + rows[:, None] * stride_sm + cols[None, :]
+        row_ptrs = n * stride_sn + rows[:, None] * stride_sm
+        base = row_ptrs + cols[None, :]
 
         if k0_i > max_q_pos:
             zeros = tl.zeros((ROWS, COLS), dtype=p_ptr.dtype.element_ty)
-            tl.store(p_ptr + base, zeros, mask=in_tile)
-            tl.store(ds_ptr + base, zeros, mask=in_tile)
+            if k0_i + COLS <= kv_len:
+                row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+                tl.store(p_ptr + base, zeros, mask=row_mask_2d)
+                tl.store(ds_ptr + base, zeros, mask=row_mask_2d)
+            else:
+                tl.store(p_ptr + base, zeros, mask=in_tile)
+                tl.store(ds_ptr + base, zeros, mask=in_tile)
+        elif (k0_i + COLS - 1 <= min_q_pos) and (k0_i + COLS <= kv_len):
+            # Strictly below the causal diagonal and full-width (~94% of tiles at S=16384):
+            # row-only mask enables 128-bit v4.b32 LDG.128/STG.128 with zero causal mask or division.
+            row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+            lse2 = (
+                tl.load(lse_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            )
+            delta = tl.load(delta_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32)
+            s = tl.load(scores_ptr + base, mask=row_mask_2d, other=-float("inf"), eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dp = tl.load(dp_ptr + base, mask=row_mask_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            p = tl.math.exp2(s * qk_scale - lse2[:, None])
+            ds = p * (dp - delta[:, None]) * scale
+            tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=row_mask_2d)
+            tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=row_mask_2d)
+        elif k0_i + COLS <= kv_len:
+            # Diagonal full-width tile: row-only mask still emits 128-bit v4.b32 loads/stores; mask invalid scores in regs.
+            row_mask_2d = tl.broadcast_to(row_ok[:, None], (ROWS, COLS))
+            q_pos = (row0 + rows) // G
+            causal_ok = cols[None, :] <= q_pos[:, None]
+            lse2 = (
+                tl.load(lse_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2_E_CONST
+            )
+            delta = tl.load(delta_ptr + n * stride_ln + row0 + rows, mask=row_ok, other=0.0).to(tl.float32)
+            s = tl.load(scores_ptr + base, mask=row_mask_2d, other=-float("inf"), eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dp = tl.load(dp_ptr + base, mask=row_mask_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            s_masked = tl.where(causal_ok, s, -float("inf"))
+            p = tl.where(causal_ok, tl.math.exp2(s_masked * qk_scale - lse2[:, None]), 0.0)
+            ds = tl.where(causal_ok, p * (dp - delta[:, None]) * scale, 0.0)
+            tl.store(p_ptr + base, p.to(p_ptr.dtype.element_ty), mask=row_mask_2d)
+            tl.store(ds_ptr + base, ds.to(ds_ptr.dtype.element_ty), mask=row_mask_2d)
         else:
             q_pos = (row0 + rows) // G
             valid = in_tile & (cols[None, :] <= q_pos[:, None])
@@ -842,9 +1539,10 @@ if triton is not None:
         BLOCK_N: tl.constexpr,
         D_CHUNK: tl.constexpr,
     ):
-        """Fused wide-head causal Flash-Backward ``dK``+``dV`` per query head (zero HBM score tiles, tcgen05-clean)."""
+        """Fused wide-head causal Flash-Backward ``dK``+``dV`` (256 cols/CTA via ``pid_d`` so cubin stays <=255 regs)."""
         pid_n = tl.program_id(0)
         pid_bh = tl.program_id(1).to(tl.int64)
+        pid_d = tl.program_id(2)
         b = pid_bh // H_Q
         hq = pid_bh - b * H_Q
         kh = hq // G
@@ -857,18 +1555,14 @@ if triton is not None:
         head_off = (b * H_Q + hq) * seq_len
 
         d0 = tl.arange(0, D_CHUNK)
-        d1 = D_CHUNK + d0
-        d2 = 2 * D_CHUNK + d0
-        d3 = 3 * D_CHUNK + d0
+        d_base = pid_d * (2 * D_CHUNK)
+        da = d_base + d0
+        db = d_base + D_CHUNK + d0
 
         dk0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dk1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dk2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dk3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dv0 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
         dv1 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dv2 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
-        dv3 = tl.zeros((BLOCK_N, D_CHUNK), dtype=tl.float32)
 
         m0 = n0
         while m0 < seq_len:
@@ -901,25 +1595,16 @@ if triton is not None:
             p_t = tl.trans(p.to(q_ptr.dtype.element_ty))
             ds_t = tl.trans(ds.to(q_ptr.dtype.element_ty))
 
-            dv0 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dv0)
-            dv1 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dv1)
-            dv2 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dv2)
-            dv3 = tl.dot(p_t, tl.load(do_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dv3)
-
-            dk0 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d0[None, :], mask=m_mask[:, None], other=0.0), acc=dk0)
-            dk1 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d1[None, :], mask=m_mask[:, None], other=0.0), acc=dk1)
-            dk2 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d2[None, :], mask=m_mask[:, None], other=0.0), acc=dk2)
-            dk3 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + d3[None, :], mask=m_mask[:, None], other=0.0), acc=dk3)
+            dv0 = tl.dot(p_t, tl.load(do_ptr + q_base * D + da[None, :], mask=m_mask[:, None], other=0.0), acc=dv0)
+            dv1 = tl.dot(p_t, tl.load(do_ptr + q_base * D + db[None, :], mask=m_mask[:, None], other=0.0), acc=dv1)
+            dk0 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + da[None, :], mask=m_mask[:, None], other=0.0), acc=dk0)
+            dk1 = tl.dot(ds_t, tl.load(q_ptr + q_base * D + db[None, :], mask=m_mask[:, None], other=0.0), acc=dk1)
             m0 += BLOCK_M
 
-        tl.store(dk_ptr + dkv_base * D + d0[None, :], dk0, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d1[None, :], dk1, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d2[None, :], dk2, mask=n_mask[:, None])
-        tl.store(dk_ptr + dkv_base * D + d3[None, :], dk3, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d0[None, :], dv0, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d1[None, :], dv1, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d2[None, :], dv2, mask=n_mask[:, None])
-        tl.store(dv_ptr + dkv_base * D + d3[None, :], dv3, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + da[None, :], dk0, mask=n_mask[:, None])
+        tl.store(dk_ptr + dkv_base * D + db[None, :], dk1, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + da[None, :], dv0, mask=n_mask[:, None])
+        tl.store(dv_ptr + dkv_base * D + db[None, :], dv1, mask=n_mask[:, None])
 
     @triton.jit(do_not_specialize=["seq_len", "qk_scale", "scale"])
     def _global_attn_flash_bwd_dq_kernel(
@@ -1280,6 +1965,219 @@ class _FusedQKVRMSNorm(torch.autograd.Function):
             )
 
         return dqkv, dqw, dkw, None, None, None, None, None
+
+
+class _FusedQKVRMSNormRoPE(torch.autograd.Function):
+    """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE (eliminates 4 full-tensor HBM passes/layer)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv: torch.Tensor,
+        q_w: torch.Tensor,
+        k_w: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        h_q: int,
+        h_kv: int,
+        head_dim: int,
+        eps: float,
+        k_eq_v: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, seq = qkv.shape[0], qkv.shape[1]
+        qkv_c = qkv.contiguous()
+        q_w_c = q_w.contiguous()
+        k_w_c = k_w.contiguous()
+        n_tok = batch * seq
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        half = head_dim // 2
+        block_half = _next_pow2(half)
+        stride_cb = cos.stride(0) if cos.shape[0] > 1 else 0
+        stride_cs = cos.stride(1)
+        cos_scale = 8 if (stride_cb % 8 == 0 and stride_cs % 8 == 0) else 1
+        stride_cb_vec = stride_cb // cos_scale
+        stride_cs_vec = stride_cs // cos_scale
+
+        q_out = torch.empty((batch, seq, h_q, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        k_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        v_out = torch.empty((batch, seq, h_kv, head_dim), device=qkv_c.device, dtype=qkv_c.dtype)
+        rstd = torch.empty((n_tok, total_h), device=qkv_c.device, dtype=torch.float32)
+
+        fwd_warps = 2 if block_half <= 128 else 4
+        _qkv_rms_norm_rope_fwd_kernel[(triton.cdiv(n_tok, _QKV_FWD_ROWS), total_h)](
+            qkv_c,
+            q_w_c,
+            k_w_c,
+            cos,
+            sin,
+            q_out,
+            k_out,
+            v_out,
+            rstd,
+            n_tok,
+            seq,
+            stride_cb_vec,
+            stride_cs_vec,
+            eps,
+            H_Q=h_q,
+            H_KV=h_kv,
+            D=head_dim,
+            HALF=half,
+            K_EQ_V=k_eq_v,
+            BLOCK_HALF=block_half,
+            ROWS=_QKV_FWD_ROWS,
+            COS_STRIDE_SCALE=cos_scale,
+            num_warps=fwd_warps,
+            enable_fp_fusion=False,
+        )
+        ctx.save_for_backward(qkv_c, q_w_c, k_w_c, cos, sin, rstd)
+        ctx.meta = (
+            batch,
+            seq,
+            h_q,
+            h_kv,
+            head_dim,
+            k_eq_v,
+            q_w.dtype,
+            k_w.dtype,
+            stride_cb_vec,
+            stride_cs_vec,
+            cos_scale,
+        )
+        return q_out, k_out, v_out
+
+    @staticmethod
+    def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor, dv_out: torch.Tensor):
+        qkv_c, q_w_c, k_w_c, cos, sin, rstd = ctx.saved_tensors
+        batch, seq, h_q, h_kv, head_dim, k_eq_v, qw_dtype, kw_dtype, stride_cb_vec, stride_cs_vec, cos_scale = ctx.meta
+        n_tok = batch * seq
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        half = head_dim // 2
+        block_half = _next_pow2(half)
+
+        dq_4d = _as_4d_last_contig(dq_out, batch, seq, h_q, head_dim)
+        dk_4d = _as_4d_last_contig(dk_out, batch, seq, h_kv, head_dim)
+        dv_4d = _as_4d_last_contig(dv_out, batch, seq, h_kv, head_dim)
+
+        needs_qw = ctx.needs_input_grad[1]
+        needs_kw = ctx.needs_input_grad[2]
+
+        dqkv = torch.empty_like(qkv_c)
+        total_rows = n_tok * total_h
+        bwd_rows = _QKV_BWD_ROWS if block_half <= 256 else 2
+        bwd_warps = 2 if block_half <= 128 else 4
+        total_tiles = triton.cdiv(n_tok, bwd_rows) * total_h
+        num_ctas = max(1, min(_qkv_persistent_ctas(total_rows), total_tiles))
+
+        partial_dqw = (
+            torch.empty((num_ctas, head_dim), device=qkv_c.device, dtype=torch.float32) if needs_qw else q_w_c
+        )
+        partial_dkw = (
+            torch.empty((num_ctas, head_dim), device=qkv_c.device, dtype=torch.float32) if needs_kw else k_w_c
+        )
+
+        _qkv_rms_norm_rope_bwd_persistent_kernel[(num_ctas,)](
+            qkv_c,
+            q_w_c,
+            k_w_c,
+            cos,
+            sin,
+            rstd,
+            dq_4d,
+            dk_4d,
+            dv_4d,
+            dqkv,
+            partial_dqw,
+            partial_dkw,
+            n_tok,
+            seq,
+            stride_cb_vec,
+            stride_cs_vec,
+            dq_4d.stride(0),
+            dq_4d.stride(1),
+            dq_4d.stride(2),
+            dk_4d.stride(0),
+            dk_4d.stride(1),
+            dk_4d.stride(2),
+            dv_4d.stride(0),
+            dv_4d.stride(1),
+            dv_4d.stride(2),
+            num_ctas,
+            H_Q=h_q,
+            H_KV=h_kv,
+            TOTAL_H=total_h,
+            D=head_dim,
+            HALF=half,
+            K_EQ_V=k_eq_v,
+            NEEDS_QW=needs_qw,
+            NEEDS_KW=needs_kw,
+            BLOCK_HALF=block_half,
+            ROWS=bwd_rows,
+            COS_STRIDE_SCALE=cos_scale,
+            num_warps=bwd_warps,
+            enable_fp_fusion=False,
+        )
+
+        dqw = dkw = None
+        if needs_qw:
+            dqw = torch.empty((head_dim,), device=qkv_c.device, dtype=qw_dtype)
+            _reduce_qkv_dw_kernel[(triton.cdiv(head_dim, _REDUCE_BLOCK_D),)](
+                partial_dqw, dqw, num_ctas, D=head_dim, BLOCK_D=_REDUCE_BLOCK_D, num_warps=4
+            )
+        if needs_kw:
+            dkw = torch.empty((head_dim,), device=qkv_c.device, dtype=kw_dtype)
+            _reduce_qkv_dw_kernel[(triton.cdiv(head_dim, _REDUCE_BLOCK_D),)](
+                partial_dkw, dkw, num_ctas, D=head_dim, BLOCK_D=_REDUCE_BLOCK_D, num_warps=4
+            )
+
+        return dqkv, dqw, dkw, None, None, None, None, None, None, None
+
+
+def can_fuse_qkv_rms_norm_rope(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, head_dim: int) -> bool:
+    """True when ``fused_qkv_rms_norm_rope`` can fuse RMSNorm + rotate-half RoPE bit-for-bit."""
+    if not (gemma4_fused_qkv_rope_enabled() and _use_triton(qkv)):
+        return False
+    if qkv.ndim != 3 or head_dim % 2 != 0 or qkv.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    batch, seq = qkv.shape[0], qkv.shape[1]
+    for table in (cos, sin):
+        if (
+            table.dtype != qkv.dtype
+            or table.device != qkv.device
+            or table.requires_grad
+            or table.dim() != 3
+            or table.shape[0] not in (1, batch)
+            or tuple(table.shape[1:]) != (seq, head_dim)
+            or table.stride(-1) != 1
+        ):
+            return False
+    return cos.stride() == sin.stride()
+
+
+def fused_qkv_rms_norm_rope(
+    qkv: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    h_q: int,
+    h_kv: int,
+    head_dim: int,
+    eps: float,
+    *,
+    k_eq_v: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass packed QKV RMSNorm + bit-exact rotate-half RoPE on Q/K (falls back cleanly off CUDA)."""
+    if can_fuse_qkv_rms_norm_rope(qkv, cos, sin, head_dim):
+        return _FusedQKVRMSNormRoPE.apply(qkv, q_w, k_w, cos, sin, h_q, h_kv, head_dim, float(eps), bool(k_eq_v))
+    from halo.kernels.rotate_half_rotary import rotate_half_rotary_eager  # noqa: PLC0415
+
+    q, k, v = _qkv_rms_norm_eager(qkv, q_w, k_w, h_q, h_kv, head_dim, float(eps), bool(k_eq_v))
+    return (
+        rotate_half_rotary_eager(q, cos, sin, unsqueeze_dim=2),
+        rotate_half_rotary_eager(k, cos, sin, unsqueeze_dim=2),
+        v,
+    )
 
 
 def gemma4_sliding_backend() -> str:
@@ -2064,6 +2962,118 @@ def _compute_global_bwd_delta(grad_out: torch.Tensor, out: torch.Tensor, *, h_kv
     )
 
 
+def _compute_global_bwd_delta_and_pack(
+    grad_out: torch.Tensor,
+    out: torch.Tensor,
+    q: torch.Tensor,
+    *,
+    h_kv: int,
+    group: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``delta [BK, S, G]`` and pack ``(do_bk, q_bk) [BK, S, G, D]`` in one 128-bit Triton pass."""
+    batch, seq, h_q, head_dim = out.shape
+    bk = batch * h_kv
+    do_4d = _as_4d_last_contig(grad_out, batch, seq, h_q, head_dim)
+    o_4d = _as_4d_last_contig(out, batch, seq, h_q, head_dim)
+    q_4d = _as_4d_last_contig(q, batch, seq, h_q, head_dim)
+    if _use_triton(out):
+        strides = (
+            do_4d.stride(0),
+            do_4d.stride(1),
+            do_4d.stride(2),
+            o_4d.stride(0),
+            o_4d.stride(1),
+            o_4d.stride(2),
+            q_4d.stride(0),
+            q_4d.stride(1),
+            q_4d.stride(2),
+        )
+        stride_scale = 8 if (head_dim % 8 == 0 and all(st % 8 == 0 for st in strides)) else 1
+        delta = torch.empty((bk, seq, group), device=out.device, dtype=torch.float32)
+        do_bk = torch.empty((bk, seq, group, head_dim), device=out.device, dtype=do_4d.dtype)
+        q_bk = torch.empty((bk, seq, group, head_dim), device=out.device, dtype=q_4d.dtype)
+        n_tok = batch * seq
+        block_d = min(256, _next_pow2(head_dim))
+        warps = 4 if block_d >= 256 else 2
+        _global_attn_bwd_delta_pack_kernel[(triton.cdiv(n_tok, _GLOBAL_DELTA_ROWS), h_q)](
+            do_4d,
+            o_4d,
+            q_4d,
+            delta,
+            do_bk,
+            q_bk,
+            do_4d.stride(0) // stride_scale,
+            do_4d.stride(1) // stride_scale,
+            do_4d.stride(2) // stride_scale,
+            o_4d.stride(0) // stride_scale,
+            o_4d.stride(1) // stride_scale,
+            o_4d.stride(2) // stride_scale,
+            q_4d.stride(0) // stride_scale,
+            q_4d.stride(1) // stride_scale,
+            q_4d.stride(2) // stride_scale,
+            n_tok,
+            seq,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            ROWS=_GLOBAL_DELTA_ROWS,
+            BLOCK_D=block_d,
+            STRIDE_SCALE=stride_scale,
+            num_warps=warps,
+        )
+        return delta, do_bk, q_bk
+
+    delta = _compute_global_bwd_delta(do_4d, o_4d, h_kv=h_kv, group=group)
+    q_bk = (
+        q_4d.contiguous()
+        .view(batch, seq, h_kv, group, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .view(bk, seq, group, head_dim)
+    )
+    do_bk = (
+        do_4d.contiguous()
+        .view(batch, seq, h_kv, group, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .view(bk, seq, group, head_dim)
+    )
+    return delta, do_bk, q_bk
+
+
+def _unpack_global_bwd_dq(
+    dq_bk: torch.Tensor,
+    *,
+    batch: int,
+    seq: int,
+    h_q: int,
+    h_kv: int,
+    group: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Unpack ``dq_bk [BK, S, G, D]`` to contiguous ``dq [B, S, H_Q, D]`` via 128-bit Triton kernel."""
+    if _use_triton(dq_bk):
+        dq = torch.empty((batch, seq, h_q, head_dim), device=dq_bk.device, dtype=dq_bk.dtype)
+        n_tok = batch * seq
+        block_d = min(256, _next_pow2(head_dim))
+        warps = 4 if block_d >= 256 else 2
+        _global_attn_bwd_unpack_dq_kernel[(triton.cdiv(n_tok, _GLOBAL_DELTA_ROWS), h_q)](
+            dq_bk.contiguous(),
+            dq,
+            n_tok,
+            seq,
+            H_Q=h_q,
+            H_KV=h_kv,
+            G=group,
+            D=head_dim,
+            ROWS=_GLOBAL_DELTA_ROWS,
+            BLOCK_D=block_d,
+            num_warps=warps,
+        )
+        return dq
+    return dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+
+
 def _log_global_active_once(
     q: torch.Tensor, k: torch.Tensor, bq: int, fwd_mode: str, backend: str = "block_mm"
 ) -> None:
@@ -2126,7 +3136,7 @@ def _global_attn_flash_triton_bwd(
     if needs_k or needs_v:
         dk_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
         dv_hq = torch.empty((batch, seq, h_q, head_dim), device=q_c.device, dtype=torch.float32)
-        _global_attn_flash_bwd_dkv_kernel[(triton.cdiv(seq, block_n), batch * h_q)](
+        _global_attn_flash_bwd_dkv_kernel[(triton.cdiv(seq, block_n), batch * h_q, 2)](
             q_c,
             k_c,
             v_c,
@@ -2303,27 +3313,15 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             return dq, dk, dv, None, None
         use_triton = _use_triton(q)
 
-        delta = _compute_global_bwd_delta(grad_out, out, h_kv=h_kv, group=group)  # [BK, S, G] fp32
+        delta, do_bk, q_bk = _compute_global_bwd_delta_and_pack(
+            grad_out, out, q, h_kv=h_kv, group=group
+        )  # [BK, S, G] fp32, [BK, S, G, D]
         lse_bkg = (
             lse_bhs.view(batch, h_kv, group, seq).permute(0, 1, 3, 2).contiguous().view(bk, seq, group)
         )  # [BK, S, G] fp32
 
-        q_bk = (
-            q.contiguous()
-            .view(batch, seq, h_kv, group, head_dim)
-            .permute(0, 2, 1, 3, 4)
-            .contiguous()
-            .view(bk, seq, group, head_dim)
-        )
         k_bk = k.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
         v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
-        do_bk = (
-            grad_out.contiguous()
-            .view(batch, seq, h_kv, group, head_dim)
-            .permute(0, 2, 1, 3, 4)
-            .contiguous()
-            .view(bk, seq, group, head_dim)
-        )
 
         dq_bk = torch.empty_like(q_bk) if needs_q else None
         dk_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None
@@ -2432,20 +3430,12 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         del scores_buf, dp_buf, p_buf, ds_buf, acc_buf
 
         dq = (
-            dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+            _unpack_global_bwd_dq(dq_bk, batch=batch, seq=seq, h_q=h_q, h_kv=h_kv, group=group, head_dim=head_dim)
             if dq_bk is not None
             else None
         )
-        dk = (
-            dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
-            if dk_f32 is not None
-            else None
-        )
-        dv = (
-            dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3).contiguous()
-            if dv_f32 is not None
-            else None
-        )
+        dk = dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dk_f32 is not None else None
+        dv = dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dv_f32 is not None else None
         return dq, dk, dv, None, None
 
 
@@ -2485,17 +3475,283 @@ def _gemma4_flce_chunk_mem_const(n_tokens: int, hidden_size: int, vocab_size: in
 
 
 def _log_fused_head_active_once(
-    n_total: int, n_valid: int, vocab: int, chunk_mem_const: int, softcap: float | None, dtype: torch.dtype
+    n_total: int,
+    n_valid: int,
+    vocab: int,
+    chunk_mem_const: int,
+    softcap: float | None,
+    dtype: torch.dtype,
+    *,
+    mode: str = "liger_flce",
 ) -> None:
     """Emit a single per-rank INFO line the first time the Gemma 4 fused LM-head CE fast path executes."""
     global _fused_head_active_logged
     if not _fused_head_active_logged:
         _fused_head_active_logged = True
         logger.info(
-            f"[gemma4] fused LM-head CE active: valid={n_valid}/{n_total} vocab={vocab} "
+            f"[gemma4] fused LM-head CE active: mode={mode} valid={n_valid}/{n_total} vocab={vocab} "
             f"softcap={softcap} chunk_mem_const={chunk_mem_const} target_chunk={gemma4_flce_chunk_tokens()} "
             f"dtype={dtype}"
         )
+
+
+class _FusedGemma4LMHeadCE(torch.autograd.Function):
+    """Direct zero-sync / zero-waste LM-head + softcap + CE invoking Liger's Triton CE kernel per chunk.
+
+    Eliminates Liger FLCE's two per-step CUDA stream syncs (``target_mask.sum().item()`` and
+    ``torch.equal(grad_output, 1.0)``), skips 11.8 GiB of fp32 ``grad_weight`` zero-fill/read/cast traffic when
+    ``num_chunks == 1``, uses ``beta=0`` on chunk 0 when ``num_chunks > 1``, and scales gradients in backward with
+    PyTorch's 128-bit vectorized ``mul_`` instead of Liger's 32-warp scalar ``element_mul_kernel``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h_in: torch.Tensor,
+        weight: torch.Tensor,
+        target: torch.Tensor,
+        ignore_index: int,
+        softcap: float | None,
+        return_token_accuracy: bool,
+        target_chunk: int,
+        compute_grad: bool,
+        ce_kernel: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        n_rows = h_in.shape[0]
+        vocab_size = weight.shape[0]
+        device = h_in.device
+        # Inside Function.forward PyTorch disables autograd recording, so compute_grad is captured by the caller.
+        need_input_grad = bool(compute_grad) and h_in.requires_grad
+        need_weight_grad = bool(compute_grad) and weight.requires_grad
+        has_gradients = need_input_grad or need_weight_grad
+
+        chunk_size = min(n_rows, max(1, int(target_chunk)))
+        num_chunks = (n_rows + chunk_size - 1) // chunk_size
+
+        # liger_cross_entropy_kernel returns early on ignored rows without writing loss_ptr, so zero-init loss_1d.
+        loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=device)
+        acc_1d = torch.zeros(n_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+        grad_input = torch.empty_like(h_in) if need_input_grad else None
+
+        grad_weight: torch.Tensor | None = None
+        grad_weight_acc: torch.Tensor | None = None
+        if need_weight_grad:
+            if num_chunks == 1:
+                # Single-chunk Tensor-Core GEMM accumulates K internally in fp32 and rounds once to weight.dtype.
+                grad_weight = torch.empty_like(weight)
+            else:
+                grad_weight_acc = torch.empty_like(weight, dtype=torch.float32)
+
+        use_fp32_out_dtype = (
+            h_in.is_cuda
+            and h_in.dtype in (torch.float16, torch.bfloat16)
+            and torch.cuda.get_device_capability(device)[0] >= 8
+        )
+        if ce_kernel is None:
+            from liger_kernel.ops.cross_entropy import (  # noqa: PLC0415
+                MAX_FUSED_SIZE,
+                liger_cross_entropy_kernel,
+            )
+
+            ce_kernel_fn = liger_cross_entropy_kernel
+            max_fused_size = int(MAX_FUSED_SIZE)
+        else:
+            ce_kernel_fn = ce_kernel
+            max_fused_size = 32768
+
+        block_size = min(max_fused_size, _next_pow2(vocab_size))
+        ce_warps = 16 if getattr(torch.version, "hip", None) is not None else 32
+        logits_storage = torch.empty((chunk_size, vocab_size), dtype=h_in.dtype, device=device)
+
+        with torch.no_grad():
+            for chunk_id in range(num_chunks):
+                start = chunk_id * chunk_size
+                end = min(start + chunk_size, n_rows)
+                h_chunk = h_in[start:end]
+                t_chunk = target[start:end]
+                logits_chunk = logits_storage[: end - start]
+                torch.mm(h_chunk, weight.t(), out=logits_chunk)
+
+                loss_slice = loss_1d[start:end]
+                acc_slice = acc_1d[start:end] if acc_1d is not None else None
+                ce_kernel_fn[(end - start,)](
+                    X_ptr=logits_chunk,
+                    X_stride=logits_chunk.stride(-2),
+                    Y_ptr=t_chunk,
+                    Y_stride=t_chunk.stride(-1),
+                    weight_ptr=None,
+                    loss_ptr=loss_slice,
+                    z_loss_ptr=None,
+                    loss_stride=loss_slice.stride(-1),
+                    token_accuracy_ptr=acc_slice,
+                    token_accuracy_stride=acc_slice.stride(-1) if acc_slice is not None else 0,
+                    predicted_tokens_ptr=None,
+                    predicted_tokens_stride=0,
+                    n_cols=vocab_size,
+                    n_non_ignore=1,
+                    sum_non_ignore_weight=1,
+                    weight_sum=0.0,
+                    ignore_index=ignore_index,
+                    lse_square_scale=0.0,
+                    label_smoothing=0.0,
+                    reduction="sum",
+                    softcap=softcap,
+                    RETURN_Z_LOSS=False,
+                    RETURN_TOKEN_ACCURACY=return_token_accuracy,
+                    RETURN_PREDICTED_TOKENS=False,
+                    HAS_WEIGHT=False,
+                    HAS_SOFTCAPPING=softcap is not None,
+                    HAS_GRADIENTS=has_gradients,
+                    BLOCK_SIZE=block_size,
+                    num_warps=ce_warps,
+                )
+
+                if grad_input is not None:
+                    torch.mm(logits_chunk, weight, out=grad_input[start:end])
+                if grad_weight is not None:
+                    torch.mm(logits_chunk.t(), h_chunk, out=grad_weight)
+                elif grad_weight_acc is not None:
+                    grad_logits_t = logits_chunk.t()
+                    if chunk_id == 0:
+                        if use_fp32_out_dtype:
+                            torch.mm(grad_logits_t, h_chunk, out_dtype=torch.float32, out=grad_weight_acc)
+                        else:
+                            grad_weight_acc.copy_(torch.mm(grad_logits_t, h_chunk).float())
+                    elif use_fp32_out_dtype:
+                        torch.addmm(
+                            grad_weight_acc, grad_logits_t, h_chunk, out_dtype=torch.float32, out=grad_weight_acc
+                        )
+                    else:
+                        grad_weight_acc.add_(torch.mm(grad_logits_t, h_chunk).float())
+
+            del logits_storage
+            if grad_weight_acc is not None:
+                grad_weight = grad_weight_acc.to(weight.dtype)
+                del grad_weight_acc
+
+            loss_sum = loss_1d.sum()
+            acc_sum = acc_1d.sum() if acc_1d is not None else None
+
+        if acc_sum is not None:
+            ctx.mark_non_differentiable(acc_sum)
+        ctx.save_for_backward(grad_input, grad_weight)
+        return loss_sum, acc_sum
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor, _grad_acc: torch.Tensor | None):
+        grad_input, grad_weight = ctx.saved_tensors
+        if grad_input is not None:
+            grad_input = grad_input.mul_(grad_output) if ctx.needs_input_grad[0] else None
+        if grad_weight is not None:
+            grad_weight = grad_weight.mul_(grad_output) if ctx.needs_input_grad[1] else None
+        return grad_input, grad_weight, None, None, None, None, None, None, None
+
+
+def _fast_gemma4_lm_head_ce(
+    h_flat: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    shift_flat: torch.Tensor,
+    *,
+    softcap: float | None,
+    ignore_index: int,
+    num_items_in_batch: torch.Tensor | int | None,
+    return_token_accuracy: bool,
+    ce_kernel: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Zero-sync (``<=2048`` tokens or graph capture) / zero-waste chunked LM-head CE via Liger's CE kernel."""
+    n_total = shift_flat.numel()
+    if n_total == 0:
+        loss = (h_flat[:1, :1].float().sum() * 0.0) + (lm_head_weight[:1, :1].float().sum() * 0.0)
+        acc = torch.zeros((), device=h_flat.device, dtype=torch.float32) if return_token_accuracy else None
+        return loss, acc
+
+    compute_grad = torch.is_grad_enabled()
+    target_chunk = gemma4_flce_chunk_tokens()
+    capturing = h_flat.is_cuda and torch.cuda.is_current_stream_capturing()
+    if capturing or n_total <= _GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS:
+        h_in = h_flat.contiguous()
+        t_in = shift_flat.contiguous()
+        _log_fused_head_active_once(
+            n_total,
+            n_total,
+            lm_head_weight.shape[0],
+            0,
+            softcap,
+            lm_head_weight.dtype,
+            mode="fast_zero_sync",
+        )
+        loss_sum, acc_sum = _FusedGemma4LMHeadCE.apply(
+            h_in,
+            lm_head_weight,
+            t_in,
+            int(ignore_index),
+            softcap,
+            bool(return_token_accuracy),
+            target_chunk,
+            compute_grad,
+            ce_kernel,
+        )
+        valid_count = (
+            (t_in != ignore_index).sum(dtype=torch.float32).clamp(min=1.0)
+            if (num_items_in_batch is None or return_token_accuracy)
+            else None
+        )
+        if num_items_in_batch is not None:
+            denom = (
+                num_items_in_batch.to(loss_sum.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+            )
+        else:
+            assert valid_count is not None
+            denom = valid_count
+        loss = loss_sum / denom
+        token_accuracy = (
+            (acc_sum / valid_count)
+            if (return_token_accuracy and acc_sum is not None and valid_count is not None)
+            else None
+        )
+        return loss, token_accuracy
+
+    valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
+    n_valid = valid_idx.numel()
+    if n_valid == 0:
+        loss = (h_flat[:1, :1].float().sum() * 0.0) + (lm_head_weight[:1, :1].float().sum() * 0.0)
+        acc = torch.zeros((), device=h_flat.device, dtype=torch.float32) if return_token_accuracy else None
+        return loss, acc
+
+    if n_valid == n_total:
+        h_in = h_flat.contiguous()
+        t_in = shift_flat.contiguous()
+    else:
+        h_in = h_flat.index_select(0, valid_idx)
+        t_in = shift_flat.index_select(0, valid_idx)
+
+    _log_fused_head_active_once(
+        n_total,
+        n_valid,
+        lm_head_weight.shape[0],
+        0,
+        softcap,
+        lm_head_weight.dtype,
+        mode="fast_compacted",
+    )
+    loss_sum, acc_sum = _FusedGemma4LMHeadCE.apply(
+        h_in,
+        lm_head_weight,
+        t_in,
+        int(ignore_index),
+        softcap,
+        bool(return_token_accuracy),
+        target_chunk,
+        compute_grad,
+        ce_kernel,
+    )
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.to(loss_sum.device) if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+    else:
+        denom = float(n_valid)
+    loss = loss_sum / denom
+    token_accuracy = (acc_sum / float(n_valid)) if (return_token_accuracy and acc_sum is not None) else None
+    return loss, token_accuracy
 
 
 def fused_gemma4_lm_head_ce(
@@ -2511,13 +3767,11 @@ def fused_gemma4_lm_head_ce(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused LM-head + softcap + CE with supervised-token compaction and tuned Liger ``chunk_mem_const``.
 
-    Compacts out ``ignore_index`` positions (exact 0 loss and 0 gradient) before invoking Liger FLCE so
-    ``train_on_completions_only`` skips ~50% of ``[BT, H] @ [H, V]`` GEMM FLOPs and avoids materializing
-    ``[B, S, 262144]`` logits / softcap / fp32 buffers (~51-64 GiB VRAM at 16k-20k tokens).
+    On CUDA with ``HALO_GEMMA4_FAST_FLCE=1`` (default), invokes Liger's Triton CE kernel directly via
+    ``_FusedGemma4LMHeadCE`` (zero stream syncs at ``<=2048`` tokens, single-chunk bf16 ``grad_weight``,
+    ``beta=0`` chunk-0 fp32 accumulation, and vectorized ``mul_`` backward). Compacts out ``ignore_index``
+    positions on larger batches so ``train_on_completions_only`` skips ~50% of ``[BT, H] @ [H, V]`` GEMM FLOPs.
     """
-    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
-    from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result  # noqa: PLC0415
-
     hidden_size = lm_head_weight.shape[-1]
     vocab_size = lm_head_weight.shape[0]
     if shift_labels is None:
@@ -2527,6 +3781,20 @@ def fused_gemma4_lm_head_ce(
     h_flat = hidden_states.reshape(-1, hidden_size)
     if h_flat.dtype != lm_head_weight.dtype:
         h_flat = h_flat.to(lm_head_weight.dtype)
+
+    if hidden_states.is_cuda and gemma4_fast_flce_enabled():
+        return _fast_gemma4_lm_head_ce(
+            h_flat,
+            lm_head_weight,
+            shift_flat,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+        )
+
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
+    from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result  # noqa: PLC0415
 
     valid_idx = torch.nonzero(shift_flat != ignore_index, as_tuple=False).squeeze(-1)
     n_total = shift_flat.numel()

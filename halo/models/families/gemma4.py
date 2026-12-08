@@ -11,21 +11,26 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
-from halo.env import env_flag, env_float
+from halo.env import env_flag
 from halo.kernels.gemma4_fused_ops import (
+    can_fuse_qkv_rms_norm_rope,
     enter_mlp_overlap_stream,
     exit_mlp_overlap_stream,
     fused_gemma4_lm_head_ce,
     fused_gemma4_mlp,
     fused_qkv_linear,
     fused_qkv_rms_norm,
+    fused_qkv_rms_norm_rope,
     gemma4_global_attention,
     gemma4_global_backend,
+    gemma4_mlp_overlap_v2_enabled,
     gemma4_sliding_attention,
     gemma4_sliding_backend,
     get_mlp_overlap_stream,
     join_fused_mlp_fwd_from_side,
+    join_fused_mlp_overlap_v2,
     start_fused_mlp_fwd_on_side,
+    start_fused_mlp_overlap_v2,
 )
 from halo.kernels.gemma4_norms import (
     fused_post_attn_add_tri_norm,
@@ -43,7 +48,14 @@ from halo.models.families.gemma4_dense_graphs import (
     unflatten_kwargs,
     whole_layer_graphable,
 )
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.families.gemma4_sac import (
+    gemma4_adaptive_gc_enabled,
+    gemma4_gc_safety_gib,
+    gemma4_sac_checkpoint,
+    gemma4_sac_enabled,
+    plan_gemma4_gc_tiers,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -56,15 +68,6 @@ _FUSED_RMS_NORM_ENABLED = env_flag("HALO_GEMMA4_FUSED_RMS_NORM", True)
 _FUSED_MLP_ENABLED = env_flag("HALO_GEMMA4_FUSED_MLP", True)
 _FUSED_QKV_ENABLED = env_flag("HALO_GEMMA4_FUSED_QKV", True)
 _FUSED_HEAD_ENABLED = env_flag("HALO_GEMMA4_FUSED_HEAD", True)
-GEMMA4_ADAPTIVE_GC_ENV = "HALO_GEMMA4_ADAPTIVE_GC"
-GEMMA4_GC_SAFETY_GIB_ENV = "HALO_GEMMA4_GC_SAFETY_GIB"
-_GEMMA4_GC_SAFETY_GIB_DEFAULT = 22.0
-# Calibrated to B300 Gate A4+B4 measurements on Gemma 4 26B-A4B EP2 (75.2 GiB weights+optim, ~195-240 MiB/layer/1k tok).
-_GEMMA4_GC_BASE_STATIC_GIB = 88.0
-_GEMMA4_GC_BASE_PER_1K_TOK_GIB = 1.15
-_GEMMA4_GC_LAYER_PER_1K_TOK_GIB = 0.24
-# Hard guard: at >=20480 tokens/rank (e.g. 4096x5, 220.7 GiB reserved uncheckpointed on B300), skip 0 layers.
-_GEMMA4_GC_FULL_CHECKPOINT_TOKENS = 20480
 # Disabled by default: running MLP backward on a side stream races FSDP2 post-backward on dw_gate/dw_up/dw_down
 # and adds 120 stream wait-events/step. Opt-in via HALO_GEMMA4_MLP_OVERLAP=1 only for non-FSDP A/B profiling.
 _MLP_OVERLAP_ENABLED = env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
@@ -231,9 +234,44 @@ def _can_use_fused_mlp(mlp: nn.Module, x: torch.Tensor) -> bool:
     return _is_gelu_tanh_mlp(mlp)
 
 
+def _can_overlap_mlp_v2(layer: nn.Module, x: torch.Tensor) -> bool:
+    """Bidirectional FSDP2-safe Dense-MLP x MoE/DeepEP overlap on non-graphed large batches (``>= 4096`` tok, ``ep > 1``)."""
+    if not (gemma4_mlp_overlap_v2_enabled() and x.is_cuda):
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    if (
+        getattr(layer, "gradient_checkpointing", False)
+        or getattr(layer, "_halo_sac_active", False)
+        or active_recompute_scope() is not None
+    ):
+        return False
+    if _num_tokens(x) < _FUSED_PROJ_MIN_TOKENS:
+        return False
+    if getattr(layer.experts, "ep_size", 1) <= 1:
+        return False
+    return _can_use_fused_mlp(layer.mlp, x)
+
+
+def _is_standard_rotary_fn(fn: object) -> bool:
+    """True for stock Gemma 4 ``apply_rotary_pos_emb`` or Halo's fused drop-in (never overrides custom patches)."""
+    if getattr(fn, "_halo_fused_rotary", False):
+        return True
+    return (
+        getattr(fn, "__module__", "") == "transformers.models.gemma4.modeling_gemma4"
+        and getattr(fn, "__name__", "") == "apply_rotary_pos_emb"
+    )
+
+
 def _can_overlap_mlp_fwd_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
     """Overlap Gemma 4's parallel dense MLP forward (only) with DeepEP when ``ep_size > 1`` (FSDP2-safe)."""
     if not (_MLP_OVERLAP_FWD_ENABLED and h_mlp.is_cuda):
+        return False
+    if (
+        getattr(layer, "gradient_checkpointing", False)
+        or getattr(layer, "_halo_sac_active", False)
+        or active_recompute_scope() is not None
+    ):
         return False
     if _num_tokens(h_mlp) < _FUSED_PROJ_MIN_TOKENS:
         return False
@@ -243,6 +281,12 @@ def _can_overlap_mlp_fwd_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
 def _can_overlap_mlp_with_ep(layer: nn.Module, h_mlp: torch.Tensor) -> bool:
     """Overlap Gemma 4's parallel dense MLP with DeepEP all-to-all dispatch/combine when ``ep_size > 1``."""
     if not (_MLP_OVERLAP_ENABLED and h_mlp.is_cuda):
+        return False
+    if (
+        getattr(layer, "gradient_checkpointing", False)
+        or getattr(layer, "_halo_sac_active", False)
+        or active_recompute_scope() is not None
+    ):
         return False
     if _num_tokens(h_mlp) < _FUSED_PROJ_MIN_TOKENS:
         return False
@@ -446,6 +490,47 @@ def _decoder_layer_forward(upstream):
                     graphable=True,
                     key_extra=spec,
                 )
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+            elif _can_overlap_mlp_v2(self, hidden_states):
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+                hidden_states, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+                eps = float(self.post_attention_layernorm.eps)
+                router = self.router
+                residual, h_mlp, h_router_flat, h_moe_flat = fused_post_attn_add_tri_norm(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.pre_feedforward_layernorm.weight,
+                    router.scale,
+                    self.pre_feedforward_layernorm_2.weight,
+                    float(router.scalar_root_size),
+                    eps,
+                )
+                if not torch.is_grad_enabled() or (h_mlp.requires_grad and h_moe_flat.requires_grad):
+                    side = get_mlp_overlap_stream(h_mlp.device)
+                    mlp_out_raw, h_moe_gated, bwd_state = start_fused_mlp_overlap_v2(self.mlp, h_mlp, h_moe_flat, side)
+                    expert_scores = router.proj(h_router_flat)
+                    top_k_weights, top_k_index = fused_gemma4_router_gate(
+                        expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                    )
+                    experts_out_raw = self.experts(h_moe_gated, top_k_index, top_k_weights)
+                    experts_out, mlp_out = join_fused_mlp_overlap_v2(experts_out_raw, mlp_out_raw, bwd_state, side)
+                else:
+                    mlp_out = fused_gemma4_mlp(self.mlp, h_mlp)
+                    expert_scores = router.proj(h_router_flat)
+                    top_k_weights, top_k_index = fused_gemma4_router_gate(
+                        expert_scores, router.per_expert_scale, int(router.config.top_k_experts)
+                    )
+                    experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
             else:
                 residual, mlp_out, h_moe_flat, top_k_weights, top_k_index = _segment_a(
                     self,
@@ -457,7 +542,7 @@ def _decoder_layer_forward(upstream):
                     cache,
                     kwargs,
                 )
-            experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
+                experts_out = self.experts(h_moe_flat, top_k_index, top_k_weights)
             # Eager: one fused kernel each way, which a replay would launch anyway, after copying its three inputs.
             hidden_states = _segment_b(self, mlp_out, experts_out, residual)
         else:
@@ -746,19 +831,35 @@ def _attention_forward(upstream):
                 self.k_proj.weight,
                 None if k_eq_v else self.v_proj.weight,
             )
-            query_states, key_states, value_states = fused_qkv_rms_norm(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                h_q,
-                h_kv,
-                head_dim,
-                float(self.q_norm.eps),
-                k_eq_v=k_eq_v,
-            )
-            # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
-            query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
-            key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
+            if can_fuse_qkv_rms_norm_rope(qkv, cos, sin, head_dim) and _is_standard_rotary_fn(
+                gemma4_modeling.apply_rotary_pos_emb
+            ):
+                query_states, key_states, value_states = fused_qkv_rms_norm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos,
+                    sin,
+                    h_q,
+                    h_kv,
+                    head_dim,
+                    float(self.q_norm.eps),
+                    k_eq_v=k_eq_v,
+                )
+            else:
+                query_states, key_states, value_states = fused_qkv_rms_norm(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    h_q,
+                    h_kv,
+                    head_dim,
+                    float(self.q_norm.eps),
+                    k_eq_v=k_eq_v,
+                )
+                # Resolve RoPE through gemma4_modeling dynamically so Swarm 2's fused rotary hook runs seamlessly.
+                query_states = gemma4_modeling.apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
+                key_states = gemma4_modeling.apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
         else:
             query_states = self.q_proj(hidden_states).view(hidden_shape)
             query_states = self.q_norm(query_states)
@@ -1005,17 +1106,6 @@ def apply_gemma4_patches() -> None:
         )
 
 
-def gemma4_adaptive_gc_enabled() -> bool:
-    """Budget-aware rank-uniform adaptive GC bypass for GC-enabled Gemma 4 runs (no-op when GC is off)."""
-    return env_flag(GEMMA4_ADAPTIVE_GC_ENV, True)
-
-
-def gemma4_gc_safety_gib() -> float:
-    """Safety headroom (GiB) kept below total device HBM when bypassing Gemma 4 gradient checkpointing."""
-    val = env_float(GEMMA4_GC_SAFETY_GIB_ENV, _GEMMA4_GC_SAFETY_GIB_DEFAULT)
-    return max(0.0, float(val))
-
-
 def gemma4_adaptive_gc_bypass_indices(
     num_layers: int,
     n_tokens: int,
@@ -1023,29 +1113,9 @@ def gemma4_adaptive_gc_bypass_indices(
     *,
     safety_gib: float | None = None,
 ) -> frozenset[int]:
-    """Deterministic, rank-uniform decoder-layer indices eligible to skip gradient checkpointing.
-
-    Depends strictly on ``(num_layers, n_tokens, total_mem_gib, safety_gib)`` — never on rank-local allocator stats —
-    so all EP2/FSDP2 ranks make the identical recompute decision with zero host-sync collectives.
-    """
-    if num_layers <= 0 or n_tokens <= 0 or total_mem_gib <= 0.0:
-        return frozenset()
-    if n_tokens >= _GEMMA4_GC_FULL_CHECKPOINT_TOKENS:
-        return frozenset()
-    margin = gemma4_gc_safety_gib() if safety_gib is None else max(0.0, float(safety_gib))
-    tok_k = float(n_tokens) / 1024.0
-    usable_gib = float(total_mem_gib) - margin
-    base_gib = _GEMMA4_GC_BASE_STATIC_GIB + _GEMMA4_GC_BASE_PER_1K_TOK_GIB * tok_k
-    avail_gib = usable_gib - base_gib
-    if avail_gib <= 0.0:
-        return frozenset()
-    per_layer_gib = _GEMMA4_GC_LAYER_PER_1K_TOK_GIB * tok_k
-    n_bypass = min(num_layers, int(avail_gib // per_layer_gib))
-    if n_bypass <= 0:
-        return frozenset()
-    if n_bypass >= num_layers:
-        return frozenset(range(num_layers))
-    return frozenset((i * num_layers) // n_bypass for i in range(n_bypass))
+    """Deterministic, rank-uniform decoder-layer indices eligible to skip gradient checkpointing."""
+    unckpt, _, _ = plan_gemma4_gc_tiers(num_layers, n_tokens, total_mem_gib, safety_gib=safety_gib, sac_enabled=False)
+    return unckpt
 
 
 def _extract_token_count(args: tuple, kwargs: dict) -> tuple[int, torch.device | None]:
@@ -1062,24 +1132,28 @@ def _extract_token_count(args: tuple, kwargs: dict) -> tuple[int, torch.device |
 
 
 def _install_gemma4_adaptive_gc(model: nn.Module, *, total_mem_gib_override: float | None = None) -> int:
-    """Attach a lightweight rank-uniform adaptive-GC pre-hook to ``Gemma4TextModel`` (no-op when GC is off)."""
+    """Attach a lightweight rank-uniform 3-tier GC/SAC pre-hook to ``Gemma4TextModel`` (no-op when GC is off)."""
     installed = 0
     for module in model.modules():
         if type(module).__name__ != "Gemma4TextModel" or not hasattr(module, "layers"):
             continue
         if getattr(module, "_halo_gemma4_adaptive_gc_hook", False):
             continue
-        logged_keys: set[tuple[int, int, int]] = set()
+        logged_keys: set[tuple[int, int, int, int, int]] = set()
 
         def _pre_hook(
             mod: nn.Module,
             args: tuple,
             kwargs: dict,
             *,
-            _logged: set[tuple[int, int, int]] = logged_keys,
+            _logged: set[tuple[int, int, int, int, int]] = logged_keys,
             _mem_override: float | None = total_mem_gib_override,
         ) -> None:
             if not (gemma4_adaptive_gc_enabled() and mod.training and torch.is_grad_enabled()):
+                return
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return
+            if active_recompute_scope() is not None:
                 return
             layers = list(mod.layers)
             if not layers:
@@ -1101,21 +1175,43 @@ def _install_gemma4_adaptive_gc(model: nn.Module, *, total_mem_gib_override: flo
             for layer in layers:
                 if not hasattr(layer, "_halo_gc_orig"):
                     layer._halo_gc_orig = bool(getattr(layer, "gradient_checkpointing", False))
-            bypass = gemma4_adaptive_gc_bypass_indices(len(layers), n_tokens, total_gib)
-            skipped = 0
+                cur_func = getattr(layer, "_gradient_checkpointing_func", None)
+                if cur_func is not None and cur_func is not gemma4_sac_checkpoint:
+                    layer._halo_gc_orig_func = cur_func
+            unckpt, sac, _full = plan_gemma4_gc_tiers(len(layers), n_tokens, total_gib)
+            n_unckpt = n_sac = n_full = 0
             for idx, layer in enumerate(layers):
                 orig = bool(layer._halo_gc_orig)
-                should_gc = orig and (idx not in bypass)
-                layer.gradient_checkpointing = should_gc
-                if orig and not should_gc:
-                    skipped += 1
-            key = (n_tokens, int(round(total_gib)), skipped)
+                orig_func = getattr(layer, "_halo_gc_orig_func", None)
+                if not orig:
+                    layer.gradient_checkpointing = False
+                    layer._halo_sac_active = False
+                    continue
+                if idx in unckpt:
+                    layer.gradient_checkpointing = False
+                    layer._halo_sac_active = False
+                    if orig_func is not None:
+                        layer._gradient_checkpointing_func = orig_func
+                    n_unckpt += 1
+                elif idx in sac and orig_func is not None:
+                    layer.gradient_checkpointing = True
+                    layer._halo_sac_active = True
+                    layer._gradient_checkpointing_func = gemma4_sac_checkpoint
+                    n_sac += 1
+                else:
+                    layer.gradient_checkpointing = True
+                    layer._halo_sac_active = False
+                    if orig_func is not None:
+                        layer._gradient_checkpointing_func = orig_func
+                    n_full += 1
+            key = (n_tokens, int(round(total_gib)), n_unckpt, n_sac, n_full)
             if key not in _logged:
                 _logged.add(key)
                 if is_global_main_process():
                     logger.info(
-                        f"[gemma4] adaptive GC bypass active: tokens={n_tokens} device_gib={total_gib:.0f} "
-                        f"bypassed={skipped}/{len(layers)} safety_gib={gemma4_gc_safety_gib():.1f}"
+                        f"[gemma4] adaptive GC/SAC active: tokens={n_tokens} device_gib={total_gib:.0f} "
+                        f"uncheckpointed={n_unckpt} sac={n_sac} full={n_full}/{len(layers)} "
+                        f"sac_enabled={gemma4_sac_enabled()} safety_gib={gemma4_gc_safety_gib():.1f}"
                     )
 
         module.register_forward_pre_hook(_pre_hook, with_kwargs=True)

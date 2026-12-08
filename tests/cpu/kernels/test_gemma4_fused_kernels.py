@@ -1195,10 +1195,10 @@ def test_sliding_fast_path_logs_once_per_rank(monkeypatch, caplog):
 
 
 def test_non_gemm_tiling_and_warp_heuristics():
-    """Verify exact-divisor unpermute-bwd tiling for H=2816 and 16-warp register-spill guard at BLOCK_D=4096."""
+    """Verify 128-bit LDG.128 unpermute-bwd tiling for H=2816 and 16-warp register-spill guard at BLOCK_D=4096."""
     from halo.kernels import gemma4_norms, moe_permute  # noqa: PLC0415
 
-    assert moe_permute._unpermute_bwd_tile_for_hidden(2816) == (256, 2)
+    assert moe_permute._unpermute_bwd_tile_for_hidden(2816) == (512, 2)
     assert moe_permute._unpermute_bwd_tile_for_hidden(2048) == (1024, 4)
     assert gemma4_norms._num_warps_for_fused_chain_bwd(4096) == 16
     assert gemma4_norms._num_warps_for_fused_chain_bwd(1024) == 4
@@ -1292,6 +1292,7 @@ def test_router_renorm_and_norm_kernels_triton_interpret():
             E=num_experts,
             E_PAD=_next_pow2(num_experts),
             TOP_K=top_k,
+            K_PAD=_next_pow2(top_k),
             NEED_SCALE_GRAD=True,
         )
         d_scale = partial_d_scale.sum(dim=0).to(scale.dtype)
@@ -2157,29 +2158,30 @@ def test_global_attn_and_qkv_bwd_rows4_triton_interpret():
     torch.testing.assert_close(lse_full_tri[:, q0 : q0 + ql, :], lse_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(probs_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
 
-    p_bwd_tri = torch.empty_like(scores)
-    ds_bwd_tri = torch.empty_like(scores)
-    _global_attn_bwd_p_ds_kernel[(triton.cdiv(n_rows, 8), triton.cdiv(kv_len, 16), bk)](
-        scores,
-        dp,
-        lse_full_tri,
-        delta_full,
-        p_bwd_tri,
-        ds_bwd_tri,
-        scores.stride(0),
-        scores.stride(1),
-        seq_full * group,
-        n_rows,
-        kv_len,
-        q0 * group,
-        scale * _LOG2_E,
-        scale,
-        G=group,
-        ROWS=8,
-        COLS=16,
-    )
-    torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
+    for cols_tile in (8, 16):
+        p_bwd_tri = torch.empty_like(scores)
+        ds_bwd_tri = torch.empty_like(scores)
+        _global_attn_bwd_p_ds_kernel[(triton.cdiv(n_rows, 8), triton.cdiv(kv_len, cols_tile), bk)](
+            scores,
+            dp,
+            lse_full_tri,
+            delta_full,
+            p_bwd_tri,
+            ds_bwd_tri,
+            scores.stride(0),
+            scores.stride(1),
+            seq_full * group,
+            n_rows,
+            kv_len,
+            q0 * group,
+            scale * _LOG2_E,
+            scale,
+            G=group,
+            ROWS=8,
+            COLS=cols_tile,
+        )
+        torch.testing.assert_close(p_bwd_tri.view(bk, ql, group, kv_len), p_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ds_bwd_tri.view(bk, ql, group, kv_len), ds_ref, rtol=1e-5, atol=1e-5)
 
     # Verify two-tri fused pack and flip-add kernels directly under TRITON_INTERPRET=1 (incl. odd n_cross=3).
     b2, w2, n_blk2, hq2, hkv2, d2 = 1, 8, 4, 4, 2, 16
@@ -2454,6 +2456,7 @@ def test_gemma4_global_flash_triton_interpret_parity(monkeypatch):
         assert float((dv.float() - ref_dv).abs().max()) < 0.02
 
 
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1", reason="triton.compile requires non-interpret mode")
 def test_gemma4_global_flash_triton_sm100_sm103_ptx_audit():
     """Verify clean Blackwell sm_100/sm_103 PTX on flash_triton D=512 bwd and ROWS=16 p_ds (zero trap/spills)."""
     triton = pytest.importorskip("triton")
@@ -2543,6 +2546,8 @@ def test_gemma4_global_flash_triton_sm100_sm103_ptx_audit():
             assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
             assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
             assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
+            if "cubin" in compiled.asm:
+                assert len(compiled.asm["cubin"]) > 0, f"{name} sm_{arch} produced empty cubin"
             if require_tcgen05:
                 assert "tcgen05" in ptx, f"{name} sm_{arch} failed to emit Blackwell tcgen05 Tensor Core ops"
                 assert "st.global" in ptx, f"{name} sm_{arch} emitted no global stores"
@@ -2618,6 +2623,926 @@ def test_gemma4_adaptive_gc_bypass_calibration_and_parity(monkeypatch):
     for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_adapt.named_parameters(), strict=True):
         if p1.grad is not None:
             torch.testing.assert_close(p2.grad, p1.grad, msg=f"grad mismatch on {n1}")
+
+
+def test_gemma4_wave2_mlp_overlap_v2_and_moe_tile_cpu(monkeypatch):
+    """Verify bidirectional FSDP2-safe MLP-EP overlap v2 autograd DAG (1-step + grad_accum=2) and MoE 128-bit tile."""
+    from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops, moe_permute  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_GEMMA4_FUSED_QKV_ROPE", raising=False)
+    monkeypatch.delenv("HALO_GEMMA4_MLP_OVERLAP_V2", raising=False)
+    assert gemma4_fused_ops.gemma4_fused_qkv_rope_enabled() is True
+    assert gemma4_fused_ops.gemma4_mlp_overlap_v2_enabled() is True
+    settings = rank_uniform_settings()
+    assert settings["HALO_GEMMA4_FUSED_QKV_ROPE"] is True
+    assert settings["HALO_GEMMA4_MLP_OVERLAP_V2"] is True
+
+    # MoE permute 128-bit vectorization config on Gemma 4 hidden=2816.
+    assert moe_permute._unpermute_bwd_tile_for_hidden(2816) == (512, 2)
+    assert moe_permute._stride_scale_and_units(2816) == (8, 352)
+    assert moe_permute._stride_scale_and_units(2818) == (1, 2818)
+
+    class _TinyMLP(torch.nn.Module):
+        def __init__(self, h: int, m: int):
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(h, m, bias=False)
+            self.up_proj = torch.nn.Linear(h, m, bias=False)
+            self.down_proj = torch.nn.Linear(m, h, bias=False)
+
+    torch.manual_seed(51)
+    h_dim, m_dim = 32, 48
+    mlp_ref = _TinyMLP(h_dim, m_dim).to(torch.bfloat16)
+    mlp_v2 = copy.deepcopy(mlp_ref)
+    expert_w_ref = torch.nn.Linear(h_dim, h_dim, bias=False).to(torch.bfloat16)
+    expert_w_v2 = copy.deepcopy(expert_w_ref)
+
+    # Run 2 accumulated backward passes (grad_accum=2) to verify AccumulateGrad safety and bit-exact parity.
+    for step in range(2):
+        torch.manual_seed(60 + step)
+        hm_ref = torch.randn(2, 8, h_dim, dtype=torch.bfloat16, requires_grad=True)
+        he_ref = torch.randn(16, h_dim, dtype=torch.bfloat16, requires_grad=True)
+        hm_v2 = hm_ref.detach().clone().requires_grad_(True)
+        he_v2 = he_ref.detach().clone().requires_grad_(True)
+        g_m = torch.randn_like(hm_ref)
+        g_e = torch.randn_like(he_ref)
+
+        out_m_ref = gemma4_fused_ops.fused_gemma4_mlp(mlp_ref, hm_ref)
+        out_e_ref = expert_w_ref(he_ref)
+        ((out_m_ref * g_m).sum() + (out_e_ref * g_e).sum()).backward()
+
+        m_raw, he_gated, state = gemma4_fused_ops.start_fused_mlp_overlap_v2(mlp_v2, hm_v2, he_v2, None)
+        e_raw = expert_w_v2(he_gated)
+        out_e_v2, out_m_v2 = gemma4_fused_ops.join_fused_mlp_overlap_v2(e_raw, m_raw, state, None)
+        ((out_m_v2 * g_m).sum() + (out_e_v2 * g_e).sum()).backward()
+
+        torch.testing.assert_close(out_m_v2, out_m_ref)
+        torch.testing.assert_close(out_e_v2, out_e_ref)
+        torch.testing.assert_close(hm_v2.grad, hm_ref.grad)
+        torch.testing.assert_close(he_v2.grad, he_ref.grad)
+        assert state.saved is None and state.bwd_grads is None
+
+    for (n, p_ref), (_, p_v2) in zip(mlp_ref.named_parameters(), mlp_v2.named_parameters(), strict=True):
+        torch.testing.assert_close(p_v2.grad, p_ref.grad, msg=f"MLP grad mismatch on {n}")
+    torch.testing.assert_close(expert_w_v2.weight.grad, expert_w_ref.weight.grad)
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires TRITON_INTERPRET=1")
+def test_gemma4_wave2_qkv_rope_and_moe_permute_triton_interpret():
+    """Verify fused QKV RMSNorm + RoPE (fwd+bwd, sliding & global k_eq_v) and vectorized moe_permute under interpret."""
+    pytest.importorskip("triton")
+    from halo.kernels import gemma4_fused_ops, moe_permute  # noqa: PLC0415
+    from halo.kernels.rotate_half_rotary import rotate_half_rotary_eager  # noqa: PLC0415
+
+    # 1. Fused QKV RMSNorm + RoPE bit-exactness on sliding (k_eq_v=False) and global proportional RoPE (k_eq_v=True).
+    for seed, batch, seq, h_q, h_kv, head_dim, k_eq_v, rot_frac in (
+        (71, 2, 19, 4, 2, 64, False, 1.0),
+        (73, 1, 17, 4, 2, 128, True, 0.25),
+    ):
+        torch.manual_seed(seed)
+        total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        qkv = torch.randn(batch, seq, total_h * head_dim, dtype=torch.bfloat16)
+        qw = torch.randn(head_dim, dtype=torch.bfloat16)
+        kw = torch.randn(head_dim, dtype=torch.bfloat16)
+        angles = torch.randn(batch, seq, head_dim, dtype=torch.float32)
+        cos = torch.cos(angles).to(torch.bfloat16)
+        sin = torch.sin(angles).to(torch.bfloat16)
+        if rot_frac < 1.0:
+            rot_half = int((head_dim // 2) * rot_frac)
+            half = head_dim // 2
+            cos[..., rot_half:half] = 1.0
+            cos[..., half + rot_half :] = 1.0
+            sin[..., rot_half:half] = 0.0
+            sin[..., half + rot_half :] = 0.0
+
+        gq = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+        gk = torch.randn(batch, seq, h_kv, head_dim, dtype=torch.bfloat16)
+        gv = torch.randn(batch, seq, h_kv, head_dim, dtype=torch.bfloat16)
+
+        qkv_r = qkv.detach().clone().requires_grad_(True)
+        qw_r = qw.detach().clone().requires_grad_(True)
+        kw_r = kw.detach().clone().requires_grad_(True)
+        q_n, k_n, v_r = gemma4_fused_ops._qkv_rms_norm_eager(qkv_r, qw_r, kw_r, h_q, h_kv, head_dim, 1e-6, k_eq_v)
+        q_r = rotate_half_rotary_eager(q_n, cos, sin, unsqueeze_dim=2)
+        k_r = rotate_half_rotary_eager(k_n, cos, sin, unsqueeze_dim=2)
+        dqkv_r, dqw_r, dkw_r = torch.autograd.grad(
+            (q_r * gq).sum() + (k_r * gk).sum() + (v_r * gv).sum(), (qkv_r, qw_r, kw_r)
+        )
+
+        qkv_f = qkv.detach().clone().requires_grad_(True)
+        qw_f = qw.detach().clone().requires_grad_(True)
+        kw_f = kw.detach().clone().requires_grad_(True)
+        q_f, k_f, v_f = gemma4_fused_ops.fused_qkv_rms_norm_rope(
+            qkv_f, qw_f, kw_f, cos, sin, h_q, h_kv, head_dim, 1e-6, k_eq_v=k_eq_v
+        )
+        dqkv_f, dqw_f, dkw_f = torch.autograd.grad(
+            (q_f * gq).sum() + (k_f * gk).sum() + (v_f * gv).sum(), (qkv_f, qw_f, kw_f)
+        )
+
+        from halo.kernels.rotate_half_rotary import rotate_half_rotary  # noqa: PLC0415
+
+        # Compare bit-for-bit against the separate Triton fused_qkv_rms_norm + rotate_half_rotary path it replaces!
+        qkv_t = qkv.detach().clone().requires_grad_(True)
+        qw_t = qw.detach().clone().requires_grad_(True)
+        kw_t = kw.detach().clone().requires_grad_(True)
+        q_tn, k_tn, v_t = gemma4_fused_ops._FusedQKVRMSNorm.apply(qkv_t, qw_t, kw_t, h_q, h_kv, head_dim, 1e-6, k_eq_v)
+        q_t = rotate_half_rotary(q_tn, cos, sin, 2)
+        k_t = rotate_half_rotary(k_tn, cos, sin, 2)
+        dqkv_t, dqw_t, dkw_t = torch.autograd.grad(
+            (q_t * gq).sum() + (k_t * gk).sum() + (v_t * gv).sum(), (qkv_t, qw_t, kw_t)
+        )
+
+        # Forward outputs match bit-for-bit; gradients match to ~1e-6 (fp32 half-sum reduction order).
+        torch.testing.assert_close(q_f, q_t, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(k_f, k_t, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(v_f, v_t, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(dqkv_f, dqkv_t, rtol=1e-2, atol=1e-5)
+        torch.testing.assert_close(dqw_f, dqw_t, rtol=1e-2, atol=1e-5)
+        torch.testing.assert_close(dkw_f, dkw_t, rtol=1e-2, atol=1e-5)
+        # Also verify tight parity against eager PyTorch (interpreter bf16 rounds by truncation, ~1-2 ULP).
+        torch.testing.assert_close(q_f, q_r, rtol=5e-2, atol=0.15)
+        torch.testing.assert_close(k_f, k_r, rtol=5e-2, atol=0.15)
+        torch.testing.assert_close(v_f, v_r, rtol=2e-2, atol=0.05)
+        torch.testing.assert_close(dqkv_f, dqkv_r, rtol=5e-2, atol=0.15)
+        torch.testing.assert_close(dqw_f, dqw_r, rtol=5e-2, atol=0.25)
+        torch.testing.assert_close(dkw_f, dkw_r, rtol=5e-2, atol=0.25)
+
+    # 2. Vectorized STRIDE_SCALE=8 moe_permute kernels under TRITON_INTERPRET=1 (padded row stride).
+    torch.manual_seed(79)
+    n_tok, hidden, pad = 12, 64, 72  # both 64 and 72 divisible by 8 -> STRIDE_SCALE=8
+    buf = torch.randn(n_tok, pad, dtype=torch.bfloat16)
+    tokens = buf[:, :hidden]  # row-strided view with stride(0) == 72
+    idx = torch.randint(0, n_tok, (20,), dtype=torch.long)
+    out = moe_permute._gather_permute(tokens, idx)
+    torch.testing.assert_close(out, tokens.index_select(0, idx), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1", reason="triton.compile requires non-interpret mode")
+def test_gemma4_wave2_sm100_sm103_ptx_audit():
+    """Verify clean Blackwell sm_100/sm_103 PTX on fused QKV-RMSNorm+RoPE and 128-bit LDG.128/STG.128 moe_permute."""
+    import re  # noqa: PLC0415
+
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops, gemma4_router, moe_permute  # noqa: PLC0415
+
+    qkv_fwd_sig = {
+        "qkv_ptr": "*bf16",
+        "qw_ptr": "*bf16",
+        "kw_ptr": "*bf16",
+        "cos_ptr": "*bf16",
+        "sin_ptr": "*bf16",
+        "q_out_ptr": "*bf16",
+        "k_out_ptr": "*bf16",
+        "v_out_ptr": "*bf16",
+        "rstd_ptr": "*fp32",
+        "n_tok": "i32",
+        "seq_len": "i32",
+        "stride_cb_vec": "i32",
+        "stride_cs_vec": "i32",
+        "eps": "fp32",
+    }
+    qkv_bwd_sig = {
+        "qkv_ptr": "*bf16",
+        "qw_ptr": "*bf16",
+        "kw_ptr": "*bf16",
+        "cos_ptr": "*bf16",
+        "sin_ptr": "*bf16",
+        "rstd_ptr": "*fp32",
+        "dq_out_ptr": "*bf16",
+        "dk_out_ptr": "*bf16",
+        "dv_out_ptr": "*bf16",
+        "dqkv_ptr": "*bf16",
+        "partial_dqw_ptr": "*fp32",
+        "partial_dkw_ptr": "*fp32",
+        "n_tok": "i32",
+        "seq_len": "i32",
+        "stride_cb_vec": "i32",
+        "stride_cs_vec": "i32",
+        "dq_sb": "i32",
+        "dq_ss": "i32",
+        "dq_sh": "i32",
+        "dk_sb": "i32",
+        "dk_ss": "i32",
+        "dk_sh": "i32",
+        "dv_sb": "i32",
+        "dv_ss": "i32",
+        "dv_sh": "i32",
+        "num_ctas": "i32",
+    }
+
+    def _div16_attrs(fn, sig, extra=()):
+        dns = set(getattr(fn, "do_not_specialize", ()) or ())
+        out = {}
+        for idx, name in enumerate(fn.arg_names):
+            if name in sig and (sig[name].startswith("*") or name in extra) and name not in dns:
+                out[(idx,)] = [["tt.divisibility", 16]]
+        return out
+
+    qkv_fwd_attrs = _div16_attrs(gemma4_fused_ops._qkv_rms_norm_rope_fwd_kernel, qkv_fwd_sig)
+    qkv_bwd_attrs = _div16_attrs(
+        gemma4_fused_ops._qkv_rms_norm_rope_bwd_persistent_kernel,
+        qkv_bwd_sig,
+        ("dq_sb", "dq_ss", "dq_sh", "dk_sb", "dk_ss", "dk_sh", "dv_sb", "dv_ss", "dv_sh"),
+    )
+
+    for arch in (100, 103):
+        target = GPUTarget("cuda", arch, 32)
+        for tag, h_q, h_kv, dim, k_eq_v, warps_fwd, rows_bwd, warps_bwd in (
+            ("sliding_d256", 16, 8, 256, False, 2, 4, 2),
+            ("global_d512", 16, 2, 512, True, 4, 4, 4),
+        ):
+            total_h = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+            cf = triton.compile(
+                ASTSource(
+                    fn=gemma4_fused_ops._qkv_rms_norm_rope_fwd_kernel,
+                    signature=qkv_fwd_sig,
+                    constexprs={
+                        "H_Q": h_q,
+                        "H_KV": h_kv,
+                        "D": dim,
+                        "HALF": dim // 2,
+                        "K_EQ_V": k_eq_v,
+                        "BLOCK_HALF": dim // 2,
+                        "ROWS": 4,
+                        "COS_STRIDE_SCALE": 8,
+                    },
+                    attrs=qkv_fwd_attrs,
+                ),
+                target=target,
+                options={"num_warps": warps_fwd, "enable_fp_fusion": False},
+            )
+            cb = triton.compile(
+                ASTSource(
+                    fn=gemma4_fused_ops._qkv_rms_norm_rope_bwd_persistent_kernel,
+                    signature=qkv_bwd_sig,
+                    constexprs={
+                        "H_Q": h_q,
+                        "H_KV": h_kv,
+                        "TOTAL_H": total_h,
+                        "D": dim,
+                        "HALF": dim // 2,
+                        "K_EQ_V": k_eq_v,
+                        "NEEDS_QW": True,
+                        "NEEDS_KW": True,
+                        "BLOCK_HALF": dim // 2,
+                        "ROWS": rows_bwd,
+                        "COS_STRIDE_SCALE": 8,
+                    },
+                    attrs=qkv_bwd_attrs,
+                ),
+                target=target,
+                options={"num_warps": warps_bwd, "enable_fp_fusion": False},
+            )
+            for name, comp in ((f"qkv_rope_fwd_{tag}", cf), (f"qkv_rope_bwd_{tag}", cb)):
+                ptx = comp.asm["ptx"]
+                assert "trap" not in ptx, f"{name} sm_{arch} emitted trap;"
+                assert comp.metadata.shared <= 228000, f"{name} sm_{arch} exceeded B300 SMEM"
+                assert "ld.local" not in ptx, f"{name} sm_{arch} spilled registers (ld.local)"
+                assert "st.local" not in ptx, f"{name} sm_{arch} spilled registers (st.local)"
+                assert "rsqrt.approx" not in ptx, f"{name} sm_{arch} used rsqrt.approx"
+                assert "fma.rn.bf16" not in ptx, f"{name} sm_{arch} used fma.rn.bf16"
+                assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 loads/stores"
+                b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
+                assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
+                if "cubin" in comp.asm:
+                    assert len(comp.asm["cubin"]) > 0, f"{name} sm_{arch} produced empty cubin"
+
+        # Single-pass Gemma 4 router backward (E=128, TOP_K=8): zero spills, vectorized d_logits/d_scale stores.
+        cr = triton.compile(
+            ASTSource(
+                fn=gemma4_router._gemma4_router_gate_bwd_persistent_kernel,
+                signature={
+                    "d_weights_ptr": "*fp32",
+                    "logits_ptr": "*bf16",
+                    "scale_ptr": "*bf16",
+                    "indices_ptr": "*i64",
+                    "topk_probs_ptr": "*fp32",
+                    "topk_sum_ptr": "*fp32",
+                    "d_logits_ptr": "*bf16",
+                    "partial_d_scale_ptr": "*fp32",
+                    "n_rows": "i32",
+                    "num_ctas": "i32",
+                },
+                constexprs={"E": 128, "E_PAD": 128, "TOP_K": 8, "K_PAD": 8, "NEED_SCALE_GRAD": True},
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        r_ptx = cr.asm["ptx"]
+        assert "trap" not in r_ptx and "ld.local" not in r_ptx and "st.local" not in r_ptx
+        assert not re.findall(r"st\.global[^\s;]*\.b16", r_ptx), f"router_bwd sm_{arch} emitted scalar b16 store"
+        if "cubin" in cr.asm:
+            assert len(cr.asm["cubin"]) > 0, f"router_bwd sm_{arch} produced empty cubin"
+
+        # Global D=512 backward (P, dS) kernel: full-width interior + diagonal paths emit 128-bit v4.b32 with 0 spills.
+        cpds = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_p_ds_kernel,
+                signature={
+                    "scores_ptr": "*fp32",
+                    "dp_ptr": "*fp32",
+                    "lse_ptr": "*fp32",
+                    "delta_ptr": "*fp32",
+                    "p_ptr": "*bf16",
+                    "ds_ptr": "*bf16",
+                    "stride_sn": "i32",
+                    "stride_sm": "i32",
+                    "stride_ln": "i32",
+                    "n_rows": "i32",
+                    "kv_len": "i32",
+                    "row0": "i32",
+                    "qk_scale": "fp32",
+                    "scale": "fp32",
+                },
+                constexprs={
+                    "G": 8,
+                    "ROWS": gemma4_fused_ops._GLOBAL_BWD_ROWS,
+                    "COLS": gemma4_fused_ops._GLOBAL_BWD_BLOCK_K,
+                },
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(9)},
+            ),
+            target=target,
+            options={"num_warps": 8, "num_stages": 2},
+        )
+        pds_ptx = cpds.asm["ptx"]
+        assert "trap" not in pds_ptx and "ld.local" not in pds_ptx and "st.local" not in pds_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", pds_ptx)) >= 8, f"p_ds sm_{arch} lost 128-bit v4.b32 loads"
+        assert len(re.findall(r"st\.global[^\n]*\.v4\.b32", pds_ptx)) >= 4, (
+            f"p_ds sm_{arch} lost 128-bit v4.b32 stores"
+        )
+        if "cubin" in cpds.asm:
+            assert len(cpds.asm["cubin"]) > 0, f"p_ds sm_{arch} produced empty cubin"
+
+        # Global D=512 forward softmax kernel: full-width path emits 128-bit v4.b32 with 0 spills.
+        cfwd = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_fwd_softmax_kernel,
+                signature={
+                    "scores_ptr": "*fp32",
+                    "probs_ptr": "*bf16",
+                    "lse_ptr": "*fp32",
+                    "stride_sn": "i32",
+                    "stride_sm": "i32",
+                    "stride_pn": "i32",
+                    "stride_pm": "i32",
+                    "stride_ln": "i32",
+                    "n_rows": "i32",
+                    "kv_len": "i32",
+                    "row0": "i32",
+                    "qk_scale": "fp32",
+                },
+                constexprs={"G": 8, "ROWS": 8, "BLOCK_K": 256},
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        fwd_ptx = cfwd.asm["ptx"]
+        assert "trap" not in fwd_ptx and "ld.local" not in fwd_ptx and "st.local" not in fwd_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", fwd_ptx)) >= 8, (
+            f"global_fwd_softmax sm_{arch} lost 128-bit v4.b32 loads"
+        )
+        assert len(re.findall(r"st\.global[^\n]*\.v4\.b32", fwd_ptx)) >= 4, (
+            f"global_fwd_softmax sm_{arch} lost 128-bit v4.b32 stores"
+        )
+        if "cubin" in cfwd.asm:
+            assert len(cfwd.asm["cubin"]) > 0, f"global_fwd_softmax sm_{arch} produced empty cubin"
+
+        # Fused grad-norm sum_squares kernel: aligned full-span fast path emits 32x streaming 128-bit v4.b32 loads.
+        from halo.kernels import grad_norm  # noqa: PLC0415
+
+        cgn = triton.compile(
+            ASTSource(
+                fn=grad_norm._sum_squares_kernel,
+                signature={"base_ptr": "*bf16", "index_table": "*i64", "num_tensors": "i32", "partials_ptr": "*fp32"},
+                constexprs={"TABLE_SIZE": 64, "BLOCKS_PER_PROGRAM": 16, "BLOCK_SIZE": 2048},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (3,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        gn_ptx = cgn.asm["ptx"]
+        assert "trap" not in gn_ptx and "ld.local" not in gn_ptx and "st.local" not in gn_ptx
+        assert len(re.findall(r"ld\.global[^\n]*\.v4\.b32", gn_ptx)) >= 16, (
+            f"grad_norm sum_squares sm_{arch} lost 128-bit v4.b32 loads"
+        )
+        if "cubin" in cgn.asm:
+            assert len(cgn.asm["cubin"]) > 0, f"grad_norm sum_squares sm_{arch} produced empty cubin"
+
+        # Verify moe_permute STRIDE_SCALE=8 lowers both kernels to 128-bit v4.b32 with ZERO scalar b16 loads/stores.
+        cp = triton.compile(
+            ASTSource(
+                fn=moe_permute._gather_permute_kernel,
+                signature={
+                    "tokens_ptr": "*bf16",
+                    "token_idx_ptr": "*i64",
+                    "out_ptr": "*bf16",
+                    "n_sorted": "i32",
+                    "hidden": "i32",
+                    "tokens_stride_units": "i32",
+                },
+                constexprs={"BLOCK_H": 512, "STRIDE_SCALE": 8},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (2,): [["tt.divisibility", 16]],
+                    (4,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 2},
+        )
+        cu = triton.compile(
+            ASTSource(
+                fn=moe_permute._weighted_unpermute_bwd_kernel,
+                signature={
+                    "grad_out_ptr": "*bf16",
+                    "expert_out_ptr": "*bf16",
+                    "weight_ptr": "*fp32",
+                    "token_idx_ptr": "*i64",
+                    "grad_expert_ptr": "*bf16",
+                    "grad_weight_ptr": "*fp32",
+                    "hidden": "i32",
+                    "grad_out_stride_units": "i32",
+                    "weight_grad": "i32",
+                },
+                constexprs={"BLOCK_H": 512, "STRIDE_SCALE": 8},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (4,): [["tt.divisibility", 16]],
+                    (6,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 2},
+        )
+        for name, comp in (("moe_gather_permute_512", cp), ("moe_unpermute_bwd_512", cu)):
+            ptx = comp.asm["ptx"]
+            assert "trap" not in ptx and "ld.local" not in ptx and "st.local" not in ptx
+            assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 transactions"
+            b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
+            assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
+
+
+def test_wave2_mlp_overlap_and_qkv_rope_grad_norm_parity_at_gemma4_dims():
+    """Verify bit-exact ``grad_norm`` for ``MLP_OVERLAP_V2`` at Gemma 4 ``H=2816, I=2112`` and proportional-RoPE QKV."""
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        fused_gemma4_mlp,
+        fused_qkv_rms_norm_rope,
+        join_fused_mlp_overlap_v2,
+        start_fused_mlp_overlap_v2,
+    )
+    from halo.kernels.rotate_half_rotary import rotate_half_rotary_eager  # noqa: PLC0415
+
+    torch.manual_seed(42)
+    hidden, inter, seq = 2816, 2112, 32
+    mlp_ref = nn.Module()
+    mlp_ref.gate_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_ref.up_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_ref.down_proj = nn.Linear(inter, hidden, bias=False, dtype=torch.bfloat16)
+
+    mlp_v2 = nn.Module()
+    mlp_v2.gate_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_v2.up_proj = nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    mlp_v2.down_proj = nn.Linear(inter, hidden, bias=False, dtype=torch.bfloat16)
+    mlp_v2.load_state_dict(mlp_ref.state_dict())
+
+    h_mlp_r = torch.randn(1, seq, hidden, dtype=torch.bfloat16, requires_grad=True)
+    h_moe_r = torch.randn(seq, hidden, dtype=torch.bfloat16, requires_grad=True)
+    h_mlp_v = h_mlp_r.detach().clone().requires_grad_(True)
+    h_moe_v = h_moe_r.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(1, seq, hidden, dtype=torch.bfloat16)
+
+    out_r = fused_gemma4_mlp(mlp_ref, h_mlp_r) + (h_moe_r * 0.5).view(1, seq, hidden)
+    out_r.backward(grad_out)
+
+    mlp_raw, h_moe_g, st = start_fused_mlp_overlap_v2(mlp_v2, h_mlp_v, h_moe_v, None)
+    y_moe_v, y_mlp_v = join_fused_mlp_overlap_v2((h_moe_g * 0.5).view(1, seq, hidden), mlp_raw, st, None)
+    out_v = y_mlp_v + y_moe_v
+    out_v.backward(grad_out)
+
+    assert torch.equal(out_r, out_v)
+    assert torch.equal(h_mlp_r.grad, h_mlp_v.grad)
+    assert torch.equal(h_moe_r.grad, h_moe_v.grad)
+    for (_, pr), (_, pv) in zip(mlp_ref.named_parameters(), mlp_v2.named_parameters(), strict=True):
+        assert torch.equal(pr.grad, pv.grad)
+
+    # Global D=512 proportional RoPE (k_eq_v=True) CPU fallback parity check.
+    hq, hkv, dim = 16, 2, 512
+    qkv = torch.randn(1, 8, (hq + hkv) * dim, dtype=torch.bfloat16, requires_grad=True)
+    qw = torch.randn(dim, dtype=torch.bfloat16, requires_grad=True)
+    kw = torch.randn(dim, dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(1, 8, dim, dtype=torch.bfloat16)
+    sin = torch.randn(1, 8, dim, dtype=torch.bfloat16)
+    cos[:, :, dim // 8 : dim // 2] = 1.0
+    cos[:, :, dim // 2 + dim // 8 :] = 1.0
+    sin[:, :, dim // 8 : dim // 2] = 0.0
+    sin[:, :, dim // 2 + dim // 8 :] = 0.0
+    q_o, k_o, v_o = fused_qkv_rms_norm_rope(qkv, qw, kw, cos, sin, hq, hkv, dim, 1e-6, k_eq_v=True)
+    assert q_o.shape == (1, 8, hq, dim) and k_o.shape == (1, 8, hkv, dim) and v_o.shape == (1, 8, hkv, dim)
+    q_chk = rotate_half_rotary_eager(
+        (
+            qkv[..., : hq * dim].reshape(1, 8, hq, dim).float()
+            * torch.rsqrt(qkv[..., : hq * dim].reshape(1, 8, hq, dim).float().pow(2).mean(-1, keepdim=True) + 1e-6)
+            * qw.float()
+        ).to(torch.bfloat16),
+        cos,
+        sin,
+        unsqueeze_dim=2,
+    )
+    assert torch.equal(q_o, q_chk)
+
+
+def test_grad_norm_v4_fastpath_and_negative_offset_triton_interpret():
+    """Verify ``grad_norm._sum_squares_kernel`` aligned 128-bit fast path (incl. negative offsets and ragged tails)."""
+    import os  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    from halo.kernels import grad_norm  # noqa: PLC0415
+
+    torch.manual_seed(17)
+    # One backing buffer sliced into aligned + unaligned + negative-offset + full-span + tail-span shards.
+    block_sz, blocks_per = 64, 4
+    span = block_sz * blocks_per  # 256 elements per program
+    backing = torch.randn(4 * span + 137, dtype=torch.bfloat16)
+    # Place anchor in the middle so shard0 has a NEGATIVE byte offset relative to shards[0]!
+    anchor = backing[span : 2 * span + 17]  # offset 0, 1 full program + 17-elem tail
+    neg_aligned = backing[0:span]  # offset -256 (negative, multiple of 8, exact full span -> fast path!)
+    pos_aligned = backing[
+        2 * span + 24 : 3 * span + 24
+    ]  # offset +280 (positive, multiple of 8, full span -> fast path!)
+    pos_unaligned = backing[3 * span + 27 : 4 * span + 27]  # offset +539 (not multiple of 8 -> fallback!)
+    shards = [anchor, neg_aligned, pos_aligned, pos_unaligned]
+
+    base, size = shards[0].data_ptr(), shards[0].element_size()
+    rows = [[], [], []]
+    programs = 0
+    for sh in shards:
+        off = (sh.data_ptr() - base) // size
+        rows[0].append(programs)
+        rows[1].append(sh.numel())
+        rows[2].append(off)
+        programs += -(-sh.numel() // span)
+    assert rows[2][1] < 0 and rows[2][1] % 8 == 0
+    assert rows[2][2] > 0 and rows[2][2] % 8 == 0
+    assert rows[2][3] % 8 != 0
+
+    index = torch.tensor(rows, dtype=torch.int64)
+    partials = torch.empty(programs, dtype=torch.float32)
+    grad_norm._sum_squares_kernel[(programs,)](
+        shards[0],
+        index,
+        len(shards),
+        partials,
+        TABLE_SIZE=4,
+        BLOCKS_PER_PROGRAM=blocks_per,
+        BLOCK_SIZE=block_sz,
+    )
+    got = partials.sum()
+    ref = sum(sh.float().pow(2).sum() for sh in shards)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-4)
+
+
+def test_wave4_fast_gemma4_lm_head_ce_zero_sync_and_chunked_parity(monkeypatch):
+    """Verify ``_fast_gemma4_lm_head_ce`` matches eager CE across zero-sync, single-chunk, multi-chunk, and all-ignored."""
+    import torch.nn.functional as F  # noqa: PLC0415
+    from transformers.loss.loss_utils import ForCausalLMLoss  # noqa: PLC0415
+
+    from halo.distributed.rank_uniform_env import rank_uniform_settings  # noqa: PLC0415
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_GEMMA4_FAST_FLCE", raising=False)
+    assert gemma4_fused_ops.gemma4_fast_flce_enabled() is True
+    assert rank_uniform_settings()["HALO_GEMMA4_FAST_FLCE"] is True
+    monkeypatch.setenv("HALO_GEMMA4_FAST_FLCE", "0")
+    assert gemma4_fused_ops.gemma4_fast_flce_enabled() is False
+    assert rank_uniform_settings()["HALO_GEMMA4_FAST_FLCE"] is False
+    monkeypatch.delenv("HALO_GEMMA4_FAST_FLCE", raising=False)
+    monkeypatch.setattr(gemma4_fused_ops, "_fused_head_active_logged", True)
+
+    ce_calls: list[dict[str, object]] = []
+
+    class _MockLigerCEKernel:
+        """Exact mirror of ``liger_cross_entropy_kernel`` (including early return on ignored rows without writing loss_ptr)."""
+
+        def __getitem__(self, grid):
+            def _launch(**kw):
+                ce_calls.append({"grid": grid, "reduction": kw["reduction"], "has_grad": kw["HAS_GRADIENTS"]})
+                x = kw["X_ptr"]
+                y = kw["Y_ptr"]
+                loss_ptr = kw["loss_ptr"]
+                acc_ptr = kw["token_accuracy_ptr"]
+                ign = kw["ignore_index"]
+                softcap = kw["softcap"]
+                has_softcap = kw["HAS_SOFTCAPPING"]
+                has_grad = kw["HAS_GRADIENTS"]
+                ret_acc = kw["RETURN_TOKEN_ACCURACY"]
+                assert kw["reduction"] == "sum"
+                for i in range(x.shape[0]):
+                    yi = int(y[i].item())
+                    if yi == ign:
+                        if has_grad:
+                            x[i].zero_()
+                        if ret_acc and acc_ptr is not None:
+                            acc_ptr[i] = 0.0
+                        # Intentionally do NOT write loss_ptr[i] (mirrors real liger_cross_entropy_kernel).
+                        continue
+                    with torch.enable_grad():
+                        row = x[i].float().detach().clone().requires_grad_(True)
+                        capped = torch.tanh(row / softcap) * softcap if (has_softcap and softcap is not None) else row
+                        li = F.cross_entropy(
+                            capped.unsqueeze(0), torch.tensor([yi], dtype=torch.long), reduction="sum"
+                        )
+                        loss_ptr[i] = li.detach()
+                        if ret_acc and acc_ptr is not None:
+                            acc_ptr[i] = float(int(capped.argmax().item()) == yi)
+                        if has_grad:
+                            (gx,) = torch.autograd.grad(li, (row,))
+                            x[i].copy_(gx.to(x.dtype))
+
+            return _launch
+
+    mock_ce = _MockLigerCEKernel()
+
+    torch.manual_seed(73)
+    batch, seq, h_dim, v_size = 2, 24, 32, 96
+    h = torch.randn(batch, seq, h_dim, dtype=torch.float32)
+    w = 0.05 * torch.randn(v_size, h_dim, dtype=torch.float32)
+    labels = torch.randint(0, v_size, (batch, seq))
+    labels[:, : seq // 2] = -100
+    shift_labels = F.pad(labels, (0, 1), value=-100)[..., 1:].contiguous()
+    valid_mask = shift_labels.reshape(-1) != -100
+    num_items = int(valid_mask.sum().item())
+
+    # Reference eager Gemma 4 softcap CE with upstream scale != 1.0 (e.g. world_size=2).
+    h_ref = h.clone().requires_grad_(True)
+    w_ref = w.clone().requires_grad_(True)
+    logits_ref = torch.tanh(F.linear(h_ref, w_ref) / 30.0) * 30.0
+    loss_ref = ForCausalLMLoss(logits_ref, labels, v_size, num_items_in_batch=num_items)
+    acc_ref = (
+        (logits_ref.detach().reshape(-1, v_size)[valid_mask].argmax(dim=-1) == shift_labels.reshape(-1)[valid_mask])
+        .float()
+        .mean()
+    )
+    gh_ref, gw_ref = torch.autograd.grad(loss_ref * 2.0, (h_ref, w_ref))
+
+    # 1. Zero-sync uncompacted path (n_total = 48 <= 2048): must NOT call torch.nonzero.
+    ce_calls.clear()
+    orig_nonzero = torch.nonzero
+    nonzero_calls = 0
+
+    def _counting_nonzero(*args, **kwargs):
+        nonlocal nonzero_calls
+        nonzero_calls += 1
+        return orig_nonzero(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "nonzero", _counting_nonzero)
+    h1 = h.clone().requires_grad_(True)
+    w1 = w.clone().requires_grad_(True)
+    loss1, acc1 = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h1.reshape(-1, h_dim),
+        w1,
+        shift_labels.reshape(-1),
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=torch.tensor(num_items, dtype=torch.float32),
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh1, gw1 = torch.autograd.grad(loss1 * 2.0, (h1, w1))
+    assert nonzero_calls == 0
+    assert len(ce_calls) == 1 and ce_calls[0]["grid"] == (batch * seq,)
+    torch.testing.assert_close(loss1, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc1, acc_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gh1, gh_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw1, gw_ref, rtol=1e-5, atol=1e-5)
+
+    # 2. All-ignored uncompacted batch: zero loss, zero acc, zero grads, no NaN, zero nonzero() calls.
+    all_ign = torch.full((batch * seq,), -100, dtype=torch.long)
+    h_ign = h.clone().requires_grad_(True)
+    w_ign = w.clone().requires_grad_(True)
+    loss_ign, acc_ign = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h_ign.reshape(-1, h_dim),
+        w_ign,
+        all_ign,
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=None,
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh_ign, gw_ign = torch.autograd.grad(loss_ign, (h_ign, w_ign))
+    assert nonzero_calls == 0
+    assert float(loss_ign.detach()) == 0.0 and float(acc_ign.detach()) == 0.0
+    assert float(gh_ign.abs().max()) == 0.0 and float(gw_ign.abs().max()) == 0.0
+
+    # 3. Compacted single-chunk (num_chunks=1) & multi-chunk (num_chunks>1) paths.
+    monkeypatch.setattr(torch, "nonzero", orig_nonzero)
+    monkeypatch.setattr(gemma4_fused_ops, "_GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS", 16)
+    for chunk_tok, expected_min_chunks in ((64, 1), (8, 2)):
+        monkeypatch.setenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", str(chunk_tok))
+        ce_calls.clear()
+        hc = h.clone().requires_grad_(True)
+        wc = w.clone().requires_grad_(True)
+        lossc, accc = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+            hc.reshape(-1, h_dim),
+            wc,
+            shift_labels.reshape(-1),
+            softcap=30.0,
+            ignore_index=-100,
+            num_items_in_batch=None,
+            return_token_accuracy=True,
+            ce_kernel=mock_ce,
+        )
+        ghc, gwc = torch.autograd.grad(lossc * 2.0, (hc, wc))
+        assert len(ce_calls) >= expected_min_chunks
+        torch.testing.assert_close(lossc, loss_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(accc, acc_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ghc, gh_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(gwc, gw_ref, rtol=1e-5, atol=1e-5)
+
+    # 4. Production bfloat16 dtype (mixed fp32 grad_output.mul_ into bf16) and torch.no_grad() skip-grad path.
+    h_bf = h.to(torch.bfloat16).requires_grad_(True)
+    w_bf = w.to(torch.bfloat16).requires_grad_(True)
+    loss_bf, acc_bf = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+        h_bf.reshape(-1, h_dim),
+        w_bf,
+        shift_labels.reshape(-1),
+        softcap=30.0,
+        ignore_index=-100,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+        ce_kernel=mock_ce,
+    )
+    gh_bf, gw_bf = torch.autograd.grad(loss_bf * 2.0, (h_bf, w_bf))
+    assert gh_bf.dtype == torch.bfloat16 and gw_bf.dtype == torch.bfloat16
+    torch.testing.assert_close(loss_bf, loss_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(gh_bf.float(), gh_ref, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(gw_bf.float(), gw_ref, rtol=5e-2, atol=5e-2)
+
+    ce_calls.clear()
+    with torch.no_grad():
+        loss_ng, _ = gemma4_fused_ops._fast_gemma4_lm_head_ce(
+            h_bf.detach().reshape(-1, h_dim),
+            w_bf.detach(),
+            shift_labels.reshape(-1),
+            softcap=30.0,
+            ignore_index=-100,
+            num_items_in_batch=num_items,
+            return_token_accuracy=False,
+            ce_kernel=mock_ce,
+        )
+    assert ce_calls and all(c["has_grad"] is False for c in ce_calls)
+    torch.testing.assert_close(loss_ng, loss_bf.detach())
+
+
+def test_wave4_global_bwd_pack_unpack_triton_interpret():
+    """Verify 128-bit ``_global_attn_bwd_delta_pack_kernel`` and ``_global_attn_bwd_unpack_dq_kernel`` under interpret."""
+    import os  # noqa: PLC0415
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires TRITON_INTERPRET=1")
+    pytest.importorskip("triton")
+
+    from halo.kernels.gemma4_fused_ops import (  # noqa: PLC0415
+        _compute_global_bwd_delta_and_pack,
+        _unpack_global_bwd_dq,
+    )
+
+    torch.manual_seed(91)
+    # Test Gemma 4 D=512 (exact 128-bit stride_scale=8) with non-divisible seq=11 and transposed non-contiguous view.
+    for batch, seq, h_q, h_kv, head_dim, transpose_in in ((2, 11, 16, 2, 512, False), (1, 9, 8, 2, 64, True)):
+        group = h_q // h_kv
+        bk = batch * h_kv
+        if transpose_in:
+            do = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+            o = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+            q = torch.randn(batch, h_q, seq, head_dim, dtype=torch.bfloat16).transpose(1, 2)
+        else:
+            do = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+            o = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+            q = torch.randn(batch, seq, h_q, head_dim, dtype=torch.bfloat16)
+
+        delta, do_bk, q_bk = _compute_global_bwd_delta_and_pack(do, o, q, h_kv=h_kv, group=group)
+        delta_ref = (
+            (do.float() * o.float())
+            .sum(dim=-1)
+            .view(batch, seq, h_kv, group)
+            .permute(0, 2, 1, 3)
+            .contiguous()
+            .view(bk, seq, group)
+        )
+        do_bk_ref = (
+            do.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        q_bk_ref = (
+            q.contiguous()
+            .view(batch, seq, h_kv, group, head_dim)
+            .permute(0, 2, 1, 3, 4)
+            .contiguous()
+            .view(bk, seq, group, head_dim)
+        )
+        torch.testing.assert_close(delta, delta_ref, rtol=1e-4, atol=1e-4)
+        assert torch.equal(do_bk, do_bk_ref)
+        assert torch.equal(q_bk, q_bk_ref)
+
+        dq_bk = torch.randn(bk, seq, group, head_dim, dtype=torch.bfloat16)
+        dq = _unpack_global_bwd_dq(dq_bk, batch=batch, seq=seq, h_q=h_q, h_kv=h_kv, group=group, head_dim=head_dim)
+        dq_ref = (
+            dq_bk.view(batch, h_kv, seq, group, head_dim).permute(0, 2, 1, 3, 4).reshape(batch, seq, h_q, head_dim)
+        )
+        assert dq.is_contiguous()
+        assert torch.equal(dq, dq_ref)
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1", reason="triton.compile requires non-interpret mode")
+def test_wave4_global_bwd_pack_unpack_sm100_sm103_ptx_audit():
+    """Verify real ``ptxas-blackwell`` cubin + 128-bit ``v4.b32`` (0 spills, 0 scalar ``.b16``) on Wave 4 pack/unpack."""
+    import re  # noqa: PLC0415
+
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
+
+    for arch in (100, 103):
+        target = GPUTarget("cuda", arch, 64)
+        c_pack = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_delta_pack_kernel,
+                signature={
+                    "do_ptr": "*bf16",
+                    "o_ptr": "*bf16",
+                    "q_ptr": "*bf16",
+                    "delta_ptr": "*fp32",
+                    "do_bk_ptr": "*bf16",
+                    "q_bk_ptr": "*bf16",
+                    "do_sb_u": "i32",
+                    "do_ss_u": "i32",
+                    "do_sh_u": "i32",
+                    "o_sb_u": "i32",
+                    "o_ss_u": "i32",
+                    "o_sh_u": "i32",
+                    "q_sb_u": "i32",
+                    "q_ss_u": "i32",
+                    "q_sh_u": "i32",
+                    "n_tok": "i32",
+                    "seq_len": "i32",
+                },
+                constexprs={"H_KV": 2, "G": 8, "D": 512, "ROWS": 4, "BLOCK_D": 256, "STRIDE_SCALE": 8},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (2,): [["tt.divisibility", 16]],
+                    (3,): [["tt.divisibility", 16]],
+                    (4,): [["tt.divisibility", 16]],
+                    (5,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        c_unpack = triton.compile(
+            ASTSource(
+                fn=gemma4_fused_ops._global_attn_bwd_unpack_dq_kernel,
+                signature={
+                    "dq_bk_ptr": "*bf16",
+                    "dq_ptr": "*bf16",
+                    "n_tok": "i32",
+                    "seq_len": "i32",
+                },
+                constexprs={"H_Q": 16, "H_KV": 2, "G": 8, "D": 512, "ROWS": 4, "BLOCK_D": 256},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                },
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        for name, comp in (("global_bwd_delta_pack_512", c_pack), ("global_bwd_unpack_dq_512", c_unpack)):
+            ptx = comp.asm["ptx"]
+            cubin = comp.asm.get("cubin", b"")
+            assert len(cubin) > 0, f"{name} sm_{arch} failed to assemble cubin"
+            assert "trap" not in ptx and "ld.local" not in ptx and "st.local" not in ptx
+            assert "rsqrt.approx" not in ptx and "fma.rn.bf16" not in ptx
+            assert ".v4.b32" in ptx, f"{name} sm_{arch} failed to emit 128-bit v4.b32 transactions"
+            b16_ops = re.findall(r"(?:ld|st)\.global[^\s;]*\.b16", ptx)
+            assert not b16_ops, f"{name} sm_{arch} emitted scalar b16 global ops: {b16_ops}"
 
 
 if __name__ == "__main__":
