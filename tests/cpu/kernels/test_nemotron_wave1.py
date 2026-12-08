@@ -14,19 +14,23 @@ from transformers import NemotronHConfig, NemotronHForCausalLM
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.rank_uniform_env import rank_uniform_settings
-from halo.env import OFFLINE_GRPO_PACKED_ENV
+from halo.env import OFFLINE_GRPO_PACKED_ENV, offline_grpo_packed_enabled
 from halo.kernels import nemotron_fused_ops as fops
 from halo.kernels import nemotron_ssd as ssd
+from halo.kernels.grad_norm import fused_grad_norm_enabled
 from halo.kernels.nemotron_fused_ops import (
     EP_SHARED_OVERLAP_BWD_ENV,
     NEMOTRON_FUSED_OPS_ENV,
+    ep_shared_overlap_bwd_enabled,
     fused_relu2,
+    nemotron_fused_ops_enabled,
     supports_fused_nemotron_router,
 )
 from halo.kernels.nemotron_ssd import (
     NEMOTRON_SSD_PRECISION_ENV,
     NEMOTRON_TRITON_SSD_ENV,
     nemotron_ssd_precision,
+    nemotron_triton_ssd_enabled,
     supports_triton_ssd,
 )
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -35,7 +39,10 @@ from halo.models.families.nemotron_h_sac import (
     NEMOTRON_GC_SAFETY_GIB_ENV,
     NEMOTRON_SAC_ENV,
     current_nemotron_gc_plan_tokens,
+    nemotron_adaptive_gc_enabled,
+    nemotron_gc_safety_gib,
     nemotron_gc_token_scope,
+    nemotron_sac_enabled,
     plan_nemotron_gc_tiers,
 )
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
@@ -71,6 +78,34 @@ def test_rank_uniform_settings_register_all_wave1_knobs():
         OFFLINE_GRPO_PACKED_ENV,
     ):
         assert key in settings, f"Missing rank-uniform key: {key}"
+
+
+def test_clean_checkout_zero_env_defaults_all_wave1_on(monkeypatch):
+    """All Wave-1 optimizations default ON cleanly with zero runtime env vars set."""
+    for var in (
+        NEMOTRON_TRITON_SSD_ENV,
+        NEMOTRON_SSD_PRECISION_ENV,
+        NEMOTRON_FUSED_OPS_ENV,
+        EP_SHARED_OVERLAP_BWD_ENV,
+        NEMOTRON_ADAPTIVE_GC_ENV,
+        NEMOTRON_SAC_ENV,
+        NEMOTRON_GC_SAFETY_GIB_ENV,
+        OFFLINE_GRPO_PACKED_ENV,
+        "HALO_FUSED_GRAD_NORM",
+        "HALO_EP_SHARED_OVERLAP",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert nemotron_triton_ssd_enabled() is True
+    assert nemotron_ssd_precision() == "auto"
+    assert nemotron_fused_ops_enabled() is True
+    assert ep_shared_overlap_bwd_enabled() is True
+    assert nemotron_adaptive_gc_enabled() is True
+    assert nemotron_sac_enabled() is True
+    assert nemotron_gc_safety_gib() == 26.0
+    assert offline_grpo_packed_enabled() is True
+    assert fused_grad_norm_enabled() is True
+    assert EPNemotronHMoELayer._DEFAULT_SHARED_OVERLAP is True
 
 
 def test_nemotron_ssd_precision_rejects_invalid_value(monkeypatch):
