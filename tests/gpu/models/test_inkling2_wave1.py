@@ -143,11 +143,87 @@ def check_adaptive_gc_and_cuda_graph_parity() -> None:
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_wave1", partial_state=False)
+def check_aligned_head_parity() -> None:
+    """The aligned-row head against Liger's fused linear cross-entropy on CUDA at an unaligned vocabulary (Mini's
+    200,058, a frozen bf16 head, softcap 30): the same loss and accuracy to fp32 rounding, the input gradient to bf16
+    rounding (another GEMM kernel sums the vocabulary in another order), and the head is taken."""
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    tokens, hidden_size, vocab, mem_const = 3000, 2304, 200058, 13
+    hidden = (torch.randn(tokens, hidden_size, generator=gen, device="cuda") * 0.5).bfloat16()
+    weight = (torch.randn(vocab, hidden_size, generator=gen, device="cuda") * 0.02).bfloat16()
+    targets = torch.randint(0, vocab, (tokens,), generator=gen, device="cuda")
+    assert wave1._takes_aligned_head(hidden, weight)
+
+    def run(aligned: bool):
+        leaf = hidden.clone().requires_grad_()
+        if aligned:
+            chunk = wave1._flce_chunk_size(tokens, hidden_size, vocab, mem_const)
+            loss, accuracy = wave1._AlignedHeadCE.apply(leaf, weight, targets, -100, "mean", 30.0, tokens, chunk, True)
+        else:
+            result = liger_fused_linear_cross_entropy(
+                leaf, weight, targets, None, reduction="mean", softcap=30.0, accum_dtype=torch.float32,
+                return_token_accuracy=True, chunk_mem_const=mem_const,
+            )  # fmt: skip
+            loss, accuracy = result.loss, result.token_accuracy
+        loss.backward()
+        return loss.detach().float(), accuracy.detach().float(), leaf.grad.float()
+
+    got, want = run(True), run(False)
+    torch.testing.assert_close(got[0], want[0], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(got[1], want[1], rtol=0, atol=2.0 / tokens)
+    torch.testing.assert_close(got[2], want[2], rtol=2.0**-7, atol=2.0**-7 * want[2].abs().max().item())
+    log(f"aligned head: loss {got[0].item():.6f} vs {want[0].item():.6f}")
+
+
+def check_split_fa3_parity() -> None:
+    """A Mini-shaped full-attention call (24 heads over 8, head dim 128, extent 1024, 4,096 tokens, bf16) split at the
+    extent with FlashAttention-3 against the unsplit FlexAttention kernel: output and the gradients of query, key,
+    value, relative states and sinks agree to bf16 rounding. Skipped where FlashAttention-3 is not installed."""
+    from halo.models.attention import inkling2_relative_flex as kernel  # noqa: PLC0415
+
+    if kernel._far_kernels(torch.device("cuda"), torch.bfloat16) is None:
+        log("split FA3: flash_attn_interface not installed, skipped")
+        return
+    register_inkling2_relative_flex()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    batch, length, heads, kv_heads, dim, rank, extent = 2, 4096, 24, 8, 128, 16, 1024
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen, device="cuda") * scale).bfloat16()
+
+    q, k, v = (randn(batch, length, n, dim).transpose(1, 2) for n in (heads, kv_heads, kv_heads))
+    states, proj, sinks = (
+        randn(batch, length, heads, rank, scale=0.3),
+        randn(rank, extent, scale=0.3),
+        randn(batch, heads, length, 1),
+    )
+    grad = randn(batch, length, heads, dim)
+
+    def run(split: bool):
+        leaves = [t.detach().clone().requires_grad_() for t in (q, k, v, states, sinks)]
+        with env_pinned(kernel.SPLIT_ENV, "1" if split else "0"):
+            bias = kernel.relative_logits(leaves[3], proj)
+            out, _ = kernel.inkling2_relative_flex_attention(
+                None, *leaves[:3], None, dim**-0.5, sliding_window=None, position_bias=bias, sinks=leaves[4]
+            )
+        out.backward(grad)
+        return [out.detach().float(), *(leaf.grad.float() for leaf in leaves)]
+
+    for name, got, want in zip(("out", "dq", "dk", "dv", "dstates", "dsinks"), run(True), run(False), strict=True):
+        gap = ((got - want).abs().max() / want.abs().max().clamp(min=1e-12)).item()
+        log(f"split FA3 {name}: max diff {gap:.1e} of its peak")
+        assert gap <= 3e-2, (name, gap)
+
+
 def run(ctx) -> dict:
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     record_check(checks, "fused_head_parity", check_fused_head_parity)
     record_check(checks, "adaptive_gc_and_cuda_graph_parity", check_adaptive_gc_and_cuda_graph_parity)
+    record_check(checks, "aligned_head_parity", check_aligned_head_parity)
+    record_check(checks, "split_fa3_parity", check_split_fa3_parity)
     return {"checks": checks}
 
 

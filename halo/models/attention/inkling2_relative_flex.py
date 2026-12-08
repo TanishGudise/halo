@@ -20,7 +20,7 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_str
+from halo.env import env_flag, env_str
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +46,18 @@ _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 3
 # (``fwd_num_stages``, the forward's own launch option). On the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the
 # backward tiles took the forward and backward to 16.97 ms from 20.59 on a sliding layer (-17.6%) and to 31.24 from
 # 38.90 on a full one (-19.7%), and one stage took the forward to 5.61 ms from 5.97 (sliding) and 9.76 from 10.52
-# (full); every output and gradient came out bit for bit the same, and c71753a6 ran the tiles at all six points.
-_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32, "fwd_num_stages": 1}
+# (full); every output and gradient came out bit for bit the same, and c71753a6 ran the tiles at all six points. The
+# forward also loads through the Tensor Memory Accelerator (``fwd_USE_TMA``): on the H200 at 6cf50a36 (HF job
+# 6b188172, 4096x5) it took the forward to 5.33 ms from 5.53 (sliding) and to 9.01 from 9.69 (full), the forward and
+# backward 1.0% and 1.9% down, bit for bit the same (TMA on the backward made it 18-66% slower).
+_HOPPER_KERNEL_OPTIONS = {
+    "BLOCK_M1": 32,
+    "BLOCK_N1": 128,
+    "BLOCK_M2": 128,
+    "BLOCK_N2": 32,
+    "fwd_num_stages": 1,
+    "fwd_USE_TMA": 1,
+}
 KERNEL_OPTIONS_ENV = "HALO_INKLING2_FLEX_KERNEL_OPTIONS"
 
 
@@ -398,6 +408,13 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     keep = getattr(_keep_state, "keep", None)
+    if _split_applies(query, sliding_window, attention_mask, position_ids, extent):
+        if keep is not None and keep.recorded:
+            return keep.replay()[0], None
+        out = _split_rows(query, key, value, scaling, position_bias, sinks, position_ids, keep)
+        if keep is not None:
+            keep.record(out, out.new_zeros(()))
+        return out, None
     if keep is not None and keep.recorded:
         out, lse = keep.replay()
     else:
@@ -494,6 +511,144 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
     if len(outputs) == 1:  # one call: its own outputs, no copy
         return outputs[0][:, :, :length], normalizers[0][:, :, :length]
     return torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
+
+
+# Full-attention layers split at the relative extent: the keys within it (where the relative logits act) run the
+# compiled FlexAttention kernel under the sliding-window mask of that width, and the keys at or past it (where no
+# bias acts) run FlashAttention-3 as plain causal attention of the queries from ``extent`` on against the keys up to
+# ``length - extent``. The two halves and the sinks merge through one log-sum-exp, exactly as one softmax over all of
+# them. Each half sums in its own kernel's order, so the output agrees with the unsplit kernel to rounding.
+SPLIT_ENV = "HALO_INKLING2_SPLIT_FA3"
+_SINGLE_DOCUMENT_ATTR = "_inkling2_relative_flex_single_document"
+_FA3_HEAD_DIMS = frozenset({64, 96, 128, 192, 256})
+
+
+def split_enabled() -> bool:
+    return env_flag(SPLIT_ENV, True)
+
+
+@functools.cache
+def _fa3_kernels() -> tuple | None:
+    try:
+        from flash_attn_interface import _flash_attn_backward, _flash_attn_forward  # noqa: PLC0415
+    except ImportError:
+        return None
+    return _flash_attn_forward, _flash_attn_backward
+
+
+def _far_kernels(device: torch.device, dtype: torch.dtype) -> tuple | None:
+    """FlashAttention-3's ``(forward, backward)`` for 16-bit inputs on a CUDA ``device`` where it is installed, else
+    None."""
+    return _fa3_kernels() if device.type == "cuda" and dtype in (torch.bfloat16, torch.float16) else None
+
+
+def _single_document(position_ids: torch.Tensor | None, length: int) -> bool:
+    """Whether every row is one document from position 0: the far half has no document mask. Read once per
+    forward's ``position_ids`` (one host read), and never while a CUDA graph captures."""
+    if position_ids is None:
+        return True
+    cached = getattr(position_ids, _SINGLE_DOCUMENT_ATTR, None)
+    if cached is None:
+        if position_ids.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        expected = torch.arange(length, device=position_ids.device)
+        cached = bool((position_ids == expected).all())
+        setattr(position_ids, _SINGLE_DOCUMENT_ATTR, cached)
+    return cached
+
+
+def _split_applies(query, sliding_window, attention_mask, position_ids, extent) -> bool:
+    length = query.shape[2]
+    return (
+        split_enabled()
+        and sliding_window is None
+        and attention_mask is None
+        and length > 2 * extent
+        and query.shape[-1] in _FA3_HEAD_DIMS
+        and _far_kernels(query.device, query.dtype) is not None
+        and _single_document(position_ids, length)
+    )
+
+
+def _split_rows(query, key, value, scaling, position_bias, sinks, position_ids, keep) -> torch.Tensor:
+    """A full-attention call split at the relative extent: ``[batch, q_len, heads, head_dim]``, the sinks applied."""
+    extent = position_bias.shape[-1]
+    if position_ids is None:
+        position_ids = torch.arange(query.shape[2], device=query.device).unsqueeze(0)
+    near_out, near_lse = _flex_rows(query, key, value, None, scaling, extent, position_bias, position_ids, keep)
+    records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias, sinks))
+    kept = (
+        _keep_saved_tensors(position_bias, keep, query.shape[-1])
+        if keep is not None and records_grad
+        else contextlib.nullcontext()
+    )
+    with kept:
+        return _SplitMerge.apply(near_out, near_lse, query, key, value, sinks, scaling, extent)
+
+
+class _SplitMerge(torch.autograd.Function):
+    """The near half's ``(out, lse)`` (``[batch, heads, q_len, ...]``), FlashAttention-3 over the far keys, and the
+    sinks, merged through one log-sum-exp into ``[batch, q_len, heads, head_dim]``. The backward hands FlashAttention-3
+    the merged output and log-sum-exp, which is the far keys' exact gradient (the softmax over all keys factors through
+    them), and the near half the gradients of its output and log-sum-exp, which FlexAttention's backward takes."""
+
+    @staticmethod
+    def forward(ctx, near_out, near_lse, query, key, value, sinks, scale, extent):
+        forward, _ = _far_kernels(query.device, query.dtype)
+        length = query.shape[2]
+        # [batch, seq, heads, head_dim] views, as FlashAttention-3 reads them.
+        far_q = query.transpose(1, 2)[:, extent:]
+        far_k = key.transpose(1, 2)[:, : length - extent]
+        far_v = value.transpose(1, 2)[:, : length - extent]
+        far_out, far_lse, *_ = forward(far_q, far_k, far_v, softmax_scale=scale, causal=True)
+        sink = sinks.squeeze(-1).float()
+        lse = torch.logaddexp(near_lse.float(), sink)
+        lse[..., extent:] = torch.logaddexp(lse[..., extent:], far_lse)
+        merged = near_out.float() * torch.exp(near_lse - lse).unsqueeze(-1)
+        merged = merged.transpose(1, 2).contiguous()
+        far_weight = torch.exp(far_lse - lse[..., extent:]).transpose(1, 2).unsqueeze(-1)
+        merged[:, extent:] += far_out.float() * far_weight
+        out = merged.to(near_out.dtype)
+        ctx.save_for_backward(near_out, near_lse, query, key, value, sinks, out, lse)
+        ctx.scale, ctx.extent = scale, extent
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        near_out, near_lse, query, key, value, sinks, out, lse = ctx.saved_tensors
+        _, backward = _far_kernels(query.device, query.dtype)
+        extent, length = ctx.extent, query.shape[2]
+        grad = grad.contiguous()
+        grad_f = grad.float().transpose(1, 2)  # [batch, heads, seq, head_dim]
+        dot = (grad_f * out.float().transpose(1, 2)).sum(-1)
+        near_weight = torch.exp(near_lse - lse)
+        grad_near_out = (grad_f * near_weight.unsqueeze(-1)).to(near_out.dtype)
+        grad_near_lse = near_weight * ((grad_f * near_out.float()).sum(-1) - dot)
+        grad_sinks = (-torch.exp(sinks.squeeze(-1).float() - lse) * dot).unsqueeze(-1).to(sinks.dtype)
+        far_q = query.transpose(1, 2)[:, extent:]
+        far_k = key.transpose(1, 2)[:, : length - extent]
+        far_v = value.transpose(1, 2)[:, : length - extent]
+        far_dq, far_dk, far_dv = (torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (far_q, far_k, far_v))
+        backward(
+            grad[:, extent:], far_q, far_k, far_v, out[:, extent:], lse[..., extent:].contiguous(),
+            dq=far_dq, dk=far_dk, dv=far_dv, softmax_scale=ctx.scale, is_causal=True,
+        )  # fmt: skip
+        grad_query = torch.zeros(query.transpose(1, 2).shape, dtype=query.dtype, device=query.device)
+        grad_query[:, extent:] = far_dq
+        grad_key = torch.zeros(key.transpose(1, 2).shape, dtype=key.dtype, device=key.device)
+        grad_key[:, : length - extent] = far_dk
+        grad_value = torch.zeros(value.transpose(1, 2).shape, dtype=value.dtype, device=value.device)
+        grad_value[:, : length - extent] = far_dv
+        return (
+            grad_near_out,
+            grad_near_lse,
+            grad_query.transpose(1, 2),
+            grad_key.transpose(1, 2),
+            grad_value.transpose(1, 2),
+            grad_sinks,
+            None,
+            None,
+        )
 
 
 def register_inkling2_relative_flex() -> str:

@@ -114,6 +114,98 @@ def flce_chunk_tokens() -> int:
     return env_positive_int("HALO_INKLING2_FLCE_CHUNK_TOKENS", _DEFAULT_FLCE_CHUNK_TOKENS)
 
 
+def aligned_head_enabled() -> bool:
+    return env_flag("HALO_INKLING2_ALIGNED_HEAD", True)
+
+
+# The logits chunk's row stride, in elements: Mini's vocabulary of 200,058 is not a multiple of 8, so a contiguous
+# [chunk, 200058] bf16 buffer leaves cuBLAS 4-byte aligned rows and it falls back to sm80 ``align2`` kernels (about
+# 275 TFLOPS on the H200, 103 ms a step at 4096x5 for the head's forward and input-gradient GEMMs). Rows padded to 64
+# elements give the GEMMs 128-byte aligned rows; the padding columns are never written or read.
+_LOGITS_ROW_ALIGN = 64
+# Liger's CE kernel's widest block over the vocabulary.
+_CE_MAX_BLOCK = 65536 // 2
+
+
+def _flce_chunk_size(n_tokens: int, hidden_size: int, vocab_size: int, chunk_mem_const: int) -> int:
+    """The chunk ``liger_fused_linear_cross_entropy`` takes for ``chunk_mem_const``, so the aligned head keeps its
+    transient logits."""
+    inc_factor = -(-vocab_size // (chunk_mem_const * hidden_size))
+    per_chunk = -(-n_tokens // inc_factor)
+    return min(1 << max(0, per_chunk - 1).bit_length(), n_tokens)
+
+
+class _AlignedHeadCE(torch.autograd.Function):
+    """Liger's fused linear cross-entropy for a frozen head (``liger_fused_linear_cross_entropy`` with no weight
+    gradient, hard labels, no z-loss or label smoothing), its logits chunk in a buffer whose rows are padded to
+    :data:`_LOGITS_ROW_ALIGN` elements so both GEMMs read and write aligned rows. Each chunk's logits, the CE kernel
+    (Liger's own, reading them through their row stride and writing their gradient in place) and the input gradient
+    are those Liger computes; the loss sums the same per-token terms. The target count comes from the caller, so no
+    host read happens here."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight, targets, ignore_index, reduction, softcap, n_valid, chunk_size, want_accuracy):
+        from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel  # noqa: PLC0415
+
+        tokens = hidden.shape[0]
+        vocab = weight.shape[0]
+        row = -(-vocab // _LOGITS_ROW_ALIGN) * _LOGITS_ROW_ALIGN
+        grad_input = torch.empty_like(hidden) if ctx.needs_input_grad[0] else None
+        losses = torch.zeros(tokens, dtype=torch.float32, device=hidden.device)
+        accuracy = torch.zeros(tokens, dtype=torch.float32, device=hidden.device) if want_accuracy else None
+        buffer = torch.empty((min(chunk_size, tokens), row), dtype=hidden.dtype, device=hidden.device)
+        block = min(_CE_MAX_BLOCK, 1 << (vocab - 1).bit_length())
+        for start in range(0, tokens, chunk_size):
+            end = min(start + chunk_size, tokens)
+            logits = buffer[: end - start, :vocab]
+            torch.mm(hidden[start:end], weight.t(), out=logits)
+            liger_cross_entropy_kernel[(end - start,)](
+                X_ptr=logits,
+                X_stride=logits.stride(-2),
+                Y_ptr=targets[start:end],
+                Y_stride=1,
+                weight_ptr=None,
+                loss_ptr=losses[start:end],
+                z_loss_ptr=None,
+                loss_stride=1,
+                token_accuracy_ptr=accuracy[start:end] if accuracy is not None else None,
+                token_accuracy_stride=1 if accuracy is not None else 0,
+                predicted_tokens_ptr=None,
+                predicted_tokens_stride=0,
+                n_cols=vocab,
+                n_non_ignore=n_valid,
+                sum_non_ignore_weight=n_valid,
+                weight_sum=0.0,
+                ignore_index=ignore_index,
+                lse_square_scale=0.0,
+                label_smoothing=0.0,
+                reduction=reduction,
+                softcap=softcap,
+                RETURN_Z_LOSS=False,
+                RETURN_TOKEN_ACCURACY=accuracy is not None,
+                RETURN_PREDICTED_TOKENS=False,
+                HAS_WEIGHT=False,
+                HAS_SOFTCAPPING=softcap is not None,
+                HAS_GRADIENTS=grad_input is not None,
+                BLOCK_SIZE=block,
+                num_warps=32,
+            )
+            if grad_input is not None:
+                torch.mm(logits, weight, out=grad_input[start:end])
+        ctx.save_for_backward(grad_input)
+        loss = losses.sum()
+        token_accuracy = accuracy.sum() / n_valid if accuracy is not None else losses.new_zeros(())
+        ctx.mark_non_differentiable(token_accuracy)
+        return loss, token_accuracy
+
+    @staticmethod
+    def backward(ctx, grad_loss, _grad_accuracy):
+        (grad_input,) = ctx.saved_tensors
+        if grad_input is not None:
+            grad_input = grad_input * grad_loss
+        return grad_input, None, None, None, None, None, None, None, None
+
+
 def adaptive_gc_enabled() -> bool:
     return env_flag("HALO_INKLING2_ADAPTIVE_GC", True)
 
@@ -242,6 +334,18 @@ def _can_use_fused_inkling2_head(
     return softcap_ok
 
 
+def _takes_aligned_head(hidden: torch.Tensor, weight: torch.Tensor) -> bool:
+    """A frozen 16-bit head on CUDA whose vocabulary leaves its logits rows unaligned takes :class:`_AlignedHeadCE`."""
+    return (
+        aligned_head_enabled()
+        and hidden.is_cuda
+        and not weight.requires_grad
+        and hidden.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == hidden.dtype
+        and weight.shape[0] % 8 != 0
+    )
+
+
 def fused_inkling2_lm_head_ce(
     hidden_states: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -316,20 +420,34 @@ def fused_inkling2_lm_head_ce(
             shift_targets.numel(),
         )
 
-    result = liger_fused_linear_cross_entropy(
-        compact_hidden,
-        weight,
-        compact_targets,
-        None,
-        ignore_index=ignore_index,
-        reduction=reduction,
-        softcap=softcap,
-        accum_dtype=torch.float32,
-        return_token_accuracy=return_token_accuracy,
-        chunk_mem_const=chunk_mem_const,
-    )
-    loss = result.loss
-    token_accuracy = result.token_accuracy if return_token_accuracy else None
+    if _takes_aligned_head(compact_hidden, weight):
+        loss, token_accuracy = _AlignedHeadCE.apply(
+            compact_hidden,
+            weight,
+            compact_targets,
+            ignore_index,
+            reduction,
+            softcap,
+            n_valid,
+            _flce_chunk_size(n_valid, hidden_size, weight.shape[0], chunk_mem_const),
+            return_token_accuracy,
+        )
+        token_accuracy = token_accuracy if return_token_accuracy else None
+    else:
+        result = liger_fused_linear_cross_entropy(
+            compact_hidden,
+            weight,
+            compact_targets,
+            None,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            softcap=softcap,
+            accum_dtype=torch.float32,
+            return_token_accuracy=return_token_accuracy,
+            chunk_mem_const=chunk_mem_const,
+        )
+        loss = result.loss
+        token_accuracy = result.token_accuracy if return_token_accuracy else None
     if num_items_in_batch is not None:
         if isinstance(num_items_in_batch, torch.Tensor):
             denom = num_items_in_batch.to(device=loss.device, dtype=loss.dtype)

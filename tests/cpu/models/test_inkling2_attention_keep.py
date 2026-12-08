@@ -52,12 +52,14 @@ def test_relative_logits_are_the_transposed_product_laid_out_heads_first():
 
 
 @contextlib.contextmanager
-def _flex_on_cpu(calls: list):
-    compiled = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
+def _flex_on_cpu(calls: list, *, compiled: bool = True):
+    """FlexAttention on CPU, compiled on Dynamo's eager backend or, with ``compiled=False``, uncompiled: the compiled
+    one on CPU drops the gradient of a tensor its score_mod captures (the relative logits)."""
+    kernel_fn = torch.compile(flex_attention, dynamic=True, backend="aot_eager") if compiled else flex_attention
 
     def traced(query, key, value, **kwargs):
         calls.append(query.shape[2])
-        return compiled(query, key, value, **kwargs)
+        return kernel_fn(query, key, value, **kwargs)
 
     with (
         mock.patch.object(flex_attention_module, "_validate_device", no_device_check),
@@ -112,11 +114,11 @@ def _plan(model: torch.nn.Module, *, selective: bool, keep_attention: bool, keep
         stack.pop()
 
 
-def _run(model, input_ids, *, mode: str):
+def _run(model, input_ids, *, mode: str, compiled: bool = True):
     """``(loss, grads, kernel calls in the forward, kernel calls in the backward)``."""
     model.zero_grad(set_to_none=True)
     calls: list = []
-    with _flex_on_cpu(calls):
+    with _flex_on_cpu(calls, compiled=compiled):
         if mode == "none":
             model.gradient_checkpointing_disable()
             loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
