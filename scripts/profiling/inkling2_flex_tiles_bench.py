@@ -5,8 +5,9 @@ attention shapes under candidate tile and launch options, against the options th
 
     python scripts/profiling/inkling2_flex_tiles_bench.py [--batch 5] [--seq 4096] [--window 1024]
 
-Prints, per option set, the forward and forward+backward time of one sliding-window call and of one full-attention
-call, and the largest difference from the shipped options in the output and the three input gradients (a tile changes
+Prints, per option set (each on top of the shipped ones, ``fwd_``/``bwd_`` prefixing one direction's launch options),
+the forward and forward+backward time of one sliding-window call and of one full-attention call, and the largest
+difference from the shipped options in the output and the three input gradients (a tile changes
 only the order of the kernel's fp32 sums). A set that does not fit the GPU's shared memory prints its error. Run the
 winner in a launch with ``HALO_INKLING2_FLEX_KERNEL_OPTIONS`` before changing the default.
 """
@@ -21,16 +22,27 @@ import torch
 from halo.models.attention import inkling2_relative_flex as kernel
 
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 24, 8, 128, 1024
+# Each set is relative to the shipped options; ``fwd_``/``bwd_`` prefix a launch option to one direction's kernels.
 CANDIDATES = (
     "",  # the shipped options
-    "BLOCK_M1=64,BLOCK_N1=64,BLOCK_M2=64,BLOCK_N2=64",
-    "BLOCK_M1=32,BLOCK_N1=128,BLOCK_M2=128,BLOCK_N2=32",
-    "BLOCK_M1=64,BLOCK_N1=128,BLOCK_M2=128,BLOCK_N2=64,num_stages=1",
-    "BLOCK_M1=32,BLOCK_N1=64,BLOCK_M2=64,BLOCK_N2=32,num_warps=8",
-    "BLOCK_M1=64,BLOCK_N1=64,BLOCK_M2=64,BLOCK_N2=64,num_warps=8",
-    "BLOCK_M=128,BLOCK_N=64",
-    "BLOCK_M=128,BLOCK_N=128,num_stages=2",
+    "fwd_num_stages=2",
+    "fwd_num_stages=3",
+    "fwd_num_warps=4",
+    "fwd_num_warps=8,fwd_num_stages=2",
+    "bwd_num_stages=1",
+    "bwd_num_stages=2",
+    "bwd_num_stages=3",
+    "bwd_num_warps=4",
+    "bwd_num_warps=8",
+    "USE_TMA=1",
+    "fwd_USE_TMA=1",
+    "bwd_USE_TMA=1",
+    "BLOCK_M1=64,BLOCK_N1=128",
+    "BLOCK_M2=128,BLOCK_N2=64",
+    "BLOCK_M=64",
 )
+# Every set compiles a graph of its own; past Dynamo's default of 8 the kernel falls back to the unfused one.
+_RECOMPILE_LIMIT = 4 * len(CANDIDATES) + 8
 
 
 def _inputs(batch: int, seq: int, seed: int = 0):
@@ -39,10 +51,13 @@ def _inputs(batch: int, seq: int, seed: int = 0):
     def randn(*shape, scale=1.0):
         return (torch.randn(*shape, generator=gen, device="cuda") * scale).to(torch.bfloat16).requires_grad_()
 
+    def heads_by_seq(heads):  # laid out as the layers hand them over: [batch, seq, heads, dim] storage
+        return randn(batch, seq, heads, HEAD_DIM).detach().transpose(1, 2).requires_grad_()
+
     return (
-        randn(batch, HEADS, seq, HEAD_DIM),
-        randn(batch, KV_HEADS, seq, HEAD_DIM),
-        randn(batch, KV_HEADS, seq, HEAD_DIM),
+        heads_by_seq(HEADS),
+        heads_by_seq(KV_HEADS),
+        heads_by_seq(KV_HEADS),
         randn(batch, HEADS, seq, EXTENT, scale=0.1),
         randn(batch, HEADS, seq, 1),
     )
@@ -90,6 +105,9 @@ def main() -> None:
     parser.add_argument("--seq", type=int, default=4096)
     parser.add_argument("--window", type=int, default=1024)
     args = parser.parse_args()
+    for name in ("recompile_limit", "accumulated_recompile_limit"):
+        if hasattr(torch._dynamo.config, name):
+            setattr(torch._dynamo.config, name, max(getattr(torch._dynamo.config, name), _RECOMPILE_LIMIT))
     kernel.register_inkling2_relative_flex()
     inputs = _inputs(args.batch, args.seq)
     grad = torch.randn(args.batch, args.seq, HEADS, HEAD_DIM, device="cuda").to(torch.bfloat16)

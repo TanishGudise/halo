@@ -225,16 +225,22 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
     return tuple(schedule)
 
 
-# One H200 at c014dd7a (HF job 6b165670): the card's total, what the plan saw allocated, and each launch's peak.
+# One H200: the card's total and what the plan saw allocated.
 _H200_TOTAL = int(139.8 * _GIB)
 _H200_PLAN_ALLOC = int(49.3 * _GIB)
-_H200_PEAK_ALL_SKIPPED = {1024: 67.7, 2048: 85.3}  # skip_gc=48/48, graphed: passed
-_H200_OOM_PLANS = {20480: 16, 16384: 21}  # 4096x5 and 1024x16: out of memory in step 1's forward
-# The same points at 55976fef (HF job 6b1668a6), which ran: uncheckpointed calls on step 1, and the run's peak
-# allocated GiB.
-_H200_PARTIAL_PEAKS = {20480: (4, 115.2), 16384: (6, 113.6)}
-# 569d909b (HF job 6b17185c), every call checkpointed or selective: (selective calls, peak allocated GiB).
-_H200_SELECTIVE_PEAKS = {20480: (10, 97.9), 16384: (19, 95.6)}
+# c014dd7a (HF job 6b165670): 4096x5 and 1024x16 ran out of memory in step 1's forward with these calls uncheckpointed.
+_H200_OOM_PLANS = {20480: 16, 16384: 21}
+# c71753a6 (HF job 6b17a656), each point's final plan and peak allocated GiB: (uncheckpointed, selective, attention
+# kept on checkpointed calls, peak), kept attention measured at 16.9 KiB a token a call.
+_C71753A6_PEAKS = {
+    (1, 1024): (48, 0, 0, 66.6),
+    (1, 2048): (48, 0, 0, 83.0),
+    (1, 4096): (47, 1, 1, 115.2),
+    (5, 4096): (0, 12, 48, 113.4),
+    (16, 1024): (0, 27, 48, 114.4),
+    (2, 8192): (0, 27, 48, 114.4),
+}
+_C71753A6_KEPT_GIB_PER_1K_TOK = 16.9 * 1024 * 1024 / _GIB * 1.15
 
 
 def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
@@ -243,26 +249,17 @@ def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
     )
 
 
-def test_gc_memory_model_matches_h200_gate():
-    """The memory model covers both measured peaks by at most 5 GiB and puts both plans that ran out of memory past the
-    card."""
-    for n_tokens, measured in _H200_PEAK_ALL_SKIPPED.items():
-        predicted = _predicted_peak_gib(n_tokens, 48)
-        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted, measured)
+def test_gc_memory_model_matches_the_c71753a6_gate():
+    """The memory model covers every point's measured peak at its plan by at most 5 GiB, and puts both plans that ran
+    out of memory past the card."""
+    for (batch, seq), (skipped, selective, kept, measured) in _C71753A6_PEAKS.items():
+        n_tokens = batch * seq
+        predicted = _predicted_peak_gib(n_tokens, skipped) + n_tokens / 1024 * (
+            selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + kept * _C71753A6_KEPT_GIB_PER_1K_TOK
+        )
+        assert measured <= predicted <= measured + 5.0, (batch, seq, predicted, measured)
     for n_tokens, skipped in _H200_OOM_PLANS.items():
         assert _predicted_peak_gib(n_tokens, skipped) > _H200_TOTAL / _GIB, n_tokens
-
-
-def test_gc_memory_model_covers_h200_partial_gc_peaks():
-    """The model covers every partially checkpointed peak the H200 gates measured, by at most 5 GiB."""
-    for n_tokens, (skipped, measured) in _H200_PARTIAL_PEAKS.items():
-        predicted = _predicted_peak_gib(n_tokens, skipped)
-        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted)
-    for n_tokens, (selective, measured) in _H200_SELECTIVE_PEAKS.items():
-        predicted = _predicted_peak_gib(n_tokens, 0) + (
-            selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL * n_tokens / 1024
-        )
-        assert measured <= predicted <= measured + 5.0, (n_tokens, predicted)
 
 
 def test_plan_reads_allocated_memory_once_per_geometry(monkeypatch):
@@ -283,7 +280,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 47, 8192: 21, 16384: 7, 20480: 5, 32768: 1}
+    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 25, 16384: 10, 20480: 6, 32768: 2}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens

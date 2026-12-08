@@ -256,6 +256,47 @@ def test_hopper_takes_the_bit_exact_wider_tiles_by_default(monkeypatch, capabili
     assert kernel.kernel_options(torch.bfloat16, cuda) == {**expected, "BLOCK_N1": 64}
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flex_reads_the_layers_layout_in_place_and_matches_contiguous_inputs(dtype):
+    """Query, key and value as the layers hand them over, ``[batch, seq, heads, dim]`` storage transposed, reach the
+    kernel without a copy; inputs laid out otherwise are copied into that layout. Output and input gradients equal
+    those of contiguous inputs bit for bit."""
+    gen = torch.Generator().manual_seed(5)
+    batch, length, heads, kv_heads, head_dim, extent = 2, 160, 4, 2, 16, 24
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=gen).to(dtype)
+
+    base = [randn(batch, length, n, head_dim) for n in (heads, kv_heads, kv_heads)]
+    bias, sinks = randn(batch, heads, length, extent), randn(batch, heads, length, 1)
+    grad = randn(batch, length, heads, head_dim)
+    view = base[0].transpose(1, 2)
+    assert kernel._heads_by_seq(view) is view
+    copied = kernel._heads_by_seq(view.contiguous())
+    assert torch.equal(copied, view) and copied.transpose(1, 2).is_contiguous()
+    received: list = []
+
+    def run(layout):
+        leaves = [t.clone().requires_grad_() for t in base]
+        qkv = [layout(t.transpose(1, 2)) for t in leaves]
+        calls: list = []
+        with _flex_on_cpu(calls), mock.patch.object(kernel, "_compiled_flex", wraps=kernel._compiled_flex) as flex:
+            out, _ = kernel.inkling2_relative_flex_attention(
+                None, *qkv, None, head_dim**-0.5, sliding_window=64, position_bias=bias, sinks=sinks
+            )
+            received.append(
+                flex.call_args.args[0].untyped_storage().data_ptr() == leaves[0].untyped_storage().data_ptr()
+            )
+        out.backward(grad)
+        return [out.detach(), *(leaf.grad for leaf in leaves)]
+
+    strided = run(lambda t: t)
+    contiguous = run(lambda t: t.contiguous())
+    assert received == [True, False]
+    for got, want in zip(strided, contiguous, strict=True):
+        assert torch.equal(got, want)
+
+
 def _live_bytes_after(fn, trace_path) -> int:
     """Bytes the CPU allocator holds after ``fn`` beyond what it held before: everything still alive, whoever holds
     it (an autograd node's saved tensor, a hook's closure, a Python reference)."""
@@ -341,31 +382,12 @@ _FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
 _WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
 _REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
 _H200_PLANS = {
-    _FIRST: {
-        1024: (48, 0, 0),
-        2048: (48, 0, 0),
-        4096: (47, 1, 1),
-        8192: (0, 18, 48),
-        16384: (0, 0, 20),
-        20480: (0, 0, 13),
-    },
-    _WHOLE: {
-        1024: (48, 0, 0),
-        2048: (48, 0, 0),
-        4096: (47, 1, 1),
-        8192: (3, 45, 45),
-        16384: (0, 0, 33),
-        20480: (0, 0, 21),
-    },
+    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (0, 40, 48), 16384: (0, 0, 26), 20480: (0, 0, 18)},
+    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (9, 39, 39), 16384: (0, 0, 44), 20480: (0, 0, 30)},
     _REBUILT: {
-        1024: (48, 0, 0),
-        2048: (48, 0, 0),
-        4096: (47, 1, 1),
-        8192: (12, 36, 36),
-        16384: (0, 27, 48),
-        20480: (0, 11, 48),
+        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (18, 30, 30), 16384: (0, 38, 48), 20480: (0, 21, 48)
     },
-}
+}  # fmt: skip
 # bd493915's failures (HF job 6b175f36): (selective, kept) and the GiB the card held when it ran out, at least what the
 # step needed. Kept attention cost at least (held - the rest) / (kept * k) GiB per 1k tokens.
 _BD493915_OOMS = {20480: (10, 48, 139.6), 16384: (27, 48, 139.7)}
@@ -382,11 +404,10 @@ def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, kept: int, 
 
 @pytest.mark.parametrize("keep_price", sorted(_H200_PLANS))
 @pytest.mark.parametrize("n_tokens", [1024, 2048, 4096, 8192, 16384, 20480])
-def test_gc_plan_h200_points_stay_under_124_gib(n_tokens, keep_price):
+def test_gc_plan_h200_points_stay_under_130_gib(n_tokens, keep_price):
     """Every point, 4096x5, the 16k-token points (1024x16, 2048x8, 8192x2, 16384x1) and 8192x1 among them, plans under
-    124 GiB predicted at each price, and under 120 when it checkpoints every call (the kept-attention reserve), keeps
-    every checkpointed call's attention or as many as fit, full-attention calls first, and keeps 4096x1 at least as
-    uncheckpointed as bd493915's 44 calls (117.5 GiB)."""
+    130 GiB predicted at each price (the model predicted c71753a6's peaks 1-5 GiB high), keeps every checkpointed call's
+    attention or as many as fit, full-attention calls first, and runs 4096x1 with every call uncheckpointed."""
     schedule = _mini_48_call_schedule()
     safety = wave1._DEFAULT_GC_SAFETY_GIB
     skip, selective, kept = wave1._select_gc_plan(
@@ -395,15 +416,12 @@ def test_gc_plan_h200_points_stay_under_124_gib(n_tokens, keep_price):
     assert (len(skip), len(selective), len(kept)) == _H200_PLANS[keep_price][n_tokens]
     assert not skip & selective and not skip & kept
     peak = _predicted_peak_gib(n_tokens, len(skip), len(selective), len(kept), keep_price)
-    reserve = wave1._KEEP_ATTENTION_RESERVE_GIB * (48 - len(skip)) / 48
-    assert peak <= _H200_TOTAL / _GIB - safety - reserve < 124.0, peak
-    if not skip:
-        assert peak <= 120.0, peak
+    assert peak <= _H200_TOTAL / _GIB - safety < 130.0, peak
     full = {i for i, is_full in enumerate(schedule) if is_full}
     if 0 < len(kept) < 48 - len(skip):
         assert full <= kept or kept <= full
-    if n_tokens == 4096:
-        assert len(skip) >= 44
+    if n_tokens <= 4096:
+        assert len(skip) == 48
 
 
 def test_the_first_price_covers_bd493915s_failures():
@@ -439,7 +457,7 @@ _A605EE19_OOMS = {20480: (16, 48), 16384: (33, 48)}
 
 def test_the_pinned_logits_account_for_a605ee19s_failures():
     """Priced at what its hooks counted, each failed step fit the card; with the 48 KiB of logits each kept call
-    pinned on top, it needed more than the card's 139.8 GiB. Without the pin, the step it now plans is under 120."""
+    pinned on top, it needed more than the card's 139.8 GiB. Without the pin, the step it now plans keeps the safety."""
     counted = 16.2 * 1024 * 1024 / _GIB
     pinned = counted + 48 * 1024 * 1024 / _GIB
     for n_tokens, (selective, kept) in _A605EE19_OOMS.items():
@@ -453,7 +471,8 @@ def test_the_pinned_logits_account_for_a605ee19s_failures():
             keep_gib_per_1k_tok_per_call=counted * 1.15,
         )
         assert not skip and len(now_kept) == 48
-        assert _predicted_peak_gib(n_tokens, 0, len(now_selective), 48, counted * 1.15) <= 120.0
+        peak = _predicted_peak_gib(n_tokens, 0, len(now_selective), 48, counted * 1.15)
+        assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
 
 
 def test_kept_attention_is_priced_by_what_the_allocator_still_holds_when_more(monkeypatch):

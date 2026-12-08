@@ -42,11 +42,12 @@ _ATTENTION_CLASSES = (
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
 # Hopper's (SM 9.0, the H200): the dK/dV kernel's key tile and the dQ kernel's query tile doubled to 128, each kernel's
-# reduction tile (BLOCK_M1 over queries, BLOCK_N2 over keys) left at 32, so every gradient sums in the same order and
-# comes out bit for bit the same. On the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the forward and backward took
-# 16.97 ms where the shipped tiles took 20.59 on a sliding layer (-17.6%) and 31.24 for 38.90 on a full one (-19.7%),
-# every output and gradient equal.
-_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32}
+# reduction tile (BLOCK_M1 over queries, BLOCK_N2 over keys) left at 32, and the forward kernel unpipelined
+# (``fwd_num_stages``, the forward's own launch option). On the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the
+# backward tiles took the forward and backward to 16.97 ms from 20.59 on a sliding layer (-17.6%) and to 31.24 from
+# 38.90 on a full one (-19.7%), and one stage took the forward to 5.61 ms from 5.97 (sliding) and 9.76 from 10.52
+# (full); every output and gradient came out bit for bit the same, and c71753a6 ran the tiles at all six points.
+_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32, "fwd_num_stages": 1}
 KERNEL_OPTIONS_ENV = "HALO_INKLING2_FLEX_KERNEL_OPTIONS"
 
 
@@ -433,6 +434,14 @@ class _SinkScaledTransposed(torch.autograd.Function):
         return d_out, d_share
 
 
+def _heads_by_seq(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` ``[batch, heads, seq, head_dim]`` as a view of ``[batch, seq, heads, head_dim]`` storage, the layout
+    Inkling 2's layers hand over (``norm(...).transpose(1, 2)``): copied only when it comes in another one."""
+    if tensor.transpose(1, 2).is_contiguous():
+        return tensor
+    return tensor.transpose(1, 2).contiguous().transpose(1, 2)
+
+
 def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, position_bias, position_ids, keep):
     """The kernel's ``(out, lse)`` ``[batch, heads, q_len, ...]`` over the batch's rows, one call when they share a
     mask. Under a recording ``keep``, what the kernel saves is kept (see :class:`AttentionKeep`)."""
@@ -443,11 +452,16 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
     rows = [slice(None)] if shared_mask else [slice(row, row + 1) for row in range(batch)]
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
-        query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
+        # Padded along the sequence of [batch, seq, heads, dim] storage, the layout every call reads.
+        query, key, value = (
+            torch.nn.functional.pad(t.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(1, 2)
+            for t in (query, key, value)
+        )
         position_bias = torch.nn.functional.pad(position_bias, (0, 0, 0, padding))
     else:
-        # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
-        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+        # The compiled graph guards on strides: every call reads the layout the layers hand over, so the kernel takes
+        # their transposed views as they are, with no copy (about 10 KiB a token a call at Mini's dims).
+        query, key, value = (_heads_by_seq(t) for t in (query, key, value))
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if keep is not None:
         keep.tokens += batch * length
@@ -529,9 +543,10 @@ def warm_inkling2_relative_flex_kernels(
 
             out, _ = inkling2_relative_flex_attention(
                 None,
-                zeros(batch, call.heads, seq, call.head_dim),
-                zeros(batch, call.kv_heads, seq, call.head_dim),
-                zeros(batch, call.kv_heads, seq, call.head_dim),
+                # Laid out as the layers hand them over: the compiled graph guards on the strides.
+                zeros(batch, seq, call.heads, call.head_dim).transpose(1, 2),
+                zeros(batch, seq, call.kv_heads, call.head_dim).transpose(1, 2),
+                zeros(batch, seq, call.kv_heads, call.head_dim).transpose(1, 2),
                 None,
                 call.scaling,
                 # Laid out as relative_logits makes it: the compiled graph guards on the strides.

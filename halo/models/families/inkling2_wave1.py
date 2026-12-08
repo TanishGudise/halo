@@ -40,35 +40,31 @@ logger = logging.getLogger(__name__)
 _LABEL_IGNORE_INDEX = -100
 _DEFAULT_FLCE_CHUNK_TOKENS = 2048
 _DEFAULT_GRAPH_MAX_TOKENS = 4096
-# Headroom left under the plan's predicted peak. The 569d909b gate (HF job 6b17185c) peaked 1.4 to 4.6 GiB under the
-# prediction at every partially checkpointed point, so 16 GiB keeps more than 14 GiB in hand on the H200.
-_DEFAULT_GC_SAFETY_GIB = 16.0
-# Memory model of one Inkling-2-Mini training step on one GPU, calibrated on one H200 (139.8 GiB) at c014dd7a with
-# Wave 1 and Wave 2 on (HF job 6b165670): every call uncheckpointed and graphed peaked at 67.7 GiB allocated at 1,024
-# tokens and 85.3 at 2,048, so 17.6 GiB per 1k tokens over 48 calls. The planner predicts a step's peak as what is
-# allocated, plus the fixed scratch, plus per 1k tokens the checkpointed cost and each skipped call's activations; the
-# graphs' private pools reserve their own share on top.
-# Saved activations of one uncheckpointed call per 1k tokens. Graphed, 17.6 / 48 = 0.367 with the pools' share; eager,
-# 4096x1 fit 0.334 at 32 calls (569d909b) and 0.332 at 44 (bd493915, 117.5 GiB). 0.345 also covers 55976fef's step-1
-# peaks (4096x5 115.2 GiB at 4 calls, 1024x16 113.6 at 6).
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.345
+# Headroom left under the plan's predicted peak. Refit on the c71753a6 gate (HF job 6b17a656), the model below predicts
+# each point 1 to 5 GiB over its measured peak, so 10 GiB plans every point under 130 GiB and keeps its measured peak
+# near 125, with the allocator's reserve (1.3 GiB over allocated there) inside the rest.
+_DEFAULT_GC_SAFETY_GIB = 10.0
+# Memory model of one Inkling-2-Mini training step on one GPU: what is allocated, plus the fixed scratch, plus per 1k
+# tokens the checkpointed cost, each uncheckpointed call's activations, each selective call's kept matmuls and each
+# checkpointed call's kept attention; the graphs' private pools reserve their own share on top. Fit on the c71753a6
+# gate (HF job 6b17a656, one H200, 139.8 GiB), every point at its final plan, with kept attention at the 16.9 KiB a
+# token a call measured there: 4096x5 peaked at 113.4 GiB allocated (12 selective, 48 kept), the 16,384-token points at
+# 114.4 (27 selective, 48 kept), 4096x1 at 115.2 (47 uncheckpointed, 1 selective and kept), and 1024x1 and 2048x1, every
+# call uncheckpointed and graphed, at 66.6 and 83.0, from 49.2-49.3 GiB allocated. With the scratch at 1.0 that gives
+# 1.68 GiB per 1k tokens checkpointed, 0.057 a selective call and 0.308 an uncheckpointed one, and each constant below
+# carries a few percent over its fit.
+# Saved activations of one uncheckpointed call per 1k tokens: 0.308 fit (Wave 4's copies and the fused sink epilogue
+# took it from 0.33-0.345).
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.32
 # What a step holds per 1k tokens with every call checkpointed: the 48 calls' inputs (hidden, block and message states)
-# and one call's recompute and backward. The unfused head's base at db5cca3f2 grows 4.4 GiB per 1k tokens, about 3 of
-# them its fp32 logits, which the fused head does not keep. Fit on the 569d909b gate (HF job 6b17185c), where every
-# call was checkpointed or selective: 1024x16 and 8192x2 peaked at 95.6 GiB with 19 selective calls, 4096x5 at 97.9
-# with 10, from 49.3 GiB allocated, which gives 1.88 and 0.050 for a selective call. 1.9 also covers 55976fef's peaks
-# (4096x5 115.2 GiB at 4/48 uncheckpointed, 1024x16 113.6 at 6/48) under the plan each step 1 ran.
-_CHECKPOINTED_GIB_PER_1K_TOK = 1.9
-# Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 57 KiB per token
-# measured on Mini's dims on CPU (0.055 GiB per 1k tokens), 0.050 fit on the H200.
-_SAC_GIB_PER_1K_TOK_PER_CALL = 0.055
+# and one call's recompute and backward: 1.68 fit.
+_CHECKPOINTED_GIB_PER_1K_TOK = 1.75
+# Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 0.057 fit (57 KiB
+# per token measured on Mini's dims on CPU).
+_SAC_GIB_PER_1K_TOK_PER_CALL = 0.06
 # What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
 # ``kept_attention_gib_per_1k_tok`` (pessimistic until a call measures it, then the measurement plus 15%).
 _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL = KEEP_FIRST_GIB_PER_1K_TOK
-# More headroom for a plan that keeps attention, in proportion to the calls it checkpoints: 4 GiB when every call is,
-# so 4096x5, 1024x16 and 8192x2 plan their peak under 120 GiB on the H200. Kept attention on every checkpointed call
-# with the selective calls on top is the newest part of the model, with one gate behind its price.
-_KEEP_ATTENTION_RESERVE_GIB = 4.0
 # The fused head's chunk of logits and the step's other fixed scratch.
 _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
@@ -666,9 +662,7 @@ def _select_gc_plan(
     first: its recompute's dearest kernel (6 of ~14 ms a call at 4096x5 on the H200). When the budget cannot keep every
     call's, it keeps as many as it can, full-attention calls first, and buys nothing else. Otherwise every checkpointed
     call keeps its attention and what is left moves calls to selective, then lifts calls to uncheckpointed (an
-    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference). A plan that keeps
-    attention is then made again on a budget :data:`_KEEP_ATTENTION_RESERVE_GIB` smaller, in proportion to the calls it
-    checkpoints.
+    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference).
     """
     total_calls = len(is_full_flags)
     if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
@@ -679,36 +673,27 @@ def _select_gc_plan(
     sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
     keep_call_gib = max(0.0, keep_gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
 
-    def plan_within(budget_gib: float) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
-        call_gib, selective_gib = per_call_gib, sac_call_gib
-        if keep_attention:
-            kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(budget_gib // keep_call_gib))
-            if kept < total_calls:
-                return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
-            budget_gib -= total_calls * keep_call_gib
-            call_gib = max(1e-9, call_gib - keep_call_gib)
-            selective_gib = min(selective_gib, call_gib)
-
-        if not sac:
-            uncheckpointed, selective = min(total_calls, int(budget_gib // call_gib)), 0
-        elif budget_gib < total_calls * selective_gib:
-            uncheckpointed, selective = 0, int(budget_gib // selective_gib)
-        else:
-            lift_gib = call_gib - selective_gib
-            lifted = total_calls if lift_gib <= 0 else int((budget_gib - total_calls * selective_gib) // lift_gib)
-            uncheckpointed = min(total_calls, lifted)
-            selective = total_calls - uncheckpointed
-
-        skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
-        kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
-        return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
-
-    plan = plan_within(avail_gib)
     if keep_attention:
-        reserve_gib = _KEEP_ATTENTION_RESERVE_GIB * (total_calls - len(plan[0])) / total_calls
-        if reserve_gib > 0:
-            plan = plan_within(max(0.0, avail_gib - reserve_gib))
-    return plan
+        kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(avail_gib // keep_call_gib))
+        if kept < total_calls:
+            return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
+        avail_gib -= total_calls * keep_call_gib
+        per_call_gib = max(1e-9, per_call_gib - keep_call_gib)
+        sac_call_gib = min(sac_call_gib, per_call_gib)
+
+    if not sac:
+        uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0
+    elif avail_gib < total_calls * sac_call_gib:
+        uncheckpointed, selective = 0, int(avail_gib // sac_call_gib)
+    else:
+        lift_gib = per_call_gib - sac_call_gib
+        lifted = total_calls if lift_gib <= 0 else int((avail_gib - total_calls * sac_call_gib) // lift_gib)
+        uncheckpointed = min(total_calls, lifted)
+        selective = total_calls - uncheckpointed
+
+    skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
+    kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
+    return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
 
 
 def _is_first_training_forward(text_model: nn.Module) -> bool:
