@@ -474,7 +474,10 @@ def test_full_step_graph_zero_grad_guard_and_auto_sync_free_ep2(monkeypatch):
     assert dummy_ep.takes_sync_free_exchange(1024) is False
     assert dummy_ep.takes_sync_free_exchange(2048) is False
 
-    # When HALO_GEMMA4_FULL_STEP_GRAPH=0 (default), sync_free_token_cap stays at 1024 even with HALO_EP2_SYNC_FREE=1.
+    # When both dense graphs and full-step graphs are OFF, sync_free_token_cap stays at 1024 with HALO_EP2_SYNC_FREE=1.
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "0")
     monkeypatch.setenv(fsg.FULL_STEP_GRAPH_ENV, "0")
     monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
     assert dummy_ep.sync_free_token_cap() == 1024
@@ -947,18 +950,27 @@ def test_zero_sentinel_permute_unpermute_glu_interpreted():
 
 
 def test_gemma4_perlayer_sync_free_cap_and_dense_graphs_at_2048_and_4096(monkeypatch):
-    """With monolithic full-step graph OFF, Gemma 4 per-layer graphs + HALO_EP2_SYNC_FREE=1 extend sync-free EP2
-    to 2048 and 4096 tokens while honoring explicit HALO_EP2_SYNC_FREE_TOKENS overrides."""
+    """With zero custom env vars, Gemma 4 per-layer dense graphs and Gemma 4 sync-free EP2 default ON through 4096
+    tokens (unit graphs and full-step graphs default OFF), while honoring explicit opt-out and token-cap overrides."""
     pytest.importorskip("peft")
     from halo.distributed.expert_parallel import sync_free_ep2  # noqa: PLC0415
     from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer  # noqa: PLC0415
     from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
 
-    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
-    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, raising=False)
-    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
-    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    for env in (
+        fsg.FULL_STEP_GRAPH_ENV,
+        sync_free_ep2.EP2_SYNC_FREE_ENV,
+        sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV,
+        graphs.DENSE_GRAPHS_ENV,
+        graphs.UNIT_GRAPHS_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
     monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: None)
+
+    assert graphs.dense_graphs_enabled() is True
+    assert graphs.unit_graphs_enabled() is False
+    assert fsg.full_step_graph_enabled() is False
+    assert sync_free_ep2.ep2_sync_free_enabled() is False
 
     layer = EPGemma4MoELayer.__new__(EPGemma4MoELayer)
     layer.ep_size = 2
@@ -976,6 +988,11 @@ def test_gemma4_perlayer_sync_free_cap_and_dense_graphs_at_2048_and_4096(monkeyp
     assert layer.sync_free_token_cap() == 2048
     assert layer.takes_sync_free_exchange(2048) is True
     assert layer.takes_sync_free_exchange(4096) is False
+    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, raising=False)
+
+    # Explicit HALO_EP2_SYNC_FREE=0 cleanly opts out even with dense graphs ON.
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "0")
+    assert layer.takes_sync_free_exchange(1024) is False
 
 
 def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypatch):
@@ -1016,14 +1033,18 @@ def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypat
         0,
     )
 
-    # With HALO_GEMMA4_DENSE_GRAPHS=1, unsharded storage is pinned at <=4096 tokens and unpinned on large batches.
+    # With zero custom env vars (HALO_GEMMA4_DENSE_GRAPHS defaults ON), unsharded storage is pinned only on Gemma 4
+    # at <=4096 tokens, unpinned on large Gemma 4 batches, and never pinned on non-Gemma families.
+    monkeypatch.delenv(graphs.DENSE_GRAPHS_ENV, raising=False)
     gemma_model = SimpleNamespace(config=SimpleNamespace(model_type="gemma4_text"))
+    other_model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3"))
     assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=1024) is True
     assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=4096) is True
     assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192) is False
     assert (
         fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=20480) is False
     )
+    assert fsdp_mod._should_pin_unsharded_storage(other_model, reshard_after_forward=False, batch_tokens=1024) is False
 
 
 def _tiny_gemma4_text_model(seed: int = 7):
@@ -1235,16 +1256,18 @@ def test_unit_graphs_capture_failure_falls_back_cleanly_to_per_layer_graphs(tmp_
 
 
 def test_unit_graphs_respect_env_knob_and_refusals(monkeypatch):
-    """HALO_GEMMA4_UNIT_GRAPHS defaults ON, turns off with =0, and refuses non-FSDP hooks or >4096 tokens."""
+    """HALO_GEMMA4_UNIT_GRAPHS defaults OFF (Gate A11: per-layer beat unit graphs at 1024x1), opts in with =1, and
+    refuses non-FSDP hooks or >4096 tokens."""
     pytest.importorskip("peft")
     from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
 
     monkeypatch.setattr(graphs, "_capture_failed", None)
     monkeypatch.setattr(graphs, "_unit_capture_failed", None)
     monkeypatch.delenv(graphs.UNIT_GRAPHS_ENV, raising=False)
-    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.delenv(graphs.DENSE_GRAPHS_ENV, raising=False)
     monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
-    assert graphs.unit_graphs_enabled() is True
+    assert graphs.dense_graphs_enabled() is True
+    assert graphs.unit_graphs_enabled() is False
 
     class _CudaLike(torch.Tensor):
         @property
@@ -1256,6 +1279,10 @@ def test_unit_graphs_respect_env_knob_and_refusals(monkeypatch):
     pair = tuple(model.layers[:2])
     h_ok = torch.zeros(1, 6, 32).as_subclass(_CudaLike)
     h_big = torch.zeros(1, graphs.MAX_TOKENS + 1, 32).as_subclass(_CudaLike)
+    assert graphs.unit_refusal(pair, h_ok, None, {}) == "disabled"
+
+    monkeypatch.setenv(graphs.UNIT_GRAPHS_ENV, "1")
+    assert graphs.unit_graphs_enabled() is True
     assert graphs.unit_refusal(pair, h_ok, None, {}) is None
     assert "tokens" in graphs.unit_refusal(pair, h_big, None, {})
     assert graphs.unit_refusal((pair[0],), h_ok, None, {}) == "single-layer unit"

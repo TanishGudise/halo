@@ -276,6 +276,10 @@ def _cuda_like(*shape) -> torch.Tensor:
 def test_the_refusals(monkeypatch):
     layer, _ = _layer()
     hidden = _cuda_like(1, 6, 64)
+    monkeypatch.delenv(graphs.DENSE_GRAPHS_ENV, raising=False)
+    assert graphs.dense_graphs_enabled() is True
+    assert graphs.layer_refusal(layer, hidden, None, {}) is None
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "0")
     assert graphs.layer_refusal(layer, hidden, None, {}) == "disabled"
     monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
     assert graphs.layer_refusal(layer, hidden, None, {}) is None

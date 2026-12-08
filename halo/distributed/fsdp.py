@@ -436,10 +436,12 @@ def _should_pin_unsharded_storage(
     """
     if reshard_after_forward:
         return False
+    if not model_type_matches(getattr(model, "config", None), "gemma4"):
+        return False
     tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
     if dense_graphs_enabled():
         return tokens is None or tokens <= DENSE_GRAPHS_MAX_TOKENS
-    if not (full_step_graph_enabled() and model_type_matches(getattr(model, "config", None), "gemma4")):
+    if not full_step_graph_enabled():
         return False
     return tokens is None or tokens <= full_step_graph_max_tokens()
 

@@ -56,7 +56,12 @@ from halo.kernels.lowp.mxfp8_blackwell import (
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
-from halo.models.families.gemma4_dense_graphs import UNIT_GRAPHS_ENV, unit_graphs_enabled
+from halo.models.families.gemma4_dense_graphs import (
+    DENSE_GRAPHS_ENV,
+    UNIT_GRAPHS_ENV,
+    dense_graphs_enabled,
+    unit_graphs_enabled,
+)
 from halo.models.families.gemma4_full_step_graph import (
     FULL_STEP_GRAPH_ENV,
     FULL_STEP_GRAPH_MAX_TOKENS_ENV,
@@ -107,6 +112,7 @@ def rank_uniform_settings() -> dict[str, object]:
         # One rank on the static exchange and its peer on DeepEP enter different collectives and hang.
         EP2_SYNC_FREE_ENV: ep2_sync_free_enabled(),
         EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
+        DENSE_GRAPHS_ENV: dense_graphs_enabled(),
         UNIT_GRAPHS_ENV: unit_graphs_enabled(),
         FULL_STEP_GRAPH_ENV: full_step_graph_enabled(),
         FULL_STEP_GRAPH_MAX_TOKENS_ENV: full_step_graph_max_tokens(),

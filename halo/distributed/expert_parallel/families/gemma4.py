@@ -90,28 +90,35 @@ class EPGemma4MoELayer(EPMoELayerBase):
             )
         return super()._grouped_mm(mat_a, mat_b, offs=offs, lowp=lowp)
 
+    @staticmethod
+    def _sync_free_auto_enabled() -> bool:
+        """Default sync-free EP2 ON for Gemma 4 ``<= 4096`` tokens whenever dense or full-step graphs are enabled,
+        while honoring an explicit ``HALO_EP2_SYNC_FREE=0`` opt-out (non-Gemma families stay off by default)."""
+        sync_free_env = env_str(EP2_SYNC_FREE_ENV, "")
+        if sync_free_env != "":
+            return ep2_sync_free_enabled()
+        return dense_graphs_enabled() or full_step_graph_enabled()
+
     def sync_free_token_cap(self) -> int:
-        """Up to ``min(DENSE_GRAPHS_MAX_TOKENS, 4096)`` when Gemma 4 per-layer graphs and ``HALO_EP2_SYNC_FREE=1``
-        are both active, or ``full_step_graph_max_tokens()`` when full-step graphs are opted in, unless
+        """Up to ``min(DENSE_GRAPHS_MAX_TOKENS, 4096)`` when Gemma 4 per-layer graphs and sync-free EP2 are active
+        (default on for Gemma 4), or ``full_step_graph_max_tokens()`` when full-step graphs are opted in, unless
         ``HALO_EP2_SYNC_FREE_TOKENS`` is set explicitly."""
         base_cap = ep2_sync_free_tokens()
         if env_str(EP2_SYNC_FREE_TOKENS_ENV, "") != "":
             return base_cap
-        if dense_graphs_enabled() and ep2_sync_free_enabled():
+        sync_free_allowed = self._sync_free_auto_enabled()
+        if dense_graphs_enabled() and sync_free_allowed:
             return max(base_cap, min(DENSE_GRAPHS_MAX_TOKENS, DEFAULT_DENSE_GRAPH_SYNC_FREE_TOKENS))
-        sync_free_env = env_str(EP2_SYNC_FREE_ENV, "")
-        sync_free_allowed = sync_free_env == "" or ep2_sync_free_enabled()
         if full_step_graph_enabled() and sync_free_allowed:
             return max(base_cap, full_step_graph_max_tokens())
         return base_cap
 
     def takes_sync_free_exchange(self, num_tokens: int | None = None) -> bool:
-        """Auto-enable sync-free EP2 up to :meth:`sync_free_token_cap` when ``HALO_GEMMA4_FULL_STEP_GRAPH=1`` unless
-        ``HALO_EP2_SYNC_FREE=0`` was set explicitly."""
+        """Auto-enable sync-free EP2 up to :meth:`sync_free_token_cap` for Gemma 4 when ``HALO_GEMMA4_DENSE_GRAPHS``
+        (default on) or ``HALO_GEMMA4_FULL_STEP_GRAPH=1`` is active, unless ``HALO_EP2_SYNC_FREE=0`` was set."""
         if super().takes_sync_free_exchange(num_tokens):
             return True
-        sync_free_env = env_str(EP2_SYNC_FREE_ENV, "")
-        if not full_step_graph_enabled() or (sync_free_env != "" and not ep2_sync_free_enabled()):
+        if not self._sync_free_auto_enabled():
             return False
         eligible = (
             self.ep_size == 2

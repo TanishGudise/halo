@@ -239,5 +239,45 @@ def test_the_layer_takes_the_exchange_only_where_every_rank_can(monkeypatch):
     assert not takes(), "a recompute replays DeepEP's dispatch, which this path has no counterpart for"
 
 
+def test_gemma4_enables_sync_free_ep2_by_default_up_to_4096_without_env_vars(monkeypatch):
+    """Zero-env checkout: Gemma 4 auto-enables sync-free EP2 through 4096 tokens while honoring explicit opt-out
+    and keeping non-Gemma families off by default."""
+    from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer  # noqa: PLC0415
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+    from halo.models.families import gemma4_full_step_graph as fsg  # noqa: PLC0415
+
+    for env in (
+        sync_free_ep2.EP2_SYNC_FREE_ENV,
+        sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV,
+        graphs.DENSE_GRAPHS_ENV,
+        fsg.FULL_STEP_GRAPH_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: None)
+
+    gemma_layer = EPGemma4MoELayer.__new__(EPGemma4MoELayer)
+    gemma_layer.ep_size = 2
+    gemma_layer.expert_tp_size = 1
+    gemma_layer._use_grouped_mm = True
+    gemma_layer.dispatcher = SimpleNamespace(dispatch_group=None)
+
+    assert sync_free_ep2.ep2_sync_free_enabled() is False, "non-Gemma global default stays off"
+    assert graphs.dense_graphs_enabled() is True
+    assert gemma_layer.sync_free_token_cap() == 4096
+    assert gemma_layer.takes_sync_free_exchange(1024) is True
+    assert gemma_layer.takes_sync_free_exchange(2048) is True
+    assert gemma_layer.takes_sync_free_exchange(4096) is True
+    assert gemma_layer.takes_sync_free_exchange(4097) is False
+
+    # Explicit opt-out disables Gemma 4 sync-free EP2 cleanly.
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "0")
+    assert gemma_layer.takes_sync_free_exchange(1024) is False
+    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_ENV, raising=False)
+
+    # Disabling dense graphs also disables Gemma 4 auto sync-free EP2 unless HALO_EP2_SYNC_FREE=1 is passed.
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "0")
+    assert gemma_layer.takes_sync_free_exchange(1024) is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

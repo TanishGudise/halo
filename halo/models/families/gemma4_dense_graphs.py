@@ -1,5 +1,5 @@
 """CUDA graphs over Gemma 4's dense decoder segments, or whole layers over the sync-free EP2 exchange, on small
-static batches (``HALO_GEMMA4_DENSE_GRAPHS``, off by default): each segment captured once per layer and geometry with
+static batches (``HALO_GEMMA4_DENSE_GRAPHS``, on by default): each segment captured once per layer and geometry with
 ``torch.cuda.make_graphed_callables`` after a few eager calls and replayed, bit for bit the eager call; tensor keyword
 arguments are graph inputs, scalar ones key the graph, and every reason a call runs eager is logged once. Why, and
 when a layer stays eager: agent-docs/models/gemma4.md#dense-graphs."""
@@ -49,13 +49,14 @@ _unit_capture_failed: str | None = None
 
 
 def dense_graphs_enabled() -> bool:
-    return env_flag(DENSE_GRAPHS_ENV, False)
+    return env_flag(DENSE_GRAPHS_ENV, True)
 
 
 def unit_graphs_enabled() -> bool:
     """Fuse each multi-layer FSDP2 unit (e.g. 3 x 10 layers at LPU=10) into one forward + one backward CUDA graph
-    when ``HALO_GEMMA4_DENSE_GRAPHS=1`` and ``HALO_EP2_SYNC_FREE=1`` (default on; ``0`` keeps per-layer graphs)."""
-    return env_flag(UNIT_GRAPHS_ENV, True)
+    when ``HALO_GEMMA4_DENSE_GRAPHS=1`` and sync-free EP2 is active (opt-in via ``1``; default off since per-layer
+    graphs beat unit graphs on 2x B300 Gate A11 at ``1024x1``)."""
+    return env_flag(UNIT_GRAPHS_ENV, False)
 
 
 def unit_capture_failed() -> bool:
