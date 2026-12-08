@@ -44,8 +44,10 @@ _GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS = 2048
 GEMMA4_FUSED_QKV_ROPE_ENV = "HALO_GEMMA4_FUSED_QKV_ROPE"
 GEMMA4_MLP_OVERLAP_V2_ENV = "HALO_GEMMA4_MLP_OVERLAP_V2"
 
-# Matches sdpa_flex_sliding.py's 2 GiB saved-score ceiling (6 bytes/score: fp32 softmax + bf16 weights).
-_GLOBAL_MATMUL_BUDGET_BYTES = 2 * (1 << 30)
+# Route wide-head global layers with >= 1 GiB full-square score planes (1024x16, 4096x1, 2048x8, 4096x5,
+# 8192x1, 8192x2, 16384x1) through cuDNN forward + fused 128-bit block_mm backward instead of saving 7.5 GiB
+# of eager matmul scores in sdpa_flex_sliding. Small shapes (1024x1=96 MiB, 2048x1=384 MiB) stay untouched.
+_GLOBAL_MATMUL_BUDGET_BYTES = 1 << 30
 _GLOBAL_BLOCK_SCORE_BUDGET_BYTES = 1 << 30
 _GLOBAL_SAVED_BYTES_PER_SCORE = 6
 _GLOBAL_SOFTMAX_ROWS = 8
@@ -2320,6 +2322,22 @@ def gemma4_use_fa4_two_tri_bwd(batch: int, seq: int, window: int, deterministic:
     )
 
 
+def has_fast_sliding_backend(batch: int, seq: int, window: int, *, deterministic: bool = False) -> bool:
+    """True when ``gemma4_sliding_attention`` has a live CUDA backend (FA4/FA2) for pure-causal ``D=256`` layers."""
+    backend = gemma4_sliding_backend()
+    if backend == "stock":
+        return False
+    if backend == "fa4_fa2":
+        pure_causal = gemma4_use_fa4_causal_bwd(batch, seq, window, deterministic=deterministic)
+        two_tri = False if pure_causal else gemma4_use_fa4_two_tri_bwd(batch, seq, window, deterministic=deterministic)
+        if _has_fa4() and (pure_causal or two_tri or _has_fa2()):
+            return True
+        return _has_fa2()
+    if backend == "fa2":
+        return _has_fa2()
+    return False
+
+
 def _fa4_sliding_fwd(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, window: int, scale: float, use_pure_causal: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2885,17 +2903,19 @@ def gemma4_sliding_attention(
 
 
 def _global_block_q(bk: int, group: int, seq: int, budget_bytes: int = _GLOBAL_BLOCK_SCORE_BUDGET_BYTES) -> int:
-    """Choose a power-of-2 query block size ``BQ`` in ``[128, 2048]`` capping chunk fp32 scores to ``budget_bytes``."""
+    """Choose a power-of-2 query block size ``BQ`` in ``[128, 1024]`` capping chunk fp32 scores to ``budget_bytes``
+    and keeping ``BQ <= max(256, seq // 4)`` so causal upper-triangle waste stays <= 12.5% of the full square."""
     denom = max(1, bk * group * seq * 4)
     raw = max(128, budget_bytes // denom)
-    # Round down to power of 2 in [128, 2048], then cap at seq.
+    # Round down to power of 2 in [128, 1024], and cap at seq // 4 (min 256) to skip >= 37.5% causal waste.
     bq = 1 << (raw.bit_length() - 1)
-    bq = max(128, min(2048, bq))
+    causal_cap = max(256, 1 << (max(1, seq // 4).bit_length() - 1))
+    bq = max(128, min(1024, causal_cap, bq))
     return min(seq, bq)
 
 
 def _global_attn_exceeds_matmul_budget(batch: int, heads: int, seq: int) -> bool:
-    """True when ``sdpa_flex_sliding``'s 2 GiB full-square matmul budget is exceeded (e.g., 2048x8, 4096x5, 8192x2, 16384x1)."""
+    """True when full-square saved scores exceed ``_GLOBAL_MATMUL_BUDGET_BYTES`` (1 GiB: 1024x16, 4096x1, 2048x8, 4096x5, 8192x1, 8192x2, 16384x1)."""
     return batch * heads * seq * seq * _GLOBAL_SAVED_BYTES_PER_SCORE > _GLOBAL_MATMUL_BUDGET_BYTES
 
 
@@ -3324,16 +3344,25 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
         v_bk = v.permute(0, 2, 1, 3).reshape(bk, seq, head_dim).contiguous()
 
         dq_bk = torch.empty_like(q_bk) if needs_q else None
-        dk_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None
-        dv_f32 = torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_v else None
+        cuda_half = gemm_dtype(q_bk) != torch.float32
+        single_chunk_half = bq >= seq and cuda_half
+        dk_f32 = (
+            torch.empty((bk, seq, head_dim), device=q_bk.device, dtype=k_bk.dtype)
+            if (needs_k and single_chunk_half)
+            else (torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_k else None)
+        )
+        dv_f32 = (
+            torch.empty((bk, seq, head_dim), device=q_bk.device, dtype=v_bk.dtype)
+            if (needs_v and single_chunk_half)
+            else (torch.zeros((bk, seq, head_dim), device=q_bk.device, dtype=torch.float32) if needs_v else None)
+        )
         qk_scale = scale * _LOG2_E
         stride_ln = seq * group
-        cuda_half = gemm_dtype(q_bk) != torch.float32
         wide = wide_dtype(q_bk.dtype)
         use_bmm_add = gemma4_global_bwd_acc_mode() == "bmm_add"
         acc_buf = (
             torch.empty((bk, seq, head_dim), device=q_bk.device, dtype=wide)
-            if (use_bmm_add and (dk_f32 is not None or dv_f32 is not None))
+            if (use_bmm_add and not single_chunk_half and (dk_f32 is not None or dv_f32 is not None))
             else None
         )
 
@@ -3401,7 +3430,9 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
                 ds_bf16 = ds4.to(q_bk.dtype).view(bk, n_rows, q1)
 
             if dv_f32 is not None:
-                if acc_buf is not None:
+                if single_chunk_half:
+                    torch.bmm(p_bf16.transpose(1, 2), do_c, out=dv_f32)
+                elif acc_buf is not None:
                     dv_chunk = acc_buf[:, :q1, :]
                     if cuda_half:
                         torch.bmm(p_bf16.transpose(1, 2), do_c, out_dtype=wide, out=dv_chunk)
@@ -3415,7 +3446,9 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             if dq_bk is not None:
                 torch.bmm(ds_bf16, k_s, out=dq_bk[:, q0:q1].view(bk, n_rows, head_dim))
             if dk_f32 is not None:
-                if acc_buf is not None:
+                if single_chunk_half:
+                    torch.bmm(ds_bf16.transpose(1, 2), q_c, out=dk_f32)
+                elif acc_buf is not None:
                     dk_chunk = acc_buf[:, :q1, :]
                     if cuda_half:
                         torch.bmm(ds_bf16.transpose(1, 2), q_c, out_dtype=wide, out=dk_chunk)
@@ -3434,8 +3467,20 @@ class _CausalBlockGlobalAttn(torch.autograd.Function):
             if dq_bk is not None
             else None
         )
-        dk = dk_f32.to(k_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dk_f32 is not None else None
-        dv = dv_f32.to(v_bk.dtype).view(batch, h_kv, seq, head_dim).permute(0, 2, 1, 3) if dv_f32 is not None else None
+        dk = (
+            (dk_f32 if dk_f32.dtype == k_bk.dtype else dk_f32.to(k_bk.dtype))
+            .view(batch, h_kv, seq, head_dim)
+            .permute(0, 2, 1, 3)
+            if dk_f32 is not None
+            else None
+        )
+        dv = (
+            (dv_f32 if dv_f32.dtype == v_bk.dtype else dv_f32.to(v_bk.dtype))
+            .view(batch, h_kv, seq, head_dim)
+            .permute(0, 2, 1, 3)
+            if dv_f32 is not None
+            else None
+        )
         return dq, dk, dv, None, None
 
 

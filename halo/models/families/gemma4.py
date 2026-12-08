@@ -27,6 +27,7 @@ from halo.kernels.gemma4_fused_ops import (
     gemma4_sliding_attention,
     gemma4_sliding_backend,
     get_mlp_overlap_stream,
+    has_fast_sliding_backend,
     join_fused_mlp_fwd_from_side,
     join_fused_mlp_overlap_v2,
     start_fused_mlp_fwd_on_side,
@@ -746,6 +747,61 @@ def _is_standard_mask_args(kwargs: dict) -> bool:
     return True
 
 
+def _sliding_layers_match_fast_fa(text_cfg) -> tuple[bool, int]:
+    """Return ``(ok, window)`` when every sliding layer on ``text_cfg`` has ``head_dim == 256`` and valid window."""
+    per_layer = getattr(text_cfg, "per_layer_config", None)
+    layer_types = getattr(text_cfg, "layer_types", None)
+    if per_layer is not None and layer_types is not None and len(per_layer) == len(layer_types):
+        sliding_cfgs = [lc for lt, lc in zip(layer_types, per_layer, strict=True) if lt == "sliding_attention"]
+        if not sliding_cfgs:
+            return False, 0
+        if any(getattr(lc, "head_dim", 0) != 256 for lc in sliding_cfgs):
+            return False, 0
+        windows = {getattr(lc, "sliding_window", None) for lc in sliding_cfgs}
+        if len(windows) != 1:
+            return False, 0
+        window = next(iter(windows))
+        if window is None or window <= 0:
+            return False, 0
+        if any(getattr(lc, "attn_logit_softcapping", None) is not None for lc in sliding_cfgs):
+            return False, 0
+        if any(getattr(lc, "attention_dropout", 0.0) > 0.0 for lc in sliding_cfgs):
+            return False, 0
+        return True, int(window)
+    if text_cfg.__dict__.get("head_dim", 0) != 256:
+        return False, 0
+    window = text_cfg.__dict__.get("sliding_window", None)
+    if window is None or window <= 0:
+        return False, 0
+    if text_cfg.__dict__.get("attn_logit_softcapping", None) is not None:
+        return False, 0
+    if text_cfg.__dict__.get("attention_dropout", 0.0) > 0.0:
+        return False, 0
+    return True, int(window)
+
+
+def _can_skip_sliding_mask(kwargs: dict) -> bool:
+    """True when every sliding layer will run ``gemma4_sliding_attention`` (FA4/FA2) and never read the 4D mask."""
+    if gemma4_sliding_backend() == "stock":
+        return False
+    inputs_embeds = kwargs.get("inputs_embeds")
+    if not isinstance(inputs_embeds, torch.Tensor) or not inputs_embeds.is_cuda or inputs_embeds.ndim < 2:
+        return False
+    if inputs_embeds.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    config = kwargs.get("config")
+    if config is None:
+        return False
+    text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    if not (model_type_matches(config, "gemma4") or model_type_matches(text_cfg, "gemma4_text")):
+        return False
+    ok, window = _sliding_layers_match_fast_fa(text_cfg)
+    if not ok:
+        return False
+    batch, seq = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
+    return has_fast_sliding_backend(batch, seq, window, deterministic=flash_attention_deterministic())
+
+
 def _wrapped_create_causal_mask(upstream):
     @functools.wraps(upstream)
     def create_causal_mask(*args, **kwargs):
@@ -761,6 +817,8 @@ def _wrapped_create_sliding_mask(upstream):
     def create_sliding_window_causal_mask(*args, **kwargs):
         full_is_none = getattr(_mask_tag_state, "full_is_none", False)
         _mask_tag_state.full_is_none = False
+        if full_is_none and _is_standard_mask_args(kwargs) and _can_skip_sliding_mask(kwargs):
+            return None
         mask = upstream(*args, **kwargs)
         if full_is_none and _is_standard_mask_args(kwargs) and isinstance(mask, torch.Tensor):
             setattr(mask, _PURE_CAUSAL_SLIDING_ATTR, True)
@@ -770,10 +828,18 @@ def _wrapped_create_sliding_mask(upstream):
 
 
 def _wrapped_create_masks_for_generate(upstream):
-    """Wrap ``Gemma4Model.forward``'s mask builder so multimodal-wrapper text runs tag pure-causal sliding masks."""
+    """Wrap ``Gemma4Model.forward``'s mask builder so multimodal-wrapper text runs skip or tag pure-causal sliding masks."""
 
     @functools.wraps(upstream)
     def create_masks_for_generate(*args, **kwargs):
+        if _is_standard_mask_args(kwargs) and _can_skip_sliding_mask(kwargs):
+            config = kwargs.get("config")
+            text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+            layer_types = getattr(text_cfg, "layer_types", None)
+            if layer_types and set(layer_types) <= {"full_attention", "sliding_attention"}:
+                full_mask = UPSTREAM_CREATE_CAUSAL_MASK(*args, **kwargs)
+                if full_mask is None:
+                    return {"full_attention": None, "sliding_attention": None}
         masks = upstream(*args, **kwargs)
         if (
             isinstance(masks, dict)
