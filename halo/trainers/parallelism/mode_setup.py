@@ -11,7 +11,13 @@ import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
-from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
+from halo.distributed.fsdp import (
+    IdentityParamSet,
+    apply_fsdp2_for_dp,
+    apply_fsdp2_for_tp,
+    config_batch_tokens,
+    set_batch_tokens,
+)
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
@@ -104,6 +110,7 @@ class ModeSetupMixin:
     def _wrap_for_parallel_mode(self) -> None:
         """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
+        set_batch_tokens(config_batch_tokens(self.args))
         config = self.parallelism_config
         mode = None
         if config.is_pp_mode:

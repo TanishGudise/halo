@@ -27,7 +27,12 @@ from transformers.modeling_utils import PreTrainedModel
 from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
-from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled
+from halo.models.families.gemma4_dense_graphs import (
+    MAX_TOKENS as DENSE_GRAPHS_MAX_TOKENS,
+)
+from halo.models.families.gemma4_dense_graphs import (
+    dense_graphs_enabled,
+)
 from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.loops import module_calls
@@ -52,6 +57,15 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 LAYERS_PER_UNIT_ENV = "HALO_FSDP_LAYERS_PER_UNIT"
+# A micro-batch of at most this many tokens per rank is host-bound, and fewer groups' hooks and collectives repay the
+# wider unit (Gate B4, Gemma 4 26B-A4B at EP2 on 2x B300: 2048x1 189-199 ms at 10 against 287 ms at 2, 4096x1 268
+# against 297 ms). Larger micro-batches (> 4096 tokens) hit a ~46.5 ms FSDP2 collective floor at 2 layers/unit (15
+# units on 30 layers) while 10 layers/unit stalls DeepEP overlap (+20 ms on 1024x16); 5 layers/unit cuts collectives
+# 60% (6 even units on 30 layers) at +0.62 GiB peak backward memory, offset by unpinning storage above 4096 tokens.
+SMALL_BATCH_TOKENS = 4096
+SMALL_BATCH_LAYERS_PER_UNIT = 10
+LARGE_BATCH_LAYERS_PER_UNIT = 5
+_batch_tokens: int | None = None
 
 # Explicit forward/backward prefetching overlaps the next FSDP2 shard unit's all-gather with the current unit's
 # compute even when DeepEP's per-layer host sync prevents PyTorch FSDP2's implicit CPU-runahead prefetching.
@@ -238,11 +252,33 @@ def _layer_units(
     return units
 
 
+def set_batch_tokens(tokens: int | None) -> None:
+    """The run's tokens per rank per micro-batch, from its config, so every rank picks the same unit size."""
+    global _batch_tokens
+    _batch_tokens = tokens if tokens is None or tokens > 0 else None
+
+
+def config_batch_tokens(args) -> int | None:
+    """``max_length * per_device_train_batch_size`` when the config sets both (SFT), else ``None``."""
+    length = getattr(args, "max_length", None)
+    batch = getattr(args, "per_device_train_batch_size", None)
+    if isinstance(length, int) and isinstance(batch, int) and length > 0 and batch > 0:
+        return length * batch
+    return None
+
+
 def zero2_layers_per_unit() -> int:
-    """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer groups' hooks, collectives
-    and copies per step on a host-bound small batch, and holds up to one more decoder layer's gathered weights,
-    unreduced gradients and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
-    return env_non_negative_int(LAYERS_PER_UNIT_ENV, 0) or LAYERS_PER_UNIT
+    """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`SMALL_BATCH_LAYERS_PER_UNIT` for a micro-batch of at most
+    :data:`SMALL_BATCH_TOKENS` tokens (:func:`set_batch_tokens`), :data:`LARGE_BATCH_LAYERS_PER_UNIT` above it,
+    or :data:`LAYERS_PER_UNIT` when the micro-batch token count is unset. A larger unit runs fewer groups' hooks,
+    collectives and copies per step, and holds up to one more decoder layer's gathered weights, unreduced gradients
+    and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
+    explicit = env_non_negative_int(LAYERS_PER_UNIT_ENV, 0)
+    if explicit:
+        return explicit
+    if _batch_tokens is not None:
+        return SMALL_BATCH_LAYERS_PER_UNIT if _batch_tokens <= SMALL_BATCH_TOKENS else LARGE_BATCH_LAYERS_PER_UNIT
+    return LAYERS_PER_UNIT
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
@@ -385,7 +421,8 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
 
 # Large-unit HBM guard: above this unit width (e.g. LPU=10) on tight >8192-token batches (4096x5 @ 220.7 GiB),
 # skip forward prefetching so an extra 10-layer all-gather buffer (~1.1 GiB) cannot push HBM over the ceiling.
-_WIDE_UNIT_PREFETCH_LAYER_CAP = 4
+# LPU=5 (0.55 GiB prefetch buffer on Gemma 4 26B-A4B) stays within the cap so all 6 units overlap forward all-gathers.
+_WIDE_UNIT_PREFETCH_LAYER_CAP = 5
 _WIDE_UNIT_PREFETCH_MAX_TOKENS = 8192
 
 
@@ -397,16 +434,16 @@ def _should_pin_unsharded_storage(
 ) -> bool:
     """Pin ZeRO-2 unsharded parameter storage only when CUDA graphs can capture this batch size.
 
-    Skips pinning on large batches (e.g. ``4096x5`` at ``220.7 GiB``) where full-step graphs never run, saving
-    ~4.8 GiB of persistent HBM on Gemma 4 26B-A4B.
+    Skips pinning on large batches (e.g. ``4096x5`` at ``220.7 GiB``) where neither per-layer dense graphs nor
+    full-step graphs run, saving ~3.3-4.8 GiB of persistent HBM on Gemma 4 26B-A4B.
     """
     if reshard_after_forward:
         return False
+    tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
     if dense_graphs_enabled():
-        return True
+        return tokens is None or tokens <= DENSE_GRAPHS_MAX_TOKENS
     if not (full_step_graph_enabled() and model_type_matches(getattr(model, "config", None), "gemma4")):
         return False
-    tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
     return tokens is None or tokens <= full_step_graph_max_tokens()
 
 

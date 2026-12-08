@@ -14,7 +14,6 @@ import torch.distributed as dist
 from halo.env import env_flag, env_positive_int
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
-from halo.kernels.moe_tail_mask import mask_past_end, mask_past_end_backward
 
 EP2_SYNC_FREE_ENV = "HALO_EP2_SYNC_FREE"
 EP2_SYNC_FREE_TOKENS_ENV = "HALO_EP2_SYNC_FREE_TOKENS"
@@ -157,18 +156,18 @@ def sync_free_expert_exchange(
     sorted_token_idx, sorted_weights, sorted_ids, offs, inv_map = sort_routing_by_expert(
         local_ids, local_weights, experts_per_rank + 1, None
     )
-    sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map)
     expert_offs = offs[:experts_per_rank]
     # A grouped GEMM ignores rows past expert_offs[-1] in forward and leaves them uninitialized in expert_out and in
-    # grad_sorted_tokens. Masking only the sentinel tail in-place avoids 4x full-tensor allocations & HBM copies.
+    # grad_sorted_tokens. Passing end_row into MoEGatherPermute, fused GLU (via offs[-1]), and MoEWeightedUnpermute
+    # skips the entire ~50% sentinel tail in-kernel without tail-mask passes or host syncs.
     end_row = expert_offs[-1]
-    sorted_tokens = mask_past_end_backward(sorted_tokens, end_row)
+    sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map, end_row)
     expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids.clamp(max=experts_per_rank - 1))
-    expert_out = mask_past_end(expert_out, end_row)
     partial = MoEWeightedUnpermute.apply(
         expert_out.to(out_dtype).contiguous(),
         sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(out_dtype),
         sorted_token_idx,
         inv_map,
+        end_row,
     )
     return _ReduceScatterRows.apply(partial, group)

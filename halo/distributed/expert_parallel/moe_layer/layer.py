@@ -389,14 +389,16 @@ class EPMoELayerBase(
         )
         if not eligible or num_tokens is None:
             return eligible
-        return fits_sync_free_exchange(num_tokens, self.dispatcher.dispatch_group)
+        cap = self.sync_free_token_cap() if hasattr(self, "sync_free_token_cap") else ep2_sync_free_tokens()
+        return fits_sync_free_exchange(num_tokens, self.dispatcher.dispatch_group, max_tokens=cap)
 
     def _sync_free_ffn(
         self, tokens: torch.Tensor, offs: torch.Tensor, expert_ids: torch.Tensor, output_dtype: torch.dtype
     ) -> torch.Tensor:
-        """The grouped expert FFN as :meth:`_compute_experts_grouped` runs it, over the exchange's sorted rows."""
+        """The grouped expert FFN as :meth:`_compute_experts_grouped` runs it, over the exchange's sorted rows.
+        Passes ``valid_rows=offs[-1]`` so fused GLU skips the ~50% sentinel tail without host sync."""
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            return self._grouped_expert_ffn(tokens, offs, expert_ids, output_dtype)
+            return self._grouped_expert_ffn(tokens, offs, expert_ids, output_dtype, valid_rows=offs[-1])
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
