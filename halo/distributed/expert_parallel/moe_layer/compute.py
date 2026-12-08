@@ -264,9 +264,15 @@ class EPExpertComputeMixin:
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        valid_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
-        return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+        return self._glu_ffn(
+            sorted_tokens,
+            lambda x, attr: self._expert_proj(x, attr, offs, output_dtype),
+            valid_rows=valid_rows,
+        )
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -377,11 +383,25 @@ class EPExpertComputeMixin:
         """Whether the GLU halves are stored fused as ``gate_up_proj``, not apart (Qwen3, Bailing, any ETP run)."""
         return hasattr(self, "gate_up_proj")
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
+    def _glu_ffn(
+        self,
+        x: torch.Tensor,
+        proj: Callable[[torch.Tensor, str], torch.Tensor],
+        *,
+        valid_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths."""
         if self._stores_fused_glu:
-            return proj(self._glu_combine_packed(proj(x, "gate_up_proj")), "down_proj")
-        return proj(self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj")), "down_proj")
+            gate_up = proj(x, "gate_up_proj")
+            act = (
+                self._glu_combine_packed(gate_up)
+                if valid_rows is None
+                else self._glu_combine_packed(gate_up, valid_rows=valid_rows)
+            )
+            return proj(act, "down_proj")
+        gate, up = proj(x, "gate_proj"), proj(x, "up_proj")
+        act = self._glu_combine(gate, up) if valid_rows is None else self._glu_combine(gate, up, valid_rows=valid_rows)
+        return proj(act, "down_proj")
 
     def _expert_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         out = self._expert_base_proj_single(idx, x, weight_attr)
@@ -395,19 +415,33 @@ class EPExpertComputeMixin:
         """One expert's ``x @ W[weight_attr][idx]`` over the base weight alone (the per-expert loop)."""
         return x @ getattr(self, weight_attr)[idx]
 
-    def _glu_combine(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    def _glu_combine(
+        self, gate: torch.Tensor, up: torch.Tensor, *, valid_rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """``act_fn(gate) * up`` through the latched fused kernel where one exists; a family with its own combine
         latches it in ``_fused_glu_mul``."""
+        if isinstance(self._fused_glu_mul, GluCombine):
+            return (
+                self._fused_glu_mul(gate, up)
+                if valid_rows is None
+                else self._fused_glu_mul(gate, up, valid_rows=valid_rows)
+            )
         if self._fused_glu_mul is not None:
             return self._fused_glu_mul(gate, up)
         return self.act_fn(gate) * up
 
-    def _glu_combine_packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def _glu_combine_packed(self, gate_up: torch.Tensor, *, valid_rows: torch.Tensor | None = None) -> torch.Tensor:
         """:meth:`_glu_combine` over a fused ``[gate | up]`` output, in place for a :class:`GluCombine` latch."""
         if isinstance(self._fused_glu_mul, GluCombine):
-            return self._fused_glu_mul.packed(gate_up)
+            return (
+                self._fused_glu_mul.packed(gate_up)
+                if valid_rows is None
+                else self._fused_glu_mul.packed(gate_up, valid_rows=valid_rows)
+            )
         gate, up = gate_up.chunk(2, dim=-1)
-        return self._glu_combine(gate, up)
+        return (
+            self._glu_combine(gate, up) if valid_rows is None else self._glu_combine(gate, up, valid_rows=valid_rows)
+        )
 
     def _glu_combine_name(self) -> str:
         """The combine this layer runs, read off the latch; ``eager`` under ``HALO_FUSED_GLU=0``."""

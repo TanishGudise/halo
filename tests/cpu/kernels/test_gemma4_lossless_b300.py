@@ -14,7 +14,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from halo.kernels import grad_norm
+from halo.kernels import fused_glu, grad_norm, moe_permute
 from halo.kernels.moe_tail_mask import (
     _TAIL_MASK_BLOCK_H,
     _zero_tail_rows_kernel,
@@ -691,6 +691,338 @@ def test_prepare_graph_step_caches_divided_expert_layout_and_failed_capture_roll
     model.expert.weight.grad = torch.full_like(model.expert.weight, 4.0)
     model.expert.weight.grad.div_(2)
     assert torch.equal(model.expert.weight.grad, torch.full_like(model.expert.weight, 2.0))
+
+
+@pytest.mark.parametrize("arch", [100, 103])
+@pytest.mark.parametrize("has_valid_rows", [False, True])
+def test_zero_sentinel_moe_and_glu_kernels_compile_sm100_and_sm103_clean(arch, has_valid_rows):
+    """All 5 zero-sentinel MoE/GLU Triton kernels compile clean PTX + cubin on sm_100 and sm_103 (0 spills, no
+    approx rsqrt, no bf16 FMA) for both HAS_VALID_ROWS=False (DeepEP) and HAS_VALID_ROWS=True (sync-free EP2)."""
+    target = GPUTarget("cuda", arch, 64)
+    cases = [
+        (
+            moe_permute._gather_permute_kernel,
+            {
+                "tokens_ptr": "*bf16",
+                "token_idx_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "valid_rows_ptr": "*i32" if has_valid_rows else "*bf16",
+                "n_sorted": "i32",
+                "hidden": "i32",
+                "tokens_stride": "i32",
+            },
+            {"HAS_VALID_ROWS": has_valid_rows, "BLOCK_H": 512},
+            2,
+        ),
+        (
+            moe_permute._gather_reduce_kernel,
+            {
+                "src_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "inv_map_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "valid_rows_ptr": "*i32" if has_valid_rows else "*bf16",
+                "n_src": "i32",
+                "hidden": "i32",
+            },
+            {"TOP_K": 8, "HAS_WEIGHT": True, "HAS_VALID_ROWS": has_valid_rows, "BLOCK_H": 512},
+            2,
+        ),
+        (
+            moe_permute._weighted_unpermute_bwd_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "expert_out_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "token_idx_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_weight_ptr": "*fp32",
+                "valid_rows_ptr": "*i32" if has_valid_rows else "*bf16",
+                "hidden": "i32",
+                "grad_out_stride": "i32",
+                "weight_grad": "i32",
+            },
+            {"HAS_VALID_ROWS": has_valid_rows, "BLOCK_H": 256},
+            2,
+        ),
+        (
+            fused_glu._glu_fwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "valid_rows_ptr": "*i32" if has_valid_rows else "*bf16",
+                "n_rows": "i32",
+                "width": "i32",
+                "stride_gate": "i32",
+                "stride_up": "i32",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {
+                "ACTIVATION": 1,
+                "CLAMP_ACTIVATED": False,
+                "UP_PLUS_ONE": False,
+                "USE_FAST_TANH": False,
+                "HAS_VALID_ROWS": has_valid_rows,
+                "BLOCK_M": 64,
+                "ROWS": 16,
+            },
+            4,
+        ),
+        (
+            fused_glu._glu_bwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "dout_ptr": "*bf16",
+                "dgate_ptr": "*bf16",
+                "dup_ptr": "*bf16",
+                "valid_rows_ptr": "*i32" if has_valid_rows else "*bf16",
+                "n_rows": "i32",
+                "width": "i32",
+                "stride_gate": "i32",
+                "stride_up": "i32",
+                "stride_dout": "i32",
+                "stride_dgate": "i32",
+                "stride_dup": "i32",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {
+                "ACTIVATION": 1,
+                "CLAMP_ACTIVATED": False,
+                "UP_PLUS_ONE": False,
+                "USE_FAST_TANH": False,
+                "HAS_VALID_ROWS": has_valid_rows,
+                "BLOCK_M": 64,
+                "ROWS": 16,
+            },
+            4,
+        ),
+    ]
+    for fn, sig, consts, num_warps in cases:
+        compiled = triton.compile(
+            ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+        )
+        ptx = compiled.asm["ptx"]
+        assert "ld.local" not in ptx and "st.local" not in ptx, (fn.__name__, arch, has_valid_rows)
+        assert "rsqrt.approx" not in ptx and "fma.rn.bf16" not in ptx, (fn.__name__, arch, has_valid_rows)
+        assert compiled.asm.get("cubin"), (fn.__name__, arch, has_valid_rows)
+
+
+_ZERO_SENTINEL_MARKER = "ZERO_SENTINEL_FINDINGS:"
+_ZERO_SENTINEL_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn.functional as F
+from halo.kernels import fused_glu, moe_permute
+
+findings = []
+torch.manual_seed(17)
+n_tokens, top_k, hidden, width = 12, 4, 256, 704
+n_sorted = n_tokens * top_k  # 48 rows
+valid = 23  # intentionally crosses ROWS=16 boundary and leaves 25 sentinel rows
+valid_t = torch.tensor(valid, dtype=torch.int32)
+
+# Build routing: every token has exactly top_k slots, shuffled across sorted rows; first `valid` rows are local
+# experts and remaining rows are sentinel slots with inv_map entries >= valid.
+token_idx = torch.arange(n_tokens, dtype=torch.long).repeat_interleave(top_k)[torch.randperm(n_sorted)]
+inv_map = moe_permute.build_inv_map(token_idx, n_tokens, top_k)
+# Force weights[valid:] = 0 and poison sentinel tensors with NaN/Inf.
+tokens = torch.randn((n_tokens, hidden), dtype=torch.bfloat16)
+weights = torch.rand((n_sorted,), dtype=torch.float32)
+weights[valid:] = 0.0
+
+# 1. _gather_permute_kernel with HAS_VALID_ROWS=True writes [0:valid) and leaves [valid:] untouched.
+sentinel_magic = torch.tensor(-123.5, dtype=torch.bfloat16)
+perm_out = torch.full((n_sorted, hidden), sentinel_magic, dtype=torch.bfloat16)
+moe_permute._gather_permute_kernel[(n_sorted, 1)](
+    tokens, token_idx, perm_out, valid_t, n_sorted, hidden, tokens.stride(0),
+    HAS_VALID_ROWS=True, BLOCK_H=256, num_warps=2,
+)
+if not torch.equal(perm_out[:valid], tokens.index_select(0, token_idx[:valid])):
+    findings.append("gather_permute_valid_mismatch")
+if not torch.equal(perm_out[valid:], torch.full((n_sorted - valid, hidden), sentinel_magic, dtype=torch.bfloat16)):
+    findings.append("gather_permute_touched_sentinel_tail")
+
+# 2. _gather_reduce_kernel with HAS_VALID_ROWS=True ignores NaN/Inf in src[valid:] (weighted & unweighted).
+src = torch.randn((n_sorted, hidden), dtype=torch.bfloat16)
+src_poison = src.clone()
+src_poison[valid::2] = float("nan")
+src_poison[valid + 1 :: 2] = float("inf")
+ref_unw = moe_permute.padded_gather_reduce(src_poison, inv_map, None, valid_rows=valid_t)
+ref_w = moe_permute.padded_gather_reduce(src_poison, inv_map, weights, valid_rows=valid_t)
+out_unw = torch.empty((n_tokens, hidden), dtype=torch.bfloat16)
+out_w = torch.empty((n_tokens, hidden), dtype=torch.bfloat16)
+moe_permute._gather_reduce_kernel[(n_tokens, 1)](
+    src_poison, src_poison, inv_map, out_unw, valid_t, n_sorted, hidden,
+    TOP_K=top_k, HAS_WEIGHT=False, HAS_VALID_ROWS=True, BLOCK_H=256, num_warps=2,
+)
+moe_permute._gather_reduce_kernel[(n_tokens, 1)](
+    src_poison, weights, inv_map, out_w, valid_t, n_sorted, hidden,
+    TOP_K=top_k, HAS_WEIGHT=True, HAS_VALID_ROWS=True, BLOCK_H=256, num_warps=2,
+)
+if not torch.isfinite(out_unw).all() or not torch.allclose(out_unw.float(), ref_unw.float(), atol=1e-2, rtol=1e-2):
+    findings.append("gather_reduce_unweighted_mismatch")
+if not torch.isfinite(out_w).all() or not torch.allclose(out_w.float(), ref_w.float(), atol=1e-2, rtol=1e-2):
+    findings.append("gather_reduce_weighted_mismatch")
+
+# 3. _weighted_unpermute_bwd_kernel with HAS_VALID_ROWS=True ignores NaN expert_out[valid:], zeros grad_weights[valid:],
+#    and leaves grad_expert[valid:] untouched.
+grad_out = torch.randn((n_tokens, hidden), dtype=torch.bfloat16)
+grad_expert = torch.full((n_sorted, hidden), sentinel_magic, dtype=torch.bfloat16)
+grad_weights = torch.full((n_sorted,), 999.0, dtype=torch.float32)
+moe_permute._weighted_unpermute_bwd_kernel[(n_sorted,)](
+    grad_out, src_poison, weights, token_idx, grad_expert, grad_weights, valid_t,
+    hidden, grad_out.stride(0), 1, HAS_VALID_ROWS=True, BLOCK_H=256, num_warps=2,
+)
+ref_g = grad_out.index_select(0, token_idx[:valid])
+ref_ge = (ref_g.float() * weights[:valid, None]).to(torch.bfloat16)
+ref_gw = (ref_g.float() * src[:valid].float()).sum(-1)
+if not torch.allclose(grad_expert[:valid].float(), ref_ge.float(), atol=2e-2, rtol=2e-2):
+    findings.append("unpermute_bwd_grad_expert_mismatch")
+if not torch.equal(grad_expert[valid:], torch.full((n_sorted - valid, hidden), sentinel_magic, dtype=torch.bfloat16)):
+    findings.append("unpermute_bwd_touched_sentinel_grad_expert")
+if not torch.allclose(grad_weights[:valid], ref_gw, atol=1e-2, rtol=1e-2):
+    findings.append("unpermute_bwd_grad_weights_valid_mismatch")
+if not torch.equal(grad_weights[valid:], torch.zeros(n_sorted - valid, dtype=torch.float32)):
+    findings.append("unpermute_bwd_grad_weights_sentinel_nonzero")
+
+# 4. _glu_fwd_kernel + _glu_bwd_kernel with HAS_VALID_ROWS=True (Gemma 4 width=704 tanh-GELU) skip sentinel rows and
+#    survive NaN/Inf-poisoned sentinel gate_up & dout rows.
+#    Triton's CPU interpreter stubs libdevice.tanh to None; supply exact 2*sigmoid(2x)-1 for the interpreter only.
+import triton
+import triton.language as tl
+
+@triton.jit
+def _interp_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+fused_glu.tanh = _interp_tanh
+gate_up = torch.randn((n_sorted, 2 * width), dtype=torch.bfloat16)
+gate_up[valid:] = float("nan")
+glu_out = torch.full((n_sorted, width), sentinel_magic, dtype=torch.bfloat16)
+grid, tile = fused_glu._glu_launch(n_sorted, width)
+fused_glu._glu_fwd_kernel[grid](
+    gate_up[:, :width], gate_up[:, width:], glu_out, valid_t, n_sorted, width,
+    gate_up.stride(0), gate_up.stride(0),
+    alpha=1.0, limit=0.0, ACTIVATION=1, CLAMP_ACTIVATED=False, UP_PLUS_ONE=False,
+    USE_FAST_TANH=False, HAS_VALID_ROWS=True, **tile,
+)
+ref_gate = gate_up[:valid, :width].float().requires_grad_(True)
+ref_up = gate_up[:valid, width:].float().requires_grad_(True)
+ref_glu = F.gelu(ref_gate, approximate="tanh") * ref_up
+if not torch.allclose(glu_out[:valid].float(), ref_glu.detach(), atol=2e-2, rtol=2e-2):
+    findings.append("glu_fwd_valid_mismatch")
+if not torch.equal(glu_out[valid:], torch.full((n_sorted - valid, width), sentinel_magic, dtype=torch.bfloat16)):
+    findings.append("glu_fwd_touched_sentinel_tail")
+
+dout = torch.randn((n_sorted, width), dtype=torch.bfloat16)
+dout[valid:] = float("inf")
+dgate_up = torch.full((n_sorted, 2 * width), sentinel_magic, dtype=torch.bfloat16)
+fused_glu._glu_bwd_kernel[grid](
+    gate_up[:, :width], gate_up[:, width:], dout, dgate_up[:, :width], dgate_up[:, width:],
+    valid_t, n_sorted, width,
+    gate_up.stride(0), gate_up.stride(0), dout.stride(0), dgate_up.stride(0), dgate_up.stride(0),
+    alpha=1.0, limit=0.0, ACTIVATION=1, CLAMP_ACTIVATED=False, UP_PLUS_ONE=False,
+    USE_FAST_TANH=False, HAS_VALID_ROWS=True, **tile,
+)
+(ref_glu * dout[:valid].float()).sum().backward()
+if not torch.allclose(dgate_up[:valid, :width].float(), ref_gate.grad, atol=3e-2, rtol=3e-2):
+    findings.append("glu_bwd_dgate_mismatch")
+if not torch.allclose(dgate_up[:valid, width:].float(), ref_up.grad, atol=3e-2, rtol=3e-2):
+    findings.append("glu_bwd_dup_mismatch")
+if not torch.equal(dgate_up[valid:], torch.full((n_sorted - valid, 2 * width), sentinel_magic, dtype=torch.bfloat16)):
+    findings.append("glu_bwd_touched_sentinel_tail")
+
+print("{_ZERO_SENTINEL_MARKER}" + "|".join(findings))
+"""
+
+
+def test_zero_sentinel_permute_unpermute_glu_interpreted():
+    """TRITON_INTERPRET=1 parity with NaN/Inf-poisoned sentinel tails across all 5 zero-sentinel kernels."""
+    assert probe_findings(_ZERO_SENTINEL_PROBE, _ZERO_SENTINEL_MARKER) == []
+
+
+def test_gemma4_perlayer_sync_free_cap_and_dense_graphs_at_2048_and_4096(monkeypatch):
+    """With monolithic full-step graph OFF, Gemma 4 per-layer graphs + HALO_EP2_SYNC_FREE=1 extend sync-free EP2
+    to 2048 and 4096 tokens while honoring explicit HALO_EP2_SYNC_FREE_TOKENS overrides."""
+    pytest.importorskip("peft")
+    from halo.distributed.expert_parallel import sync_free_ep2  # noqa: PLC0415
+    from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer  # noqa: PLC0415
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
+    monkeypatch.delenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, raising=False)
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_ENV, "1")
+    monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda n, group: None)
+
+    layer = EPGemma4MoELayer.__new__(EPGemma4MoELayer)
+    layer.ep_size = 2
+    layer.expert_tp_size = 1
+    layer._use_grouped_mm = True
+    layer.dispatcher = SimpleNamespace(dispatch_group=None)
+    assert layer.sync_free_token_cap() == 4096
+    for n in (1024, 2048, 4096):
+        assert layer.takes_sync_free_exchange(n) is True, n
+    assert layer.takes_sync_free_exchange(4097) is False
+    assert layer.takes_sync_free_exchange(8192) is False
+
+    # Explicit HALO_EP2_SYNC_FREE_TOKENS override always wins (e.g. A/B testing 2048 vs 4096 on B300).
+    monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, "2048")
+    assert layer.sync_free_token_cap() == 2048
+    assert layer.takes_sync_free_exchange(2048) is True
+    assert layer.takes_sync_free_exchange(4096) is False
+
+
+def test_fsdp2_adaptive_large_batch_lpu_prefetch_and_storage_unpinning(monkeypatch):
+    """P1: ZeRO-2 uses LPU=10 at <=4096 tokens, LPU=5 above 4096 tokens (6 even units on 30-layer Gemma 4), keeps
+    forward prefetch ON at LPU=5, caps LPU=10 off above 8192 tokens, and unpins dense-graph storage above 4096."""
+    pytest.importorskip("peft")
+    from halo.distributed import fsdp as fsdp_mod  # noqa: PLC0415
+    from halo.models.families import gemma4_dense_graphs as graphs  # noqa: PLC0415
+
+    monkeypatch.delenv(fsdp_mod.LAYERS_PER_UNIT_ENV, raising=False)
+    monkeypatch.setenv(fsdp_mod.FSDP_FORWARD_PREFETCH_ENV, "1")
+    monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
+    monkeypatch.delenv(fsg.FULL_STEP_GRAPH_ENV, raising=False)
+
+    try:
+        fsdp_mod.set_batch_tokens(None)
+        assert fsdp_mod.zero2_layers_per_unit() == 2
+        for tokens, expected in ((1024, 10), (2048, 10), (4096, 10), (4097, 5), (8192, 5), (16384, 5), (20480, 5)):
+            fsdp_mod.set_batch_tokens(tokens)
+            assert fsdp_mod.zero2_layers_per_unit() == expected, (tokens, expected)
+            assert fsdp_mod.layers_per_shard_group(reshard_after_forward=True) == 1
+
+        monkeypatch.setenv(fsdp_mod.LAYERS_PER_UNIT_ENV, "3")
+        assert fsdp_mod.zero2_layers_per_unit() == 3
+    finally:
+        fsdp_mod.set_batch_tokens(None)
+
+    # LPU=5 keeps forward prefetch ON even on 4096x5 (20480 tokens); LPU=10 disables forward prefetch there.
+    units_lpu5 = [list(range(i, i + 5)) for i in range(0, 30, 5)]
+    units_lpu10 = [list(range(i, i + 10)) for i in range(0, 30, 10)]
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu5, reshard_after_forward=False, batch_tokens=20480) == (
+        1,
+        0,
+    )
+    assert fsdp_mod._resolve_fsdp_prefetch_depths(units_lpu10, reshard_after_forward=False, batch_tokens=20480) == (
+        0,
+        0,
+    )
+
+    # With HALO_GEMMA4_DENSE_GRAPHS=1, unsharded storage is pinned at <=4096 tokens and unpinned on large batches.
+    gemma_model = SimpleNamespace(config=SimpleNamespace(model_type="gemma4_text"))
+    assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=1024) is True
+    assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=4096) is True
+    assert fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192) is False
+    assert (
+        fsdp_mod._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=20480) is False
+    )
 
 
 if __name__ == "__main__":

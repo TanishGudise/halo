@@ -12,6 +12,7 @@ from halo.kernels.histogram import sync_free_bincount
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+_UNSET = object()
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -21,20 +22,23 @@ def _gather_reduce_kernel(
     weight_ptr,
     inv_map_ptr,
     out_ptr,
+    valid_rows_ptr,
     n_src,
     hidden,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
+    n_limit = tl.load(valid_rows_ptr).to(tl.int64) if HAS_VALID_ROWS else n_src
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         # Uniform CTA-wide branch: skips sentinel slots (50% at ep=2, 87.5% at ep=8) with zero divergence.
-        if src_row < n_src:
+        if src_row < n_limit:
             vals = tl.load(
                 src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
             ).to(tl.float32)
@@ -49,13 +53,18 @@ def _gather_permute_kernel(
     tokens_ptr,
     token_idx_ptr,
     out_ptr,
+    valid_rows_ptr,
     n_sorted,
     hidden,
     tokens_stride_units,
+    HAS_VALID_ROWS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
+    if HAS_VALID_ROWS:  # noqa: SIM102
+        if row >= tl.load(valid_rows_ptr).to(tl.int64):
+            return
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
     token = tl.load(token_idx_ptr + row).to(tl.int64)
@@ -73,14 +82,21 @@ def _weighted_unpermute_bwd_kernel(
     token_idx_ptr,
     grad_expert_ptr,
     grad_weight_ptr,
+    valid_rows_ptr,
     hidden,
     grad_out_stride_units,
     weight_grad,
+    HAS_VALID_ROWS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
+    if HAS_VALID_ROWS:  # noqa: SIM102
+        if row >= tl.load(valid_rows_ptr).to(tl.int64):
+            if weight_grad:
+                tl.store(grad_weight_ptr + row, 0.0)
+            return
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     grad_row_base = (token * grad_out_stride_units) * STRIDE_SCALE
     weight = tl.load(weight_ptr + row).to(tl.float32)
@@ -139,8 +155,13 @@ def _stride_scale_and_units(stride: int) -> tuple[int, int]:
     return 1, stride
 
 
-def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
-    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
+def _gather_reduce(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < limit``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
     out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
@@ -154,18 +175,23 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         weight.contiguous() if weight is not None else src,
         inv_map.contiguous(),
         out,
+        valid_rows if valid_rows is not None else src,
         src.shape[0],
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
+        HAS_VALID_ROWS=valid_rows is not None,
         BLOCK_H=block_h,
         num_warps=num_warps,
     )
     return out
 
 
-def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
-    """``tokens[sorted_token_idx]`` with L2 persistence on ``tokens`` and streaming writes on ``out``."""
+def _gather_permute(
+    tokens: torch.Tensor, sorted_token_idx: torch.Tensor, valid_rows: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``tokens[sorted_token_idx]`` with L2 persistence on ``tokens`` and streaming writes on ``out``; skips rows
+    at or past ``valid_rows`` when given (sentinel tail ignored by grouped GEMMs)."""
     n_sorted, hidden = sorted_token_idx.shape[0], tokens.shape[-1]
     out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
     if n_sorted == 0:
@@ -179,9 +205,11 @@ def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> tor
         tokens,
         sorted_token_idx.contiguous(),
         out,
+        valid_rows if valid_rows is not None else tokens,
         n_sorted,
         hidden,
         stride_units,
+        HAS_VALID_ROWS=valid_rows is not None,
         BLOCK_H=block_h,
         STRIDE_SCALE=stride_scale,
         num_warps=num_warps,
@@ -189,61 +217,101 @@ def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> tor
     return out
 
 
-def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+def padded_gather_reduce(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
     """The CPU path, and the eager baseline the kernel replaces."""
+    if valid_rows is not None:
+        n_src = src.shape[0]
+        limit = valid_rows.to(device=inv_map.device, dtype=inv_map.dtype)
+        inv_map = torch.where(inv_map < limit, inv_map, n_src)
+        row_valid = torch.arange(n_src, device=src.device, dtype=limit.dtype) < limit
+        src = torch.where(row_valid.unsqueeze(-1), src, 0)
     if weight is not None:
         src = src * weight.unsqueeze(-1).to(src.dtype)
     pad = src.new_zeros(1, src.shape[1])
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+def gather_reduce_rows(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight)
-    return padded_gather_reduce(src, inv_map, weight)
+        return _gather_reduce(src, inv_map, weight, valid_rows=valid_rows)
+    return padded_gather_reduce(src, inv_map, weight, valid_rows=valid_rows)
 
 
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
-    def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
-        ctx.save_for_backward(inv_map)
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        valid_rows: torch.Tensor | None = _UNSET,
+    ):
+        passed_valid = valid_rows is not _UNSET
+        vr = None if not passed_valid else valid_rows
+        ctx.passed_valid = passed_valid
+        ctx.save_for_backward(inv_map, vr)
         if tokens.is_cuda:
-            return _gather_permute(tokens, sorted_token_idx)
+            return _gather_permute(tokens, sorted_token_idx, valid_rows=vr)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
-        (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        inv_map, vr = ctx.saved_tensors
+        grad = gather_reduce_rows(grad_sorted, inv_map, valid_rows=vr)
+        if ctx.passed_valid:
+            return grad, None, None, None
+        return grad, None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
     """``out[r] = sum_k w[j] * expert_out[j]`` for ``j = inv_map[r, k]``. Numerically the eager ``expert_out * w`` then
     padded gather-sum, without the intermediate bf16 rounding of each weighted row. ``expert_out`` is saved only when
-    ``weights`` needs a gradient, the one gradient that reads it."""
+    ``weights`` needs a gradient, the one gradient that reads it. When ``valid_rows`` is set, rows at or past it are
+    sentinel padding: never read in forward or backward, ``grad_weights`` is zeroed there, and ``grad_expert`` rows
+    past ``valid_rows`` are left unwritten on CUDA (downstream grouped GEMMs ignore rows past ``offs[-1]``)."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, valid_rows=_UNSET):
+        passed_valid = valid_rows is not _UNSET
+        vr = None if not passed_valid else valid_rows
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
-        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        ctx.passed_valid = passed_valid
+        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous(), vr)
+        return gather_reduce_rows(expert_out, inv_map, weights, valid_rows=vr)
 
     @staticmethod
     def backward(ctx, grad_out):
-        expert_out, weights, sorted_token_idx = ctx.saved_tensors
+        expert_out, weights, sorted_token_idx, vr = ctx.saved_tensors
         if not grad_out.is_cuda:
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
+            if vr is not None:
+                row_valid = torch.arange(sorted_token_idx.shape[0], device=grad_out.device, dtype=vr.dtype) < vr
+                grad_expert = torch.where(row_valid.unsqueeze(-1), grad_expert, 0)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None
+                return (grad_expert, None, None, None, None) if ctx.passed_valid else (grad_expert, None, None, None)
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
-            grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
+            safe_expert_out = torch.where(row_valid.unsqueeze(-1), expert_out, 0) if vr is not None else expert_out
+            grad_weights = (gathered.to(accumulate) * safe_expert_out.to(accumulate)).sum(-1)
+            if vr is not None:
+                grad_weights = torch.where(row_valid, grad_weights, 0)
+            gw = grad_weights.to(weights.dtype)
+            return (grad_expert, gw, None, None, None) if ctx.passed_valid else (grad_expert, gw, None, None)
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
@@ -262,14 +330,17 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 sorted_token_idx,
                 grad_expert,
                 grad_weights,
+                vr if vr is not None else grad_expert,
                 hidden,
                 stride_units,
                 int(ctx.weight_grad),
+                HAS_VALID_ROWS=vr is not None,
                 BLOCK_H=block_h,
                 STRIDE_SCALE=stride_scale,
                 num_warps=num_warps,
             )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+        gw = grad_weights.to(weights.dtype) if ctx.weight_grad else None
+        return (grad_expert, gw, None, None, None) if ctx.passed_valid else (grad_expert, gw, None, None)
 
 
 class MoEExpertBiasGather(torch.autograd.Function):

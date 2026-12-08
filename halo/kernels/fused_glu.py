@@ -144,6 +144,9 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     return activated, up_g, gate_a, s, glu
 
 
+_UNSET = object()
+
+
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
@@ -151,6 +154,7 @@ def _glu_fwd_kernel(
     gate_ptr,
     up_ptr,
     out_ptr,
+    valid_rows_ptr,
     n_rows,
     width,
     stride_gate,
@@ -161,13 +165,19 @@ def _glu_fwd_kernel(
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
     USE_FAST_TANH: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
     # int64, as rows * stride can exceed 2**31.
-    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_start = tl.program_id(0).to(tl.int64) * ROWS
+    n_limit = tl.load(valid_rows_ptr).to(tl.int64) if HAS_VALID_ROWS else n_rows
+    if HAS_VALID_ROWS:  # noqa: SIM102
+        if row_start >= n_limit:
+            return
+    rows = row_start + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+    mask = (rows[:, None] < n_limit) & (cols[None, :] < width)
     gate = tl.load(
         gate_ptr + rows[:, None] * stride_gate + cols[None, :],
         mask=mask,
@@ -198,6 +208,7 @@ def _glu_bwd_kernel(
     dout_ptr,
     dgate_ptr,
     dup_ptr,
+    valid_rows_ptr,
     n_rows,
     width,
     stride_gate,
@@ -211,12 +222,18 @@ def _glu_bwd_kernel(
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
     USE_FAST_TANH: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_start = tl.program_id(0).to(tl.int64) * ROWS
+    n_limit = tl.load(valid_rows_ptr).to(tl.int64) if HAS_VALID_ROWS else n_rows
+    if HAS_VALID_ROWS:  # noqa: SIM102
+        if row_start >= n_limit:
+            return
+    rows = row_start + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+    mask = (rows[:, None] < n_limit) & (cols[None, :] < width)
     gate = tl.load(
         gate_ptr + rows[:, None] * stride_gate + cols[None, :],
         mask=mask,
@@ -275,7 +292,13 @@ def _kernel_args(combine: GluCombine, *, fast_tanh: bool) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
@@ -283,11 +306,13 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
         gate,
         up,
         out,
+        valid_rows if valid_rows is not None else out,
         n_rows,
         width,
         gate.stride(0),
         up.stride(0),
         **_kernel_args(combine, fast_tanh=_use_fast_tanh(gate)),
+        HAS_VALID_ROWS=valid_rows is not None,
         **tile,
     )
     return out
@@ -300,6 +325,8 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    *,
+    valid_rows: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
     dout2d = _as_rows(grad_out)
@@ -310,6 +337,7 @@ def _glu_backward(
         dout2d,
         dgate,
         dup,
+        valid_rows if valid_rows is not None else dgate,
         n_rows,
         width,
         gate.stride(0),
@@ -318,27 +346,38 @@ def _glu_backward(
         dgate.stride(0),
         dup.stride(0),
         **_kernel_args(combine, fast_tanh=_use_fast_tanh(gate)),
+        HAS_VALID_ROWS=valid_rows is not None,
         **tile,
     )
 
 
 class _FusedGLU(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        combine: GluCombine,
+        valid_rows: torch.Tensor | None = _UNSET,
+    ) -> torch.Tensor:
+        passed_valid = valid_rows is not _UNSET
+        vr = None if not passed_valid else valid_rows
         shape = gate.shape
         gate2d, up2d = _as_rows(gate), _as_rows(up)
-        ctx.save_for_backward(gate2d, up2d)
-        ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine).view(shape)
+        ctx.save_for_backward(gate2d, up2d, vr)
+        ctx.combine, ctx.shape, ctx.passed_valid = combine, shape, passed_valid
+        return _glu_forward(gate2d, up2d, combine, valid_rows=vr).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        gate, up = ctx.saved_tensors
+        gate, up, vr = ctx.saved_tensors
         dgate, dup = (
             torch.empty_like(gate, memory_format=torch.contiguous_format),
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
-        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
+        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, valid_rows=vr)
+        if ctx.passed_valid:
+            return dgate.view(ctx.shape), dup.view(ctx.shape), None, None
         return dgate.view(ctx.shape), dup.view(ctx.shape), None
 
 
@@ -347,21 +386,38 @@ class _FusedPackedGLU(torch.autograd.Function):
     ``.contiguous()`` copies of the halves and no ``cat`` behind ``chunk``."""
 
     @staticmethod
-    def forward(ctx, gate_up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        combine: GluCombine,
+        valid_rows: torch.Tensor | None = _UNSET,
+    ) -> torch.Tensor:
+        passed_valid = valid_rows is not _UNSET
+        vr = None if not passed_valid else valid_rows
         shape = gate_up.shape
         rows2d = _as_rows(gate_up)
         width = shape[-1] // 2
-        ctx.save_for_backward(rows2d)
-        ctx.combine, ctx.shape = combine, shape
-        out = _glu_forward(rows2d[:, :width], rows2d[:, width:], combine)
+        ctx.save_for_backward(rows2d, vr)
+        ctx.combine, ctx.shape, ctx.passed_valid = combine, shape, passed_valid
+        out = _glu_forward(rows2d[:, :width], rows2d[:, width:], combine, valid_rows=vr)
         return out.view(*shape[:-1], width)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        (rows2d,) = ctx.saved_tensors
+        rows2d, vr = ctx.saved_tensors
         width = rows2d.shape[-1] // 2
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-        _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
+        _glu_backward(
+            rows2d[:, :width],
+            rows2d[:, width:],
+            grad_out,
+            grad[:, :width],
+            grad[:, width:],
+            ctx.combine,
+            valid_rows=vr,
+        )
+        if ctx.passed_valid:
+            return grad.view(ctx.shape), None, None
         return grad.view(ctx.shape), None
 
 
@@ -405,14 +461,20 @@ class GluCombine:
             return "gptoss"
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
-    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self, gate: torch.Tensor, up: torch.Tensor, *, valid_rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
         if gate.is_cuda and fused_glu_enabled():
-            return _FusedGLU.apply(gate, up, self)
+            if valid_rows is None:
+                return _FusedGLU.apply(gate, up, self)
+            return _FusedGLU.apply(gate, up, self, valid_rows)
         return self._eager(gate, up)
 
-    def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def packed(self, gate_up: torch.Tensor, *, valid_rows: torch.Tensor | None = None) -> torch.Tensor:
         if gate_up.is_cuda and fused_glu_enabled():
-            return _FusedPackedGLU.apply(gate_up, self)
+            if valid_rows is None:
+                return _FusedPackedGLU.apply(gate_up, self)
+            return _FusedPackedGLU.apply(gate_up, self, valid_rows)
         return self._eager(*gate_up.chunk(2, dim=-1))
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:

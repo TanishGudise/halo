@@ -629,14 +629,15 @@ def test_the_layers_per_unit_override_widens_zero2_units_only(single_rank_mesh, 
         (None, None, 2),
         (1024, None, 10),
         (4096, None, 10),
-        (4097, None, 2),
-        (16384, None, 2),
+        (4097, None, 5),
+        (16384, None, 5),
         (1024, "3", 3),
         (16384, "6", 6),
     ],
 )
 def test_the_unit_size_follows_the_batch_tokens_unless_set(monkeypatch, tokens, env, expected):
-    """Gate B4: a micro-batch of at most 4,096 tokens per rank groups ten layers, a larger one two; the env var wins."""
+    """Gate B4: a micro-batch of at most 4,096 tokens per rank groups ten layers, a larger one five, no hint two; the env
+    var wins."""
     if env is None:
         monkeypatch.delenv(fsdp.LAYERS_PER_UNIT_ENV, raising=False)
     else:

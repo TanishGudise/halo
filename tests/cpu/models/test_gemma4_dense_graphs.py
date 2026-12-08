@@ -406,8 +406,8 @@ def test_the_whole_layer_graphs_only_over_a_static_exchange():
 
 
 def test_segment_a_graphs_up_to_4096_tokens_and_the_whole_layer_up_to_the_exchange_cap(monkeypatch):
-    """Segment a, which holds no collective, captures at 2048x1 and 4096x1 too; the whole layer stops where the
-    sync-free exchange does (1024 tokens), past which DeepEP runs eager after segment a."""
+    """Segment a, which holds no collective, captures at 2048x1 and 4096x1 too; the whole layer follows the
+    sync-free exchange's cap, past which DeepEP runs eager after segment a."""
     assert graphs.MAX_TOKENS == 4096
     monkeypatch.setenv(graphs.DENSE_GRAPHS_ENV, "1")
     layer, _ = _layer()
