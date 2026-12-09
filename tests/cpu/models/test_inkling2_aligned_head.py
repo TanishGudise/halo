@@ -3,7 +3,7 @@
 linear cross-entropy under the Triton interpreter: the same loss and token accuracy bit for bit and the same input
 gradient (bit for bit in fp32, to bf16 rounding in bf16), at
 an unaligned vocabulary, with softcap or none, mean or sum reduction, an upstream scale and several chunks, while the
-padding columns of its logits buffer hold NaN and are never read."""
+buffer it writes starts as NaN, so a padding column read before the GEMM wrote it would show."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from torch import nn
 
 from halo.models.families import inkling2_wave1 as wave1
 
@@ -36,10 +37,11 @@ def test_chunk_size_is_liger_s():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("softcap", [None, 30.0])
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
-def test_aligned_head_matches_liger(monkeypatch, dtype, softcap, reduction):
+@pytest.mark.parametrize("as_parameter", [False, True])
+def test_aligned_head_matches_liger(monkeypatch, dtype, softcap, reduction, as_parameter):
     """Loss and accuracy equal Liger's bit for bit, and so does the input gradient in fp32. In bf16 the input gradient's
-    GEMM reads the logits gradient through its padded row stride, which takes another BLAS kernel than Liger's
-    contiguous one (on the H200 an sm90 kernel in place of the sm80 ``align2`` one), so it agrees to bf16 rounding of a
+    GEMM runs over the padded vocabulary, which takes another BLAS kernel than Liger's unpadded one (on the H200 an
+    sm90 kernel in place of the sm80 ``align2`` one), so it agrees to bf16 rounding of a
     sum in another order. An upstream scale multiplies the gradient as Liger's CUDA scaling kernel does."""
     from liger_kernel.ops import cross_entropy as liger_ce  # noqa: PLC0415
     from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy  # noqa: PLC0415
@@ -49,6 +51,8 @@ def test_aligned_head_matches_liger(monkeypatch, dtype, softcap, reduction):
     tokens, hidden_size, vocab, mem_const = 37, 64, 1003, 3  # 1003: not a multiple of 8; 3 chunks
     hidden = (torch.randn(tokens, hidden_size, generator=gen) * 0.5).to(dtype)
     weight = (torch.randn(vocab, hidden_size, generator=gen) * 0.2).to(dtype)
+    if as_parameter:  # the model's head: moved into a padded storage on the first call
+        weight = nn.Parameter(weight, requires_grad=False)
     targets = torch.randint(0, vocab, (tokens,), generator=gen)
     chunk = wave1._flce_chunk_size(tokens, hidden_size, vocab, mem_const)
     assert chunk < tokens
@@ -66,7 +70,7 @@ def test_aligned_head_matches_liger(monkeypatch, dtype, softcap, reduction):
         leaf = hidden.clone().requires_grad_()
         empty = torch.empty
 
-        def poisoned(*args, **kwargs):  # the padding columns hold NaN: reading one would show
+        def poisoned(*args, **kwargs):  # the buffer starts NaN: a column read before the GEMM wrote it would show
             out = empty(*args, **kwargs)
             return out.fill_(float("nan")) if out.is_floating_point() else out
 
@@ -91,6 +95,28 @@ def test_aligned_head_matches_liger(monkeypatch, dtype, softcap, reduction):
         torch.testing.assert_close(got[2].float(), want[2].float(), rtol=2.0**-7, atol=2.0**-7 * scale_of)
     scale = torch.tensor(0.37)
     assert torch.equal(aligned(scale)[2], got[2] * scale)
+
+
+def test_the_head_parameter_moves_once_into_a_padded_storage():
+    """The GEMMs run over the vocabulary padded to 64 columns: an unaligned extent keeps cuBLAS on its align2 kernels
+    whatever the row stride (HF job profile at efd6b589, 4096x5). The parameter keeps its values and shape, and the
+    padding rows stay zero; it is not copied a second time."""
+    values = torch.randn(1003, 64)
+    weight = nn.Parameter(values.clone(), requires_grad=False)
+    padded = wave1._padded_head_weight(weight, 1024)
+    assert padded.shape == (1024, 64) and torch.equal(padded[:1003], values) and not padded[1003:].any()
+    assert weight.shape == (1003, 64) and torch.equal(weight, values) and weight.is_contiguous()
+    assert padded.data_ptr() == weight.data_ptr()
+    ptr = weight.data_ptr()
+    with torch.no_grad():
+        weight.add_(1.0)  # in place: the padding rows are untouched
+    again = wave1._padded_head_weight(weight, 1024)
+    assert weight.data_ptr() == ptr and torch.equal(again[:1003], values + 1.0) and not again[1003:].any()
+    weight.data = values.clone()  # a new storage: padded again
+    third = wave1._padded_head_weight(weight, 1024)
+    assert torch.equal(third[:1003], values) and not third[1003:].any() and third.data_ptr() == weight.data_ptr()
+    plain = wave1._padded_head_weight(values, 1024)
+    assert torch.equal(plain[:1003], values) and not plain[1003:].any()
 
 
 def test_only_a_frozen_unaligned_cuda_head_takes_it(monkeypatch):

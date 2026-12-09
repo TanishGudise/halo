@@ -222,8 +222,15 @@ def test_sink_scaled_transposed_output_is_the_four_ops_bit_for_bit(dtype):
         result.backward(grad)
         return result.detach(), out.grad, share.grad
 
-    for got, want in zip(run(True), run(False), strict=True):
-        assert got.dtype == want.dtype and got.is_contiguous() and torch.equal(got, want)
+    (result, d_out, d_share), (want_result, want_out, want_share) = run(True), run(False)
+    for got, want in ((result, want_result), (d_out, want_out)):
+        assert got.dtype == want.dtype and torch.equal(got, want)
+    assert result.is_contiguous()
+    assert d_share.dtype == want_share.dtype
+    if dtype == torch.bfloat16:  # the fused backward (sink_scaled_backward): the same fp32 sum in another order
+        torch.testing.assert_close(d_share, want_share, rtol=1e-5, atol=1e-6)
+    else:
+        assert torch.equal(d_share, want_share)
 
 
 def test_flex_kernel_options_take_overrides_from_the_environment(monkeypatch):

@@ -118,10 +118,12 @@ def aligned_head_enabled() -> bool:
     return env_flag("HALO_INKLING2_ALIGNED_HEAD", True)
 
 
-# The logits chunk's row stride, in elements: Mini's vocabulary of 200,058 is not a multiple of 8, so a contiguous
-# [chunk, 200058] bf16 buffer leaves cuBLAS 4-byte aligned rows and it falls back to sm80 ``align2`` kernels (about
-# 275 TFLOPS on the H200, 103 ms a step at 4096x5 for the head's forward and input-gradient GEMMs). Rows padded to 64
-# elements give the GEMMs 128-byte aligned rows; the padding columns are never written or read.
+# The vocabulary the head's GEMMs run over, in elements: Mini's 200,058 is not a multiple of 8, and cuBLAS picks its
+# sm80 ``align2`` kernels for a GEMM whose vocabulary extent is not (about 275 TFLOPS on the H200, 97 ms a step at
+# 4096x5 for the forward and input-gradient GEMMs). An aligned row stride alone left them in place (efd6b589, HF job
+# profile at 4096x5: the same kernels at the same 41-43 ms each). The GEMMs run over 200,064 columns against a copy of
+# the frozen weight padded with zero rows: each padding column's logit is exactly 0, the CE kernel reads only the
+# vocabulary's columns, and in the input gradient each padding column meets a zero row.
 _LOGITS_ROW_ALIGN = 64
 # Liger's CE kernel's widest block over the vocabulary.
 _CE_MAX_BLOCK = 65536 // 2
@@ -135,13 +137,36 @@ def _flce_chunk_size(n_tokens: int, hidden_size: int, vocab_size: int, chunk_mem
     return min(1 << max(0, per_chunk - 1).bit_length(), n_tokens)
 
 
+def _padded_head_weight(weight: torch.Tensor, rows: int) -> torch.Tensor:
+    """``weight`` ``[vocab, hidden]`` with zero rows up to ``rows``, as a view. A parameter is moved once into a
+    zero-padded storage and left a view of its leading rows, so the padding costs ``rows - vocab`` rows, not a second
+    0.9 GiB head (its peaks sit within 2.5 GiB of the 127 GiB line at 32768x1). Writes through the parameter reach
+    only its own rows; a new ``.data`` is padded again on its next call. Any other tensor gets a padded copy."""
+    vocab, width = weight.shape
+    if not isinstance(weight, nn.Parameter):
+        padded = weight.new_zeros((rows, width))
+        padded[:vocab].copy_(weight)
+        return padded
+    if getattr(weight, _PADDED_HEAD_ATTR, None) != (weight.data_ptr(), rows):
+        with torch.no_grad():
+            padded = weight.new_zeros((rows, width))
+            padded[:vocab].copy_(weight)
+        weight.data = padded[:vocab]
+        setattr(weight, _PADDED_HEAD_ATTR, (weight.data_ptr(), rows))
+    return weight.detach().as_strided((rows, width), (width, 1))
+
+
+_PADDED_HEAD_ATTR = "_inkling2_padded_head"
+
+
 class _AlignedHeadCE(torch.autograd.Function):
     """Liger's fused linear cross-entropy for a frozen head (``liger_fused_linear_cross_entropy`` with no weight
-    gradient, hard labels, no z-loss or label smoothing), its logits chunk in a buffer whose rows are padded to
-    :data:`_LOGITS_ROW_ALIGN` elements so both GEMMs read and write aligned rows. Each chunk's logits, the CE kernel
-    (Liger's own, reading them through their row stride and writing their gradient in place) and the input gradient
-    are those Liger computes; the loss sums the same per-token terms. The target count comes from the caller, so no
-    host read happens here."""
+    gradient, hard labels, no z-loss or label smoothing), its GEMMs run over the vocabulary padded to
+    :data:`_LOGITS_ROW_ALIGN` columns against the weight padded with zero rows, so cuBLAS takes aligned kernels. Each
+    chunk's logits (the padding columns exactly 0), the CE kernel (Liger's own, reading the vocabulary's columns
+    through their row stride and writing their gradient in place) and the input gradient (each padding column meeting
+    a zero row) are those Liger computes, summed in another kernel's order; the loss sums the same per-token terms. The
+    target count comes from the caller, so no host read happens here."""
 
     @staticmethod
     def forward(ctx, hidden, weight, targets, ignore_index, reduction, softcap, n_valid, chunk_size, want_accuracy):
@@ -153,12 +178,13 @@ class _AlignedHeadCE(torch.autograd.Function):
         grad_input = torch.empty_like(hidden) if ctx.needs_input_grad[0] else None
         losses = torch.zeros(tokens, dtype=torch.float32, device=hidden.device)
         accuracy = torch.zeros(tokens, dtype=torch.float32, device=hidden.device) if want_accuracy else None
+        padded = _padded_head_weight(weight, row)
         buffer = torch.empty((min(chunk_size, tokens), row), dtype=hidden.dtype, device=hidden.device)
         block = min(_CE_MAX_BLOCK, 1 << (vocab - 1).bit_length())
         for start in range(0, tokens, chunk_size):
             end = min(start + chunk_size, tokens)
-            logits = buffer[: end - start, :vocab]
-            torch.mm(hidden[start:end], weight.t(), out=logits)
+            logits = buffer[: end - start]
+            torch.mm(hidden[start:end], padded.t(), out=logits)
             liger_cross_entropy_kernel[(end - start,)](
                 X_ptr=logits,
                 X_stride=logits.stride(-2),
@@ -191,7 +217,7 @@ class _AlignedHeadCE(torch.autograd.Function):
                 num_warps=32,
             )
             if grad_input is not None:
-                torch.mm(logits, weight, out=grad_input[start:end])
+                torch.mm(logits, padded, out=grad_input[start:end])
         ctx.save_for_backward(grad_input)
         loss = losses.sum()
         token_accuracy = accuracy.sum() / n_valid if accuracy is not None else losses.new_zeros(())

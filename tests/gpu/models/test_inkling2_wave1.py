@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import torch
 from peft import LoraConfig, get_peft_model
+from torch import nn
 
 from halo.env import env_pinned
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
@@ -151,7 +152,8 @@ def check_aligned_head_parity() -> None:
     gen = torch.Generator(device="cuda").manual_seed(0)
     tokens, hidden_size, vocab, mem_const = 3000, 2304, 200058, 13
     hidden = (torch.randn(tokens, hidden_size, generator=gen, device="cuda") * 0.5).bfloat16()
-    weight = (torch.randn(vocab, hidden_size, generator=gen, device="cuda") * 0.02).bfloat16()
+    # A frozen parameter, as the model's head is: the aligned path moves it into a zero-padded storage.
+    weight = nn.Parameter((torch.randn(vocab, hidden_size, generator=gen, device="cuda") * 0.02).bfloat16(), False)
     targets = torch.randint(0, vocab, (tokens,), generator=gen, device="cuda")
     assert wave1._takes_aligned_head(hidden, weight)
 

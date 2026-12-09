@@ -21,6 +21,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_str
+from halo.kernels.inkling2_ops import sink_scaled_backward
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,9 @@ class _SinkScaledTransposed(torch.autograd.Function):
     """``(out.float() * share[..., None]).to(out.dtype).transpose(1, 2).contiguous()`` in one pass: the multiply runs in
     fp32 and rounds to ``out``'s dtype on store, into the ``[batch, q_len, heads, head_dim]`` layout, where the four ops
     swept the output four times (about 45 ms a step at 4096x5 on the H200). The backward runs the ops autograd ran for
-    the four, so both directions are those values bit for bit, and it keeps the 16-bit output, not its fp32 copy."""
+    the four, or for bf16 one Triton pass (:func:`sink_scaled_backward`): the output and ``d_out`` are those values bit
+    for bit, ``d_share`` the same fp32 sum, in another order on the Triton pass. It keeps the 16-bit output, not its fp32
+    copy."""
 
     @staticmethod
     def forward(ctx, out: torch.Tensor, share: torch.Tensor) -> torch.Tensor:
@@ -448,6 +451,12 @@ class _SinkScaledTransposed(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
         out, share = ctx.saved_tensors
+        # One Triton pass on CUDA: the casts and the transposed copy below cost about 27 ms a step at 4096x5 (HF job
+        # profile at efd6b589), and the FlexAttention backward copied the transposed d_out once more.
+        fused = sink_scaled_backward(grad, out, share)
+        if fused is not None:
+            d_out, d_share = fused
+            return (d_out if ctx.needs_input_grad[0] else None), (d_share if ctx.needs_input_grad[1] else None)
         grad = grad.transpose(1, 2).float()
         d_out = (grad * share.unsqueeze(-1)).to(out.dtype) if ctx.needs_input_grad[0] else None
         d_share = (grad * out.float()).sum(-1) if ctx.needs_input_grad[1] else None

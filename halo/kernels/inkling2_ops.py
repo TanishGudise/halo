@@ -776,3 +776,93 @@ def fused_sigmoid_topk_renorm(
 ) -> torch.Tensor:
     """``sigmoid(logits).gather(1, idx)`` renormalized by ``sum + 1e-20`` and scaled by ``routed_scaling_factor``."""
     return _FusedSigmoidTopKRenorm.apply(logits, topk_indices, routed_scaling_factor)
+
+
+# ---------------------------------------------------------------------------
+# Attention sink epilogue backward (``_SinkScaledTransposed`` in inkling2_relative_flex)
+# ---------------------------------------------------------------------------
+
+_SINK_ROWS = 16
+
+
+@triton.jit
+def _round_to_bf16(x):
+    """fp32 to bf16 rounding to nearest, ties to even, by bits: the GPU's cast, and what the interpreter's truncating
+    cast is not."""
+    bits = x.to(tl.uint32, bitcast=True)
+    bits = (bits + (((bits >> 16) & 1) + 0x7FFF)) & 0xFFFF0000
+    return bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
+
+
+@triton.jit(do_not_specialize=["heads", "length"])
+def _sink_scaled_bwd_kernel(
+    grad_ptr,
+    out_ptr,
+    share_ptr,
+    d_out_ptr,
+    d_share_ptr,
+    heads,
+    length,
+    g_sb,
+    g_ss,
+    g_sh,
+    o_sb,
+    o_sh,
+    o_ss,
+    s_sb,
+    s_sh,
+    s_ss,
+    HEAD_DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """One ``(batch, head)`` and ``ROWS`` queries: ``d_out = bf16(grad * share)`` into ``[batch, heads, q_len,
+    head_dim]`` contiguous, ``d_share = sum(grad * out)`` over the head width, both in fp32."""
+    pid = tl.program_id(0).to(tl.int64)
+    batch, head = pid // heads, pid % heads
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, HEAD_DIM)
+    in_rows = rows < length
+    mask = in_rows[:, None]
+    grad = tl.load(
+        grad_ptr + batch * g_sb + head * g_sh + rows[:, None] * g_ss + cols[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    out = tl.load(out_ptr + batch * o_sb + head * o_sh + rows[:, None] * o_ss + cols[None, :], mask=mask, other=0.0)
+    share = tl.load(share_ptr + batch * s_sb + head * s_sh + rows * s_ss, mask=in_rows, other=0.0)
+    d_out = _round_to_bf16(grad * share[:, None])
+    base = (batch * heads + head) * length
+    tl.store(d_out_ptr + (base + rows[:, None]) * HEAD_DIM + cols[None, :], d_out, mask=mask)
+    tl.store(d_share_ptr + base + rows, tl.sum(grad * out.to(tl.float32), axis=1), mask=in_rows)
+
+
+def sink_scaled_backward(
+    grad: torch.Tensor, out: torch.Tensor, share: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``grad`` ``[batch, q_len, heads, head_dim]``, ``out`` ``[batch, heads, q_len, head_dim]`` bf16 and ``share``
+    ``[batch, heads, q_len]`` fp32: ``(d_out, d_share)`` in one pass, ``d_out`` contiguous as the FlexAttention backward
+    reads it. None where the kernel does not apply (off CUDA outside the interpreter, another dtype, a head width
+    that is not a power of two)."""
+    import os  # noqa: PLC0415
+
+    batch, length, heads, head_dim = grad.shape
+    if (
+        not (grad.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
+        or out.dtype != torch.bfloat16
+        or grad.dtype != torch.bfloat16
+        or share.dtype != torch.float32
+        or head_dim & (head_dim - 1)
+        or head_dim > 256
+        or grad.stride(-1) != 1
+        or out.stride(-1) != 1
+    ):
+        return None
+    d_out = torch.empty((batch, heads, length, head_dim), device=grad.device, dtype=out.dtype)
+    d_share = torch.empty((batch, heads, length), device=grad.device, dtype=torch.float32)
+    grid = (batch * heads, triton.cdiv(length, _SINK_ROWS))
+    _sink_scaled_bwd_kernel[grid](
+        grad, out, share, d_out, d_share, heads, length,
+        grad.stride(0), grad.stride(1), grad.stride(2),
+        out.stride(0), out.stride(1), out.stride(2),
+        share.stride(0), share.stride(1), share.stride(2),
+        HEAD_DIM=head_dim, ROWS=_SINK_ROWS, num_warps=4,
+    )  # fmt: skip
+    return d_out, d_share
