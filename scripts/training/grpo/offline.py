@@ -31,6 +31,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import offline_grpo_packed_enabled
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
@@ -116,9 +117,21 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
+    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. When packed varlen
+    # micro-batches are enabled with chunked logprobs on multi-row batches, allow Hopper (FA3) to pick FlashAttention
+    # instead of pinning SDPA so OfflineGRPOTrainer can activate ``_packed_logps``.
+    prefer_varlen_flash = (
+        offline_grpo_packed_enabled()
+        and offline_grpo_config.use_chunked_grpo_logprobs
+        and offline_grpo_config.per_device_train_batch_size > 1
+        and not parallelism_config.is_cp_mode
+        and not getattr(parallelism_config, "is_pp_mode", False)
+    )
     requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        model_config,
+        sinks_reset=args.reset_sinks,
+        context_parallel=parallelism_config.is_cp_mode,
+        prefer_varlen_flash=prefer_varlen_flash,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn

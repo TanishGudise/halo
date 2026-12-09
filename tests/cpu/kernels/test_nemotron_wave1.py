@@ -489,7 +489,7 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 "da_cs_ptr": "*fp32",
                 "d_ptr": "*fp32",
                 "seq_idx_ptr": "*i32",
-                "dx_ptr": "*fp32",
+                "dx_ptr": "*bf16",
                 "ddt_direct_ptr": "*fp32",
                 "dda_pos_ptr": "*fp32",
                 "dd_partial_ptr": "*fp32",
@@ -541,6 +541,117 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 "BLOCK_M": 32,
                 "BLOCK_P": 32,
                 "BLOCK_N": 32,
+                "INPUT_PRECISION": "ieee",
+                "USE_BF16_DOT": False,
+            },
+            4,
+            1,
+        ),
+        (
+            "ssd_bwd_dc_bf16",
+            ssd._ssd_bwd_dc_kernel,
+            {
+                "dcb_ptr": "*fp32",
+                "b_ptr": "*bf16",
+                "dout_ptr": "*fp32",
+                "prev_states_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "dc_ptr": "*bf16",
+                "stride_dcb_b": "i32",
+                "stride_dcb_c": "i32",
+                "stride_dcb_g": "i32",
+                "stride_dcb_m": "i32",
+                "stride_dcb_k": "i32",
+                "stride_b_b": "i32",
+                "stride_b_l": "i32",
+                "stride_b_g": "i32",
+                "stride_b_n": "i32",
+                "stride_do_b": "i32",
+                "stride_do_l": "i32",
+                "stride_do_h": "i32",
+                "stride_do_p": "i32",
+                "stride_st_b": "i32",
+                "stride_st_c": "i32",
+                "stride_st_h": "i32",
+                "stride_st_p": "i32",
+                "stride_st_n": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_dc_b": "i32",
+                "stride_dc_l": "i32",
+                "stride_dc_g": "i32",
+                "stride_dc_n": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+                "state_size": "i32",
+            },
+            {
+                "HEADS_PER_GROUP": 8,
+                "CHUNK_SIZE": 128,
+                "HAS_SEQ_IDX": True,
+                "BLOCK_Q": 32,
+                "BLOCK_N": 32,
+                "BLOCK_K": 32,
+                "BLOCK_P": 32,
+                "INPUT_PRECISION": "ieee",
+                "USE_BF16_DOT": False,
+            },
+            4,
+            1,
+        ),
+        (
+            "ssd_bwd_db_bf16",
+            ssd._ssd_bwd_db_kernel,
+            {
+                "dcb_ptr": "*fp32",
+                "c_ptr": "*bf16",
+                "x_ptr": "*bf16",
+                "dchunk_states_ptr": "*fp32",
+                "dt_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "db_ptr": "*bf16",
+                "stride_dcb_b": "i32",
+                "stride_dcb_c": "i32",
+                "stride_dcb_g": "i32",
+                "stride_dcb_m": "i32",
+                "stride_dcb_k": "i32",
+                "stride_c_b": "i32",
+                "stride_c_l": "i32",
+                "stride_c_g": "i32",
+                "stride_c_n": "i32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_st_b": "i32",
+                "stride_st_c": "i32",
+                "stride_st_h": "i32",
+                "stride_st_p": "i32",
+                "stride_st_n": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_db_b": "i32",
+                "stride_db_l": "i32",
+                "stride_db_g": "i32",
+                "stride_db_n": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+                "state_size": "i32",
+            },
+            {
+                "HEADS_PER_GROUP": 8,
+                "CHUNK_SIZE": 128,
+                "HAS_SEQ_IDX": True,
+                "BLOCK_Q": 32,
+                "BLOCK_N": 32,
+                "BLOCK_K": 32,
+                "BLOCK_P": 32,
                 "INPUT_PRECISION": "ieee",
                 "USE_BF16_DOT": False,
             },
@@ -635,6 +746,20 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 os.unlink(ptx_path)
                 if os.path.exists(cubin_path):
                     os.unlink(cubin_path)
+
+
+def test_nemotron_gc_planner_matches_transformers_linear_attention_spelling():
+    """transformers 5.24 normalizes 'mamba'/'attention' to 'linear_attention'/'full_attention' on NemotronHConfig."""
+    mamba_types = ("mamba", "moe", "mamba", "moe", "attention") * 10
+    norm_types = ("linear_attention", "moe", "linear_attention", "moe", "full_attention") * 10
+    assert plan_nemotron_gc_tiers(mamba_types, 12000, 141.0) == plan_nemotron_gc_tiers(norm_types, 12000, 141.0)
+    # Under a tight budget where MoE+Mamba fit partially, linear_attention must outrank full_attention.
+    unckpt, sac, full = plan_nemotron_gc_tiers(
+        ("full_attention", "linear_attention", "moe"), 1000, 50.0, safety_gib=0.0, static_gib=48.85
+    )
+    assert 2 in unckpt  # moe highest priority
+    assert 1 in unckpt  # linear_attention before full_attention
+    assert 0 not in unckpt
 
 
 if __name__ == "__main__":

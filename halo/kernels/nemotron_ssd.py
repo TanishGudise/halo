@@ -1064,7 +1064,7 @@ def _ssd_bwd_dx_partials_kernel(
     dx_base = pid_b * stride_dx_b + pid_h * stride_dx_h
     tl.store(
         dx_ptr + dx_base + t_k[:, None] * stride_dx_l + offs_p[None, :] * stride_dx_p,
-        dx_k,
+        dx_k.to(dx_ptr.dtype.element_ty),
         mask=mask_k[:, None] & mask_p[None, :],
     )
 
@@ -1161,7 +1161,7 @@ def _ssd_bwd_ddt_da_kernel(
 
     tl.store(
         ddt_out_ptr + pid_b * stride_ddt_b + t * stride_ddt_l + pid_h * stride_ddt_h,
-        ddt_val,
+        ddt_val.to(ddt_out_ptr.dtype.element_ty),
         mask=t_mask,
     )
     bch_idx = (pid_b * n_chunks + pid_c) * n_heads + pid_h
@@ -1299,7 +1299,7 @@ def _ssd_bwd_dc_kernel(
     dc_base = pid_b * stride_dc_b + pid_g * stride_dc_g
     tl.store(
         dc_ptr + dc_base + t_q[:, None] * stride_dc_l + offs_n[None, :] * stride_dc_n,
-        dc_acc,
+        dc_acc.to(dc_ptr.dtype.element_ty),
         mask=mask_q[:, None] & mask_n[None, :],
     )
 
@@ -1437,7 +1437,7 @@ def _ssd_bwd_db_kernel(
     db_base = pid_b * stride_db_b + pid_g * stride_db_g
     tl.store(
         db_ptr + db_base + t_q[:, None] * stride_db_l + offs_n[None, :] * stride_db_n,
-        db_acc,
+        db_acc.to(db_ptr.dtype.element_ty),
         mask=mask_q[:, None] & mask_n[None, :],
     )
 
@@ -1930,7 +1930,7 @@ def _run_ssd_backward(
     dx_bp = _block_size(head_dim, 32 if fp32_dot_prec == "ieee" else 64)
     dx_num_k = triton.cdiv(chunk_size, dx_bk)
     dx_num_p = triton.cdiv(head_dim, dx_bp)
-    dx = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
+    dx = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=x.dtype)
     ddt_dir_part = torch.empty((batch, n_heads, n_chunks, dx_num_p, chunk_size), device=device, dtype=torch.float32)
     dda_pos_part = torch.empty((batch, n_heads, n_chunks, dx_num_p, chunk_size), device=device, dtype=torch.float32)
     dd_part = torch.empty((batch, n_chunks, n_heads, dx_num_k, dx_num_p), device=device, dtype=torch.float32)
@@ -2011,7 +2011,7 @@ def _run_ssd_backward(
     del ddt_dir_part, dda_pos_part, dd_part, dda_st_part, dda_end_pass
 
     # 6. Reverse cumsum -> ddt, dA, ddt_bias
-    ddt = torch.empty((batch, seq_len, n_heads), device=device, dtype=torch.float32)
+    ddt = torch.empty((batch, seq_len, n_heads), device=device, dtype=dt.dtype)
     da_part = torch.empty((batch, n_chunks, n_heads), device=device, dtype=torch.float32)
     ddt_bias_part = (
         torch.empty((batch, n_chunks, n_heads), device=device, dtype=torch.float32) if has_dt_bias else da_part
@@ -2049,12 +2049,15 @@ def _run_ssd_backward(
     ddt_bias = ddt_bias_part.sum(dim=(0, 1)) if has_dt_bias else None
     del ddt_direct, dda_pos, dda_end_total, da_part
 
-    # 7. Group-accumulated dC and dB (split kernels, 32x64x32 -> 0 spills, zero atomics)
+    # 7. Group-accumulated dC and dB (split kernels; 32x32x32 num_stages=1 under ieee -> 0 spills on sm_90a/100a/103a)
     bc_bq = _block_size(chunk_size, 32)
     bc_bk = _block_size(chunk_size, 32)
+    bc_bn = _block_size(state_size, 32 if fp32_dot_prec == "ieee" else 64)
     bc_num_q = triton.cdiv(chunk_size, bc_bq)
-    dC = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=torch.float32)
-    _ssd_bwd_dc_kernel[(batch * n_chunks, n_groups, bc_num_q * num_n)](
+    bc_num_n = triton.cdiv(state_size, bc_bn)
+    bc_stages = 1 if fp32_dot_prec == "ieee" else 2
+    dC = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=C.dtype)
+    _ssd_bwd_dc_kernel[(batch * n_chunks, n_groups, bc_num_q * bc_num_n)](
         dcb,
         B_c,
         dout_c,
@@ -2095,16 +2098,16 @@ def _run_ssd_backward(
         CHUNK_SIZE=chunk_size,
         HAS_SEQ_IDX=has_seq,
         BLOCK_Q=bc_bq,
-        BLOCK_N=block_n,
+        BLOCK_N=bc_bn,
         BLOCK_K=bc_bk,
         BLOCK_P=inner_p,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
-        num_stages=2,
+        num_stages=bc_stages,
     )
-    dB = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=torch.float32)
-    _ssd_bwd_db_kernel[(batch * n_chunks, n_groups, bc_num_q * num_n)](
+    dB = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=B.dtype)
+    _ssd_bwd_db_kernel[(batch * n_chunks, n_groups, bc_num_q * bc_num_n)](
         dcb,
         C_c,
         x_c,
@@ -2146,22 +2149,22 @@ def _run_ssd_backward(
         CHUNK_SIZE=chunk_size,
         HAS_SEQ_IDX=has_seq,
         BLOCK_Q=bc_bq,
-        BLOCK_N=block_n,
+        BLOCK_N=bc_bn,
         BLOCK_K=bc_bk,
         BLOCK_P=inner_p,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
-        num_stages=2,
+        num_stages=bc_stages,
     )
     del dcb, dchunk_states
 
     return (
-        dx.to(x.dtype),
-        ddt.to(dt.dtype),
+        dx,
+        ddt,
         dA.to(A.dtype),
-        dB.to(B.dtype),
-        dC.to(C.dtype),
+        dB,
+        dC,
         dD.to(D.dtype),
         ddt_bias.to(dt_bias.dtype) if ddt_bias is not None and dt_bias is not None else None,
         dinit_states.to(x.dtype) if needs_init_grad else None,

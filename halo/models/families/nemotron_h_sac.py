@@ -121,7 +121,7 @@ nemotron_sac_checkpoint = scoped_checkpoint_func(
 def _layer_unckpt_gib(block_type: str, k_tok: float) -> float:
     if block_type == "moe":
         return _MOE_UNCKPT_PER_1K_GIB * k_tok
-    if block_type == "mamba":
+    if block_type in ("mamba", "linear_attention"):
         return _MAMBA_UNCKPT_PER_1K_GIB * k_tok
     return _ATTN_UNCKPT_PER_1K_GIB * k_tok
 
@@ -131,7 +131,7 @@ def _layer_priority(block_type: str) -> int:
     then Attention."""
     if block_type == "moe":
         return 0
-    if block_type == "mamba":
+    if block_type in ("mamba", "linear_attention"):
         return 1
     return 2
 

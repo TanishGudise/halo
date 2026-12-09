@@ -12,12 +12,13 @@ from unittest import mock
 
 import pytest
 from datasets import Dataset, DatasetDict
-from transformers import Gemma2Config, GemmaConfig, PretrainedConfig, Qwen3Config
+from transformers import Gemma2Config, GemmaConfig, NemotronHConfig, PretrainedConfig, Qwen3Config
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import model_setup
 from halo.entrypoints.model_setup import default_padded_attn_implementation
 from halo.models.attention import selection
+from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.common.offline_grpo import offline_grpo_dataset
 from tests.common.repo import REPO_ROOT, load_script_module
 
@@ -284,6 +285,30 @@ def test_every_call_site_wires_the_exemption_to_the_runs_own_flag(subtests):
                 assert not isinstance(wired[0], ast.Constant), (
                     f"{script.name} hardcodes sinks_reset; it must come from the run's reset_sinks flag"
                 )
+
+
+def test_hopper_prefer_varlen_flash_leaves_packable_nemotron_to_loader(monkeypatch):
+    """On Hopper (H200), offline GRPO with packed varlen micro-batches leaves packable checkpoints to FA3 instead of
+    pinning SDPA (which would silently disable ``_packed_logps``), while keeping non-packed and remote checkpoints on
+    ``sdpa``."""
+    monkeypatch.setattr(selection, "is_blackwell_gpu", lambda: False)
+    monkeypatch.setattr(selection, "is_hopper_gpu", lambda: True)
+    lightning_cfg = NemotronHConfig(**nemotron_h_lightning_config())
+    unset = types.SimpleNamespace(attn_implementation=None)
+
+    assert default_padded_attn_implementation(unset, sinks_reset=True, checkpoint_config=lightning_cfg) == "sdpa"
+    assert (
+        default_padded_attn_implementation(
+            unset, sinks_reset=True, checkpoint_config=lightning_cfg, prefer_varlen_flash=True
+        )
+        is None
+    )
+    assert (
+        default_padded_attn_implementation(
+            unset, sinks_reset=True, checkpoint_config=_RemoteCodeConfig(), prefer_varlen_flash=True
+        )
+        == "sdpa"
+    )
 
 
 if __name__ == "__main__":
