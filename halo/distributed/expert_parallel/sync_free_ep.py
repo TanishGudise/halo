@@ -137,7 +137,7 @@ def can_use_sync_free_ep(
     """Pure, rank-uniform eligibility predicate for zero-sync NVLink EP transport."""
     if not nemotron_sync_free_ep_enabled():
         return False
-    if layer.ep_size <= 1 or layer.ep_config.ep_group is None:
+    if layer.ep_size <= 1 or layer.ep_config.dispatch_ep_group is None:
         return False
     if layer.expert_tp_size != 1 or layer._lowp is not None:
         return False

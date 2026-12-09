@@ -146,9 +146,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
         local_tokens = latent.shape[0]
         latent_pad, experts_pad, weights_pad = pad_rank_tokens(latent, experts, weights, plan_tokens)
+        dispatch_group = self.ep_config.dispatch_ep_group
         with self._perf("ep.sync_free_all_gather"):
             all_x, all_experts, all_weights = sync_free_all_gather(
-                latent_pad, experts_pad, weights_pad, self.ep_config.ep_group, self.ep_size
+                latent_pad, experts_pad, weights_pad, dispatch_group, self.ep_size
             )
         local_experts = localize_expert_ids(all_experts, self.expert_start)
         n_cap = sync_free_capacity(all_x.shape[0], experts.shape[1], self.ep_size)
@@ -157,7 +158,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 all_x, local_experts, all_weights, input_dtype, recv_counts=None, max_slots=n_cap
             )
         with self._perf("ep.sync_free_reduce_scatter"):
-            combined_pad = sync_free_reduce_scatter(partial, self.ep_config.ep_group, self.ep_size)
+            combined_pad = sync_free_reduce_scatter(partial, dispatch_group, self.ep_size)
         return combined_pad[:local_tokens] if local_tokens < plan_tokens else combined_pad
 
     def _dispatch_compute_combine(

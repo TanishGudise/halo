@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.sync_free_ep import (
     NEMOTRON_SYNC_FREE_EP_CAP_FACTOR_ENV,
@@ -27,11 +28,13 @@ from halo.distributed.expert_parallel.sync_free_ep import (
     sync_free_all_gather,
     sync_free_capacity,
     sync_free_ep_fits_hbm,
+    sync_free_reduce_scatter,
 )
 from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import SYNC_FREE_CAPACITY_EXCEEDED, sort_routing_by_expert
 from halo.models.families.nemotron_h_sac import plan_nemotron_gc_tiers
+from tests.common.gloo import run_gloo_ranks
 
 
 def _cpu_grouped_gateless_ffn(
@@ -269,16 +272,27 @@ def test_sync_free_ep_hbm_guard_and_sac_budget():
         unckpt, sac, full = plan_nemotron_gc_tiers(block_types, tok, 141.0, sync_free_ep=True)
         assert (len(unckpt), len(sac), len(full)) == (52, 0, 0)
 
-    # At 12,976 tok UltraFeedback ceiling: can_use_sync_free_ep returns False (> MAX_TOKENS=8192) -> DeepEP fallback.
+    # Real EPConfig instance (catches attribute regressions like ep_group vs dispatch_ep_group!).
+    real_ep_cfg = EPConfig(
+        ep_size=8,
+        stage_world_size=8,
+        nvlink_domain_size=8,
+        experts_fsdp_managed=False,
+    )
+
+    # Single-process EPConfig leaves dispatch_ep_group=None -> can_use_sync_free_ep must return False cleanly!
     class _StubLayer:
-        ep_size = 8
-        expert_tp_size = 1
+        ep_size = real_ep_cfg.ep_size
+        expert_tp_size = real_ep_cfg.expert_tp_size
         _lowp = None
         _use_grouped_mm = True
         hidden_dim = 2688
-        ep_config = type("_Cfg", (), {"ep_group": object()})()
+        ep_config = real_ep_cfg
 
     stub = _StubLayer()
+    assert can_use_sync_free_ep(stub, 5500, 5500, total_mem_gib=141.0) is False
+    # With a live dispatch_ep_group populated on the real EPConfig:
+    real_ep_cfg.dispatch_ep_group = object()
     assert can_use_sync_free_ep(stub, 5500, 5500, total_mem_gib=141.0) is True
     assert can_use_sync_free_ep(stub, 8192, 8192, total_mem_gib=141.0) is True
     assert can_use_sync_free_ep(stub, 12976, 12976, total_mem_gib=141.0) is False
@@ -358,3 +372,40 @@ def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch
     assert waited == [1, 2]
     assert torch.allclose(x.grad, gx.view(ep_size, 7, 33).sum(dim=0))
     assert torch.allclose(w.grad, gw.view(ep_size, 7, 6).sum(dim=0))
+
+
+def _real_ep_config_two_rank_worker(rank: int) -> None:
+    world_size = dist.get_world_size()
+    ep_cfg = EPConfig(
+        ep_size=world_size,
+        stage_world_size=world_size,
+        nvlink_domain_size=world_size,
+        experts_fsdp_managed=False,
+    )
+    assert ep_cfg.dispatch_ep_group is not None
+
+    class _RealCfgLayer:
+        ep_size = ep_cfg.ep_size
+        expert_tp_size = ep_cfg.expert_tp_size
+        _lowp = None
+        _use_grouped_mm = True
+        hidden_dim = 16
+        ep_config = ep_cfg
+
+    assert can_use_sync_free_ep(_RealCfgLayer(), 6, 8, total_mem_gib=141.0) is True
+    torch.manual_seed(100 + rank)
+    x = torch.randn(8, 16, dtype=torch.float32, requires_grad=True)
+    w = torch.randn(8, 2, dtype=torch.float32, requires_grad=True)
+    e = torch.randint(0, 4, (8, 2), dtype=torch.int64)
+    all_x, all_e, all_w = sync_free_all_gather(x, e, w, ep_cfg.dispatch_ep_group, ep_cfg.ep_size)
+    assert all_x.shape == (16, 16) and all_e.shape == (16, 2) and all_w.shape == (16, 2)
+    out = sync_free_reduce_scatter(all_x * all_w.sum(dim=-1, keepdim=True), ep_cfg.dispatch_ep_group, ep_cfg.ep_size)
+    assert out.shape == (8, 16)
+    out.pow(2).sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert w.grad is not None and torch.isfinite(w.grad).all()
+
+
+def test_sync_free_ep_real_ep_config_two_rank_gloo():
+    """End-to-end 2-rank Gloo test using a real EPConfig (verifies dispatch_ep_group wiring, no mocks)."""
+    run_gloo_ranks(_real_ep_config_two_rank_worker, 2)
