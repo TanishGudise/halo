@@ -53,7 +53,9 @@ from halo.models.families.nemotron_h_sac import (
     plan_nemotron_gc_tiers,
 )
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.optimizers import adamw_bf16 as adamw_bf16_mod
 from halo.optimizers.adamw_bf16 import _MULTI_TENSOR_LAUNCH_CAPABILITIES
+from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.parallelism import single_process_ep_config
 
@@ -1078,6 +1080,157 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
             8,
             1,
         ),
+        (
+            "ssd_build_m_decay",
+            ssd._ssd_build_m_decay_kernel,
+            {
+                "cb_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "m_decay_ptr": "*fp32",
+                "stride_cb_b": "i32",
+                "stride_cb_c": "i32",
+                "stride_cb_g": "i32",
+                "stride_cb_m": "i32",
+                "stride_cb_k": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_m_b": "i32",
+                "stride_m_c": "i32",
+                "stride_m_h": "i32",
+                "stride_m_m": "i32",
+                "stride_m_k": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+            },
+            {"HEADS_PER_GROUP": 8, "CHUNK_SIZE": 128, "HAS_SEQ_IDX": True, "BLOCK_M": 32, "BLOCK_K": 64},
+            4,
+            2,
+        ),
+        (
+            "ssd_pack_xdt_fp32",
+            ssd._ssd_pack_xdt_fp32_kernel,
+            {
+                "src_ptr": "*bf16",
+                "dt_ptr": "*fp32",
+                "dst_ptr": "*fp32",
+                "stride_s_b": "i32",
+                "stride_s_l": "i32",
+                "stride_s_h": "i32",
+                "stride_s_p": "i32",
+                "stride_d_b": "i32",
+                "stride_d_c": "i32",
+                "stride_d_h": "i32",
+                "stride_d_q": "i32",
+                "stride_d_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+            },
+            {"CHUNK_SIZE": 128, "USE_DT": True, "BLOCK_Q": 32, "BLOCK_P": 64},
+            4,
+            2,
+        ),
+        (
+            "ssd_combine_fwd_out",
+            ssd._ssd_combine_fwd_out_kernel,
+            {
+                "x_ptr": "*bf16",
+                "y_diag_ptr": "*fp32",
+                "y_off_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "d_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "out_ptr": "*fp32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_yd_b": "i32",
+                "stride_yd_c": "i32",
+                "stride_yd_h": "i32",
+                "stride_yd_q": "i32",
+                "stride_yd_p": "i32",
+                "stride_yo_b": "i32",
+                "stride_yo_c": "i32",
+                "stride_yo_g": "i32",
+                "stride_yo_q": "i32",
+                "stride_yo_ho": "i32",
+                "stride_yo_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_o_b": "i32",
+                "stride_o_l": "i32",
+                "stride_o_h": "i32",
+                "stride_o_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+            },
+            {"HEADS_PER_GROUP": 8, "CHUNK_SIZE": 128, "HAS_SEQ_IDX": True, "BLOCK_M": 32, "BLOCK_P": 64},
+            4,
+            2,
+        ),
+        (
+            "ssd_bwd_dx_combine_partials",
+            ssd._ssd_bwd_dx_combine_partials_kernel,
+            {
+                "x_ptr": "*bf16",
+                "dout_ptr": "*bf16",
+                "out_ptr": "*fp32",
+                "dx_diag_ptr": "*fp32",
+                "dx_st_ptr": "*fp32",
+                "dt_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "d_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "dx_ptr": "*bf16",
+                "ddt_direct_ptr": "*fp32",
+                "dda_pos_ptr": "*fp32",
+                "dd_partial_ptr": "*fp32",
+                "dda_state_end_ptr": "*fp32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_do_b": "i32",
+                "stride_do_l": "i32",
+                "stride_do_h": "i32",
+                "stride_do_p": "i32",
+                "stride_o_b": "i32",
+                "stride_o_l": "i32",
+                "stride_o_h": "i32",
+                "stride_o_p": "i32",
+                "stride_dd_b": "i32",
+                "stride_dd_c": "i32",
+                "stride_dd_h": "i32",
+                "stride_dd_q": "i32",
+                "stride_dd_p": "i32",
+                "stride_ds_b": "i32",
+                "stride_ds_c": "i32",
+                "stride_ds_g": "i32",
+                "stride_ds_q": "i32",
+                "stride_ds_ho": "i32",
+                "stride_ds_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_dx_b": "i32",
+                "stride_dx_l": "i32",
+                "stride_dx_h": "i32",
+                "stride_dx_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+                "n_p_tiles": "i32",
+            },
+            {"HEADS_PER_GROUP": 8, "CHUNK_SIZE": 128, "HAS_SEQ_IDX": True, "BLOCK_K": 32, "BLOCK_P": 64},
+            4,
+            2,
+        ),
     ]
 
     for arch, cap, ptxas_bin in targets:
@@ -1477,6 +1630,85 @@ def test_adaptive_gc_engages_when_gc_only_on_layers(monkeypatch):
     )
     # Cleanly restored on exit.
     assert all(getattr(layer, "gradient_checkpointing", False) for layer in backbone.layers)
+
+
+def test_adamw_bf16_pinned_table_ring_wraparound_and_contiguity(monkeypatch):
+    """_PinnedTableRing stages arbitrary launch widths n <= 256 through contiguous 1D views and syncs slots on wrap."""
+    synced: list[int] = []
+    recorded: list[int] = []
+
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self._ready = False
+
+        def query(self) -> bool:
+            return self._ready
+
+        def synchronize(self) -> None:
+            synced.append(1)
+            self._ready = True
+
+        def record(self, _stream=None) -> None:
+            recorded.append(1)
+            self._ready = False
+
+    real_empty = torch.empty
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: None)
+
+    ring = adamw_bf16_mod._PinnedTableRing(torch.device("cpu"), slots=4)
+    for step, n in enumerate((1, 7, 16, 256, 3, 19, 128, 5)):
+        idx = (
+            torch.arange(adamw_bf16_mod._INDEX_ROWS * n, dtype=torch.int64).view(adamw_bf16_mod._INDEX_ROWS, n) + step
+        )
+        hp = torch.linspace(-1.0, 1.0, adamw_bf16_mod._HPARAM_ROWS * n, dtype=torch.float32).view(
+            adamw_bf16_mod._HPARAM_ROWS, n
+        )
+        out_idx, out_hp = ring.stage_to_device(idx, hp)
+        assert out_idx.is_contiguous() and out_hp.is_contiguous()
+        assert torch.equal(out_idx, idx)
+        assert torch.equal(out_hp, hp)
+    assert len(recorded) == 8
+    assert len(synced) == 4  # wrapped 4 times across a 4-slot ring
+
+
+def test_step_guard_reuses_settled_norm_float_on_log():
+    """NonFiniteStepGuardMixin._maybe_log_save_evaluate replaces CUDA grad_norm with settled float."""
+    captured: list[tuple[tuple, dict]] = []
+
+    class _Base:
+        def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
+            captured.append((args, kwargs))
+
+    class _Host(NonFiniteStepGuardMixin, _Base):
+        def __init__(self) -> None:
+            self.control = SimpleNamespace(should_log=True, should_evaluate=False, should_save=False)
+            self.state = SimpleNamespace(global_step=7)
+            self._globalstep_last_logged = 6
+            self._window_steps_skipped = 0
+            self._last_settled_norm = (7, 1.25)
+
+        def _settle_device_verdict(self) -> None:
+            pass
+
+    class _FakeCudaScalar(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    host = _Host()
+    cuda_gn = torch.tensor(1.25).as_subclass(_FakeCudaScalar)
+    host._maybe_log_save_evaluate(torch.tensor(0.5), cuda_gn, "extra")
+    assert captured[0][0][0] == 1.25 and isinstance(captured[0][0][0], float)
+    captured.clear()
+    host._maybe_log_save_evaluate(torch.tensor(0.5), grad_norm=cuda_gn)
+    assert captured[0][1]["grad_norm"] == 1.25 and isinstance(captured[0][1]["grad_norm"], float)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ class NonFiniteStepGuardMixin:
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
+    _last_settled_norm: tuple[int, float] | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
     # Skipped steps of the training run and of its logging window: transformers divides the run's and a window's
@@ -139,6 +140,7 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
+        self._last_settled_norm = (step, norm)
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
 
@@ -208,6 +210,14 @@ class NonFiniteStepGuardMixin:
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
             self._settle_device_verdict()
+        settled = getattr(self, "_last_settled_norm", None)
+        if settled is not None and settled[0] == self.state.global_step:
+            if args and isinstance(args[0], torch.Tensor) and args[0].is_cuda:
+                args = (settled[1], *args[1:])
+            elif (
+                "grad_norm" in kwargs and isinstance(kwargs["grad_norm"], torch.Tensor) and kwargs["grad_norm"].is_cuda
+            ):
+                kwargs = {**kwargs, "grad_norm": settled[1]}
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan

@@ -54,6 +54,8 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+_HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
+_PINNED_RING_SLOTS = 8
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # H200 (SM90) and B200/B300 (SM100/SM103): multi-tensor launch collapses hundreds of per-param launches into ~2-3,
@@ -329,13 +331,74 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+class _PinnedTableRing:
+    """Per-device ring of pre-allocated pinned host buffers for ``AdamWBF16`` launch tables.
+
+    Eliminates per-step ``cudaHostAlloc`` / ``cudaFreeHost`` driver locks on ``index.pin_memory()`` and
+    ``hparams.pin_memory()`` while keeping H2D transfers 100% race-free via per-slot CUDA events and
+    contiguous 1D-sliced views for arbitrary launch sizes ``n <= _MAX_TENSORS_PER_LAUNCH``.
+    """
+
+    def __init__(self, device: torch.device, slots: int = _PINNED_RING_SLOTS) -> None:
+        self._device = device
+        self._slots = slots
+        self._cursor = 0
+        self._index_bufs = [
+            torch.empty(_INDEX_ROWS * _MAX_TENSORS_PER_LAUNCH, dtype=torch.int64, pin_memory=True)
+            for _ in range(slots)
+        ]
+        self._hparam_bufs = [
+            torch.empty(_HPARAM_ROWS * _MAX_TENSORS_PER_LAUNCH, dtype=torch.float32, pin_memory=True)
+            for _ in range(slots)
+        ]
+        self._events: list[torch.cuda.Event | None] = [None] * slots
+
+    def stage_to_device(self, index: Tensor, hparams: Tensor) -> tuple[Tensor, Tensor]:
+        n = index.shape[1]
+        if n > _MAX_TENSORS_PER_LAUNCH or index.shape[0] != _INDEX_ROWS or hparams.shape != (_HPARAM_ROWS, n):
+            return (
+                index.pin_memory().to(self._device, non_blocking=True),
+                hparams.pin_memory().to(self._device, non_blocking=True),
+            )
+        slot = self._cursor
+        self._cursor = (slot + 1) % self._slots
+        ev = self._events[slot]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        idx_view = self._index_bufs[slot][: _INDEX_ROWS * n].view(_INDEX_ROWS, n)
+        hp_view = self._hparam_bufs[slot][: _HPARAM_ROWS * n].view(_HPARAM_ROWS, n)
+        idx_view.copy_(index)
+        hp_view.copy_(hparams)
+        idx_dev = idx_view.to(self._device, non_blocking=True)
+        hp_dev = hp_view.to(self._device, non_blocking=True)
+        if ev is None:
+            ev = torch.cuda.Event()
+            self._events[slot] = ev
+        ev.record(torch.cuda.current_stream(self._device))
+        return idx_dev, hp_dev
+
+
+_PINNED_TABLE_RINGS: dict[int, _PinnedTableRing] = {}
+
+
+def _stage_launch_tables(index: Tensor, hparams: Tensor, device: torch.device) -> tuple[Tensor, Tensor]:
+    """Copy ``(index, hparams)`` to ``device`` asynchronously without per-step ``cudaHostAlloc``."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        ring = _PINNED_TABLE_RINGS.get(idx)
+        if ring is None:
+            ring = _PinnedTableRing(device)
+            _PINNED_TABLE_RINGS[idx] = ring
+        return ring.stage_to_device(index, hparams)
+    return index.pin_memory().to(device, non_blocking=True), hparams.pin_memory().to(device, non_blocking=True)
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    # A pageable copy would synchronize the stream at the step's head; the ring reuses pinned slots across steps.
+    index, hparams = _stage_launch_tables(index, hparams, device)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
