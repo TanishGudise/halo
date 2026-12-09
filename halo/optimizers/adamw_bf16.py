@@ -5,7 +5,6 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
-import struct
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
@@ -56,8 +55,8 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # The fp32 kernel's readings of two rows (_fused_fp32_update): ``-step_size`` rounded as ``addcdiv_`` rounds its
-# ``value``, where 0 - step_size would turn a zero step's -0.0 to +0.0; and ATen's reciprocal of the host scalar
-# ``bc2_sqrt``.
+# ``value``, where 0 - step_size would turn a zero step's -0.0 to +0.0; and the multiplier ATen divides by the host
+# scalar ``bc2_sqrt`` through, which the launch writes on the device (_write_aten_reciprocals).
 _ROW_NEG_STEP_SIZE = _ROW_STEP_SIZE
 _ROW_INV_BC2_SQRT = _ROW_BC2_SQRT
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
@@ -227,9 +226,9 @@ def _adam_fp32_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Fused Adam step for a group of fp32 params, rounding as the eager in-place chain on CUDA does: ``mul_`` then
-    ``add_(alpha)``'s FMA for ``exp_avg``, ``alpha * grad`` then ``addcmul_``'s FMA for ``exp_avg_sq``, an IEEE square
-    root times the fp32 reciprocal of ``bc2_sqrt`` (as ATen divides by a host scalar), plus ``eps``, and ``addcdiv_``'s
-    FMA over an IEEE quotient. Launched with ``enable_fp_fusion=False``, so no product and sum the eager ops round apart
+    ``add_(alpha)``'s FMA for ``exp_avg``, ``grad * grad`` then ``addcmul_``'s FMA of ``value`` times that product for
+    ``exp_avg_sq``, an IEEE square root times the multiplier ATen divides a host scalar ``bc2_sqrt`` through (the table
+    row holds ATen's own result for ``1 / bc2_sqrt``), plus ``eps``, and ``addcdiv_``'s FMA over an IEEE quotient. Launched with ``enable_fp_fusion=False``, so no product and sum the eager ops round apart
     contract into one FMA. A flagged step writes nothing."""
     tensor, n_elements, first_block, end_block = _program_blocks(
         index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
@@ -267,7 +266,7 @@ def _adam_fp32_kernel(
         if HAS_GRAD_SCALE:
             grad = grad * scale
         ea = tl.fma(one_minus_beta1, grad, tl.load(ea_base + ea_off + offsets, mask=mask) * beta1)
-        easq = tl.fma(one_minus_beta2 * grad, grad, tl.load(easq_base + easq_off + offsets, mask=mask) * beta2)
+        easq = tl.fma(one_minus_beta2, grad * grad, tl.load(easq_base + easq_off + offsets, mask=mask) * beta2)
         tl.store(ea_base + ea_off + offsets, ea, mask=mask)
         tl.store(easq_base + easq_off + offsets, easq, mask=mask)
 
@@ -336,12 +335,6 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _fp32_reciprocal(value: float) -> float:
-    """``1.0f / (float)value`` as ATen computes a CUDA division's host scalar divisor. The float64 quotient of two
-    24-bit operands rounds to the same fp32 as the fp32 division does when the launch table rounds it."""
-    return 1.0 / struct.unpack("f", struct.pack("f", value))[0]
-
-
 def _fused_fp32_update(p: Tensor, state: dict, group: dict) -> _FusedUpdate | None:
     """None unless the four local tensors are fp32, contiguous and one size: those keep the eager step."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
@@ -349,8 +342,23 @@ def _fused_fp32_update(p: Tensor, state: dict, group: dict) -> _FusedUpdate | No
     if any(t.dtype != torch.float32 or not t.is_contiguous() or t.numel() != n for t in tensors):
         return None
     beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
-    hparams = (beta1, beta2, -step_size, _fp32_reciprocal(bc2_sqrt), eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
+    # The bc2_sqrt row holds the divisor until _write_aten_reciprocals puts ATen's multiplier for it in its place.
+    hparams = (beta1, beta2, -step_size, bc2_sqrt, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, 0, _divisibility(tensors))
+
+
+def _write_aten_reciprocals(hparams: Tensor, divisors: Sequence[float]) -> None:
+    """Put ATen's own ``1 / bc2_sqrt`` in the fp32 kernel's row on the device. ATen divides a tensor by a host scalar
+    as the tensor times one multiplier it derives from that scalar, and 1 times the multiplier is exact, so the
+    kernel's product rounds as the eager division does however ATen derives it. One launch per run of equal divisors
+    (one per param group), with no host sync."""
+    row = hparams[_ROW_INV_BC2_SQRT.value]
+    one = torch.ones(1, dtype=torch.float32, device=hparams.device)
+    start = 0
+    for end in range(1, len(divisors) + 1):
+        if end == len(divisors) or divisors[end] != divisors[start]:
+            row[start:end].copy_((one / divisors[start]).expand(end - start))
+            start = end
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
@@ -439,6 +447,8 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
+    if updates[0].tensors[0].dtype == torch.float32:
+        _write_aten_reciprocals(hparams, [update.hparams[_ROW_INV_BC2_SQRT.value] for update in updates])
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 

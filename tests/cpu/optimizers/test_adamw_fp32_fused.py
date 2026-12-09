@@ -24,11 +24,11 @@ from halo.optimizers.adamw_bf16 import (
     _ROW_NEG_STEP_SIZE,
     AdamWBF16,
     _adam_fp32_kernel,
-    _fp32_reciprocal,
     _fused_fp32_update,
     _launch_tables,
     _step_hparams,
     _tensors_per_launch,
+    _write_aten_reciprocals,
 )
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
 from tests.common.adamw_fp32_reference import INTERPRETER_ULPS, CudaParameter
@@ -86,14 +86,18 @@ def test_fused_fp32_step_tracks_eager_under_the_interpreters_split_fma():
     assert not findings, findings
 
 
-def test_reciprocal_rounds_as_an_fp32_division():
-    """Every bias correction of three beta2s over 20k steps, and fp32 values spread over (2^-24, 1]."""
-    values = [(1.0 - beta2**step) ** 0.5 for beta2 in (0.95, 0.99, 0.999) for step in range(1, 20_001)] + torch.rand(
-        50_000, generator=torch.Generator().manual_seed(0), dtype=torch.float64
-    ).clamp_min(2.0**-24).tolist()
-    expected = np.float32(1.0) / np.array(values, dtype=np.float32)
-    got = np.array([_fp32_reciprocal(value) for value in values], dtype=np.float32)
-    assert np.array_equal(expected.view(np.int32), got.view(np.int32))
+def test_the_reciprocal_row_takes_atens_own_quotient():
+    """Runs of equal divisors, as two param groups at different steps give: each column gets ATen's 1 / divisor, and
+    no other row moves."""
+    divisors = [(1.0 - 0.999**3) ** 0.5] * 3 + [(1.0 - 0.95**40) ** 0.5] * 2 + [(1.0 - 0.999**3) ** 0.5]
+    hparams = torch.arange(8 * len(divisors), dtype=torch.float32).view(8, len(divisors))
+    hparams[_ROW_INV_BC2_SQRT.value] = torch.tensor(divisors)
+    before = hparams.clone()
+    _write_aten_reciprocals(hparams, divisors)
+    expected = torch.cat([torch.ones(1) / divisor for divisor in divisors])
+    assert torch.equal(hparams[_ROW_INV_BC2_SQRT.value].view(torch.int32), expected.view(torch.int32))
+    others = [row for row in range(8) if row != _ROW_INV_BC2_SQRT.value]
+    assert torch.equal(hparams[others], before[others])
 
 
 def test_update_rows_hold_the_rounded_eager_scalars():
@@ -109,8 +113,8 @@ def test_update_rows_hold_the_rounded_eager_scalars():
         if value is not None:
             assert hparams[row, 0].item() == struct.unpack("f", struct.pack("f", value))[0], row
     assert (_ROW_NEG_STEP_SIZE.value, _ROW_INV_BC2_SQRT.value) == (2, 3)
-    rounded_bc2 = np.float32(bc2_sqrt)
-    assert hparams[_ROW_INV_BC2_SQRT.value, 0].item() == float(np.float32(1.0) / rounded_bc2)
+    # The divisor itself, until the launch writes ATen's multiplier for it on the device.
+    assert hparams[_ROW_INV_BC2_SQRT.value, 0].item() == float(np.float32(bc2_sqrt))
     assert update.seed == 0
 
 

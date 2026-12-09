@@ -7,7 +7,7 @@ import statistics
 import torch
 import torch.nn as nn
 
-from halo.optimizers.adamw_bf16 import AdamWBF16, _fp32_reciprocal, _tensors_per_launch
+from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
 from tests.common.adamw_fp32_reference import fp32_step_mismatches
 from tests.common.device_step_skip import adamw_bf16_builder, device_skip_mismatches
@@ -97,14 +97,52 @@ def test_mixed_dtypes_match_the_per_parameter_oracle():
     assert not found, found
 
 
-def test_aten_divides_by_a_host_scalar_through_its_reciprocal():
-    """The premise the kernel's bc2_sqrt row rests on, at bias corrections from the first step to a converged one."""
+def test_aten_divides_by_a_host_scalar_as_one_product():
+    """The premise the kernel's bc2_sqrt row rests on (_write_aten_reciprocals): a division by a host scalar is the
+    product with the quotient 1 / scalar that ATen itself returns, at bias corrections from the first step to a
+    converged one."""
     generator = torch.Generator(device="cuda").manual_seed(7)
     x = torch.rand(1 << 20, generator=generator, device="cuda") * 4.0
+    one = torch.ones(1, device="cuda")
     for step in (1, 2, 3, 10, 100, 1000, 10_000):
         divisor = (1.0 - 0.999**step) ** 0.5
-        expected = x * torch.tensor(_fp32_reciprocal(divisor), device="cuda")
-        assert torch.equal((x / divisor).view(torch.int32), expected.view(torch.int32)), step
+        assert torch.equal((x / divisor).view(torch.int32), (x * (one / divisor)).view(torch.int32)), step
+
+
+def _rounding_forms(metrics: dict) -> None:
+    """Which candidate rounding of ``addcmul_`` and of a host-scalar division ATen's CUDA ops match on this build, as
+    metrics (no check), so a parity failure names the op that rounds otherwise. FMAs are emulated in float64, whose
+    one extra rounding can miss a true FMA only on a double-rounding tie."""
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    a = torch.randn(1 << 20, generator=generator, device="cuda")
+    g = torch.randn(1 << 20, generator=generator, device="cuda")
+    alpha = torch.tensor(1.0 - 0.999, device="cuda")
+    eager = a.clone().addcmul_(g, g, value=1.0 - 0.999)
+
+    def fma(x, y, z):
+        return (x.double() * y.double() + z.double()).float()
+
+    forms = {
+        "value_times_product_fma": fma(alpha, g * g, a),
+        "scaled_grad_times_grad_fma": fma(alpha * g, g, a),
+        "value_times_product_unfused": a + alpha * (g * g),
+        "scaled_grad_times_grad_unfused": a + (alpha * g) * g,
+    }
+    for name, value in forms.items():
+        metrics[f"addcmul_matches_{name}"] = torch.equal(eager.view(torch.int32), value.view(torch.int32))
+    x = torch.rand(1 << 20, generator=generator, device="cuda") * 4.0
+    divisor = (1.0 - 0.999) ** 0.5
+    quotient = x / divisor
+    inverses = {
+        "aten_quotient": torch.ones(1, device="cuda") / divisor,
+        "fp32_reciprocal_of_fp32_divisor": torch.ones(1, device="cuda") / torch.tensor(divisor, device="cuda"),
+        "fp32_rounded_float64_reciprocal": torch.tensor(1.0 / divisor, dtype=torch.float32, device="cuda"),
+    }
+    for name, inverse in inverses.items():
+        metrics[f"division_matches_{name}"] = torch.equal(quotient.view(torch.int32), (x * inverse).view(torch.int32))
+    metrics["division_matches_fp32_true_division"] = torch.equal(
+        quotient.view(torch.int32), (x / torch.tensor(divisor, device="cuda")).view(torch.int32)
+    )
 
 
 def test_the_bit_comparison_sees_one_ulp():
@@ -177,12 +215,13 @@ def run(ctx) -> dict:
     )
     record_check(
         checks,
-        "aten_divides_by_a_host_scalar_through_its_reciprocal",
-        test_aten_divides_by_a_host_scalar_through_its_reciprocal,
+        "aten_divides_by_a_host_scalar_as_one_product",
+        test_aten_divides_by_a_host_scalar_as_one_product,
     )
     record_check(checks, "the_bit_comparison_sees_one_ulp", test_the_bit_comparison_sees_one_ulp)
     record_check(checks, "device_skip_is_exact", test_device_skip_is_exact)
     metrics: dict = {}
+    _rounding_forms(metrics)
     record_check(checks, "mistral_expert_step_time", lambda: _check_mistral_expert_step_time(metrics))
     return {"checks": checks, "metrics": metrics}
 
