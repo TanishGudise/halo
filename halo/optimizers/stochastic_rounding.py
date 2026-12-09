@@ -12,6 +12,8 @@ from torch import Tensor
 
 # Launch tile every SR kernel shares.
 SR_BLOCK_SIZE = 1024
+# Set on a parameter kept whole on each rank that must round as FSDP2's ``Shard(0)`` over this many ranks would.
+SR_DIM0_SHARDS_ATTR = "_halo_sr_dim0_shards"
 # Seeds stay inside int32, so a kernel's seed argument keeps one Triton type specialization.
 _SR_SEED_MASK = (1 << 30) - 1
 _MASK64 = (1 << 64) - 1
@@ -38,6 +40,18 @@ def require_param_names(param_groups: list[dict], optimizer: str) -> None:
             f"{optimizer} keys its stochastic rounding by parameter name: build it from named parameters "
             f"(decay_groups, or (name, param) pairs)."
         )
+
+
+def sr_shard_views(param: Tensor, tensors: tuple[Tensor, ...]) -> list[tuple[Tensor, ...]]:
+    """``tensors`` (one parameter's local tensors) cut along dim 0 as FSDP2's ``Shard(0)`` cuts them (``torch.chunk``:
+    ``ceil(rows / ranks)`` rows a shard, an empty tail dropped) when ``param`` carries :data:`SR_DIM0_SHARDS_ATTR`, else
+    whole. Noise is keyed by the local offset, so stepping each view apart draws what each rank drew on its shard."""
+    shards = int(getattr(param, SR_DIM0_SHARDS_ATTR, 1))
+    rows = tensors[0].shape[0] if tensors[0].dim() else 0
+    if shards <= 1 or rows <= 1:
+        return [tensors]
+    per_shard = -(-rows // shards)
+    return [tuple(tensor[start : start + per_shard] for tensor in tensors) for start in range(0, rows, per_shard)]
 
 
 def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:

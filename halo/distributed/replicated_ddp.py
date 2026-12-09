@@ -21,6 +21,7 @@ from halo.env import env_flag, env_positive_int, env_str
 from halo.models.families.gemma4_dense_graphs import is_high_vram_device
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.optimizers.stochastic_rounding import SR_DIM0_SHARDS_ATTR
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.ranks import is_global_main_process
 
@@ -172,6 +173,7 @@ class ReplicatedNonExpertDDP:
         ignored = IdentityParamSet(ignored_params)
         self.buckets, self.optional_params, self.all_managed_params = self._build_buckets(model, ignored)
         self._install_hooks()
+        self._round_as_sharded()
         setattr(model, REPLICATED_DDP_MODEL_ATTR, self)
         backbone = _text_backbone_root(model)
         if backbone is not model:
@@ -229,6 +231,13 @@ class ReplicatedNonExpertDDP:
         # collectives and zero backward hooks; checked via 1-bool host_flags_max at step end.
         optional_params = [p for p in all_managed if id(p) not in assigned]
         return buckets, optional_params, all_managed
+
+    def _round_as_sharded(self) -> None:
+        """AdamWBF16 keys an element's rounding noise by its offset in the local tensor, so a whole replica would draw
+        other noise than the ``SHARD_GRAD_OP`` shards it replaces; marked, each replica steps as those shards did."""
+        ranks = dist.get_world_size(self.dp_group) if dist.is_available() and dist.is_initialized() else 1
+        for param in self.all_managed_params:
+            setattr(param, SR_DIM0_SHARDS_ATTR, ranks)
 
     def broadcast_initial_weights(self) -> int:
         """COLLECTIVE. Broadcast every non-expert floating-point parameter from rank 0 of ``dp_group`` so replicas

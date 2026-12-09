@@ -23,6 +23,7 @@ from halo.optimizers.stochastic_rounding import (
     sr_param_index,
     sr_round_to_bf16,
     sr_seed_pair,
+    sr_shard_views,
     stochastic_round_to_bf16,
 )
 from halo.runtime.dtensor import to_local
@@ -372,8 +373,16 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
-    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+def _local_tensors(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
+
+
+def _fused_update(
+    p: Tensor, name: str, state: dict, group: dict, tensors: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
+) -> _FusedUpdate:
+    """One launch entry over ``tensors``, ``p``'s local tensors by default or one :func:`sr_shard_views` view."""
+    if tensors is None:
+        tensors = _local_tensors(p, state)
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
@@ -651,34 +660,38 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if self._fuses(p):
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
-                        continue
-                    key = (update.group_key, is_divided)
-                    launch_scales[key] = param_scale
-                    launch = pending[key]
-                    launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, param_scale, skip)
-                        launch.clear()
+                    for tensors in sr_shard_views(p, _local_tensors(p, state)):
+                        update = _fused_update(p, name, state, group, tensors)
+                        if not update.tensors[0].numel():
+                            continue
+                        key = (update.group_key, is_divided)
+                        launch_scales[key] = param_scale
+                        launch = pending[key]
+                        launch.append(update)
+                        if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                            _fused_adam_bf16_step(launch, param_scale, skip)
+                            launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
-                    _eager_adam_bf16_step(
-                        p,
-                        p.grad,
-                        state["exp_avg"],
-                        state["exp_avg_sq"],
-                        step_size,
-                        bc2_sqrt,
-                        eps,
-                        wd_factor,
-                        beta1,
-                        beta2,
-                        sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
-                        param_scale,
-                        skip,
-                    )
+                    seeds = sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name))
+                    views = sr_shard_views(p, (p, p.grad, state["exp_avg"], state["exp_avg_sq"]))
+                    for p_view, grad_view, exp_avg_view, exp_avg_sq_view in views:
+                        _eager_adam_bf16_step(
+                            p_view,
+                            grad_view,
+                            exp_avg_view,
+                            exp_avg_sq_view,
+                            step_size,
+                            bc2_sqrt,
+                            eps,
+                            wd_factor,
+                            beta1,
+                            beta2,
+                            seeds,
+                            param_scale,
+                            skip,
+                        )
                     continue
 
                 # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
@@ -735,7 +748,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
                 is_divided = id(p) in divided
-                tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+                tensors = _local_tensors(p, state)
                 if first_device is None:
                     first_device = tensors[0].device
                 sig_items.append(
@@ -750,11 +763,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 )
                 if p.dtype == torch.bfloat16 and force_triton and (p.is_cuda or use_triton_override):
                     fused_params.append(p)
-                    if not tensors[0].numel():
-                        continue
-                    div = _divisibility(tensors)
-                    group_key = (*((t.device, t.dtype) for t in tensors), div)
-                    grouped_chunks[(group_key, is_divided)].append((group_idx, p, name, tensors, group, div))
+                    for view in sr_shard_views(p, tensors):
+                        if not view[0].numel():
+                            continue
+                        div = _divisibility(view)
+                        group_key = (*((t.device, t.dtype) for t in view), div)
+                        grouped_chunks[(group_key, is_divided)].append((group_idx, p, name, view, group, div))
                 else:
                     fp32_entries.append((group_idx, p, is_divided))
 
