@@ -1766,12 +1766,13 @@ def test_causal_block_global_attn_fwd_bwd_parity_and_budget(monkeypatch):
     """``_CausalBlockGlobalAttn`` matches eager causal GQA across multiple query blocks and respects the 1 GiB budget."""
     from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
 
-    # Budget gate: points with > 1 GiB full-square scores (incl. 1024x16 and 4096x1 at 1.5 GiB) trigger block_mm;
-    # small shapes (1024x1=96 MiB, 2048x1=384 MiB) stay untouched on eager matmul.
+    # Budget gate: points with > 2 GiB full-square scores (2048x8, 4096x5, 8192x1, 8192x2, 16384x1) plus
+    # long-sequence >= 4096 shapes above 1 GiB (4096x1 at 1.5 GiB) trigger block_mm; 1024x16 (1.5 GiB, seq=1024)
+    # and small shapes (1024x1, 2048x1) stay on sdpa_flex_sliding for clean step-1 grad_norm / loss_mean parity.
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 1024) is False
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 2048) is False
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(1, 16, 4096) is True
-    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(16, 16, 1024) is True
+    assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(16, 16, 1024) is False
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(8, 16, 2048) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(5, 16, 4096) is True
     assert gemma4_fused_ops._global_attn_exceeds_matmul_budget(2, 16, 8192) is True
@@ -3552,16 +3553,17 @@ def test_wave4_global_bwd_pack_unpack_sm100_sm103_ptx_audit():
 
 
 def test_wave5_global_1024x16_dispatch_and_zero_materialization_sliding_mask(monkeypatch):
-    """Verify Wave 5 routes 1024x16/4096x1 to ``block_mm`` and skips dense 4D sliding mask on pure-causal CUDA FA4/FA2."""
+    """Verify global attention routes 4096x1 to ``block_mm`` while keeping 1024x16 on ``sdpa_flex_sliding`` for clean
+    step-1 grad_norm / loss_mean parity, and skips dense 4D sliding mask on pure-causal CUDA FA4/FA2."""
     from transformers import Gemma4TextConfig  # noqa: PLC0415
 
     from halo.kernels import gemma4_fused_ops  # noqa: PLC0415
     from halo.models.families import gemma4 as gemma4_family  # noqa: PLC0415
 
-    # 1. Verify 1024x16 and 4096x1 now dispatch to gemma4_global_attention, while 1024x1/2048x1 return None.
+    # 1. Verify 4096x1 dispatches to gemma4_global_attention, while 1024x1/2048x1/1024x16 return None.
     monkeypatch.delenv("HALO_GEMMA4_GLOBAL_BACKEND", raising=False)
     monkeypatch.setattr(gemma4_fused_ops._CausalBlockGlobalAttn, "apply", staticmethod(lambda *a: "dispatched"))
-    for b, s, expect in ((1, 1024, None), (1, 2048, None), (16, 1024, "dispatched"), (1, 4096, "dispatched")):
+    for b, s, expect in ((1, 1024, None), (1, 2048, None), (16, 1024, None), (1, 4096, "dispatched")):
         got = gemma4_fused_ops.gemma4_global_attention(
             torch.empty(b, s, 16, 1), torch.empty(b, s, 2, 1), torch.empty(b, s, 2, 1), scale=1.0
         )

@@ -28,6 +28,7 @@ from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
 from halo.models.families.gemma4_dense_graphs import (
+    HIGH_VRAM_LPU10_MAX_TOKENS,
     dense_graphs_enabled,
     dense_graphs_max_tokens,
     is_high_vram_device,
@@ -264,10 +265,10 @@ def config_batch_tokens(args) -> int | None:
 
 
 def small_batch_tokens() -> int:
-    """Per-rank token threshold for ``SMALL_BATCH_LAYERS_PER_UNIT`` (10): 8,192 on >=200 GiB GPUs (B300) when
-    Gemma 4 dense graphs & sync-free EP2 cover 8,192 tokens without DeepEP NVLink contention, else 4,096."""
+    """Per-rank token threshold for ``SMALL_BATCH_LAYERS_PER_UNIT`` (10): 8,192 on >=200 GiB GPUs (B300) where
+    zero-sync EP2 removes DeepEP NVLink contention at 8192x1 with ~80 GiB free, else 4,096."""
     if dense_graphs_enabled() and is_high_vram_device():
-        return max(SMALL_BATCH_TOKENS, dense_graphs_max_tokens())
+        return max(SMALL_BATCH_TOKENS, HIGH_VRAM_LPU10_MAX_TOKENS)
     return SMALL_BATCH_TOKENS
 
 

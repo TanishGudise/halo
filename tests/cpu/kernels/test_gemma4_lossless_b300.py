@@ -1641,13 +1641,14 @@ def test_moe_route_sort_allow_nonlocal_ptx_blackwell_zero_spill(arch: int):
     assert "ld.local" not in ptx and "st.local" not in ptx
 
 
-def test_wave6_high_vram_8192_caps_and_fsdp_lpu_and_pinning(monkeypatch):
-    """On >=200 GiB GPUs (B300), whole-layer dense graphs, sync-free EP2, and FSDP2 LPU=10 extend cleanly to 8,192
-    tokens while >8,192 stays on LPU=2 and unpinned; <200 GiB keeps the 4,096 cap everywhere."""
+def test_wave6_high_vram_decoupled_caps_lpu_and_pinning(monkeypatch):
+    """On >=200 GiB GPUs (B300), dense graphs + storage pinning stay capped at 4,096 (avoiding 30-pool OOM without
+    expandable_segments), FSDP2 LPU=10 extends to 8,192, and Gemma 4 sync-free EP2 decouples independently to 16,384
+    (leaving 4096x5 at 20,480 on DeepEP); <200 GiB keeps the 4,096 cap everywhere."""
     pytest.importorskip("peft")
     from halo.distributed import fsdp  # noqa: PLC0415
     from halo.distributed.expert_parallel import sync_free_ep2  # noqa: PLC0415
-    from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer  # noqa: PLC0415
+    from halo.distributed.expert_parallel.families import gemma4 as ep_gemma4  # noqa: PLC0415
 
     for var in (
         dg.DENSE_GRAPHS_ENV,
@@ -1660,10 +1661,11 @@ def test_wave6_high_vram_8192_caps_and_fsdp_lpu_and_pinning(monkeypatch):
 
     gemma_model = SimpleNamespace(config=SimpleNamespace(model_type="gemma4"))
     qwen_model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3"))
-    ep_layer = object.__new__(EPGemma4MoELayer)
+    ep_layer = object.__new__(ep_gemma4.EPGemma4MoELayer)
 
     # Standard GPU / CPU (<200 GiB): preserves 4,096 cap everywhere.
     monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: False)
+    monkeypatch.setattr(ep_gemma4, "is_high_vram_device", lambda device=None: False)
     monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: False)
     assert dg.dense_graphs_max_tokens() == 4096
     assert ep_layer.sync_free_token_cap() == 4096
@@ -1675,17 +1677,22 @@ def test_wave6_high_vram_8192_caps_and_fsdp_lpu_and_pinning(monkeypatch):
     finally:
         fsdp.set_batch_tokens(None)
 
-    # High-VRAM B300 (>=200 GiB): 8,192 whole-layer + sync-free + LPU=10; >8,192 keeps LPU=2 + unpinned.
+    # High-VRAM B300 (>=200 GiB): graphs/pinning=4,096, LPU=10=8,192, sync-free EP2=16,384 (4096x5 stays DeepEP).
     monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: True)
+    monkeypatch.setattr(ep_gemma4, "is_high_vram_device", lambda device=None: True)
     monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: True)
-    assert dg.dense_graphs_max_tokens() == 8192
-    assert ep_layer.sync_free_token_cap() == 8192
+    assert dg.dense_graphs_max_tokens() == 4096
+    assert ep_layer.sync_free_token_cap() == 16384
     assert fsdp.small_batch_tokens() == 8192
     try:
+        fsdp.set_batch_tokens(4096)
+        assert fsdp.zero2_layers_per_unit() == fsdp.SMALL_BATCH_LAYERS_PER_UNIT
+        assert fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=4096)
+        assert not fsdp._should_pin_unsharded_storage(qwen_model, reshard_after_forward=False, batch_tokens=4096)
+
         fsdp.set_batch_tokens(8192)
         assert fsdp.zero2_layers_per_unit() == fsdp.SMALL_BATCH_LAYERS_PER_UNIT
-        assert fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192)
-        assert not fsdp._should_pin_unsharded_storage(qwen_model, reshard_after_forward=False, batch_tokens=8192)
+        assert not fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192)
 
         for large_tok in (16384, 20480):
             fsdp.set_batch_tokens(large_tok)
@@ -1694,13 +1701,79 @@ def test_wave6_high_vram_8192_caps_and_fsdp_lpu_and_pinning(monkeypatch):
                 gemma_model, reshard_after_forward=False, batch_tokens=large_tok
             )
 
-        # Explicit HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS override is respected on high-VRAM GPUs too.
-        monkeypatch.setenv(dg.MAX_TOKENS_ENV, "4096")
-        assert dg.dense_graphs_max_tokens() == 4096
-        assert ep_layer.sync_free_token_cap() == 4096
-        assert fsdp.small_batch_tokens() == 4096
+        # Explicit HALO_EP2_SYNC_FREE_TOKENS override is respected on high-VRAM GPUs too.
+        monkeypatch.setenv(sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV, "8192")
+        assert ep_layer.sync_free_token_cap() == 8192
     finally:
         fsdp.set_batch_tokens(None)
+
+
+def test_sync_free_ep2_compact_tail_bit_exact_fwd_bwd(monkeypatch):
+    """Tail compaction (used above 8,192 tokens on B300 to save ~56.8 GiB) trims sorted buffers to exact ``offs[-1]``
+    rows and produces bit-exact forward outputs and input/weight gradients vs uncompacted sync-free EP2."""
+    from halo.distributed.expert_parallel import sync_free_ep2  # noqa: PLC0415
+
+    torch.manual_seed(2026)
+    n_tok, hidden, top_k, n_local = 32, 16, 8, 64
+    x_ref = torch.randn((n_tok, hidden), dtype=torch.float32, requires_grad=True)
+    x_cmp = x_ref.detach().clone().requires_grad_(True)
+    w_ref = torch.randn((n_tok, top_k), dtype=torch.float32, requires_grad=True)
+    w_cmp = w_ref.detach().clone().requires_grad_(True)
+    # Mix of local [0, 64) and remote [64, 128) experts (~50% local, matching EP=2).
+    topk_idx = torch.randint(0, 128, (n_tok, top_k), dtype=torch.long)
+
+    # Single-process stub for 2-rank EP collectives: duplicate input on gather, split-sum on reduce-scatter.
+    monkeypatch.setattr(sync_free_ep2, "_check_equal_tokens", lambda _n, _g: None)
+    monkeypatch.setattr(sync_free_ep2.dist, "get_world_size", lambda _g: 2)
+    monkeypatch.setattr(sync_free_ep2, "_all_gather", lambda t, _g, _w: torch.cat([t, t], dim=0))
+    monkeypatch.setattr(
+        sync_free_ep2,
+        "_reduce_scatter",
+        lambda t, _g, _w: t[: t.shape[0] // 2] + t[t.shape[0] // 2 :],
+    )
+
+    seen_rows: list[tuple[int, int]] = []
+
+    def fake_ffn(tokens: torch.Tensor, offs: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        seen_rows.append((int(tokens.shape[0]), int(offs[-1].item())))
+        scale = (expert_ids.to(tokens.dtype) * 0.01 + 1.0).unsqueeze(-1)
+        return tokens * scale
+
+    out_ref = sync_free_ep2.sync_free_expert_exchange(
+        x_ref,
+        topk_idx,
+        w_ref,
+        group=object(),
+        expert_start=0,
+        experts_per_rank=n_local,
+        expert_ffn=fake_ffn,
+        out_dtype=torch.float32,
+        max_tokens=n_tok,
+        compact_tail=False,
+    )
+    out_cmp = sync_free_ep2.sync_free_expert_exchange(
+        x_cmp,
+        topk_idx,
+        w_cmp,
+        group=object(),
+        expert_start=0,
+        experts_per_rank=n_local,
+        expert_ffn=fake_ffn,
+        out_dtype=torch.float32,
+        max_tokens=n_tok,
+        compact_tail=True,
+    )
+
+    # Uncompacted sees full 2*N*K rows; compacted trims to exact offs[-1] valid rows.
+    assert seen_rows[0][0] == 2 * n_tok * top_k
+    assert seen_rows[1][0] == seen_rows[1][1] < 2 * n_tok * top_k
+    assert torch.equal(out_cmp, out_ref)
+
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_cmp.backward(grad_out)
+    assert torch.equal(x_cmp.grad, x_ref.grad)
+    assert torch.equal(w_cmp.grad, w_ref.grad)
 
 
 if __name__ == "__main__":

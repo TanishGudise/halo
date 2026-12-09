@@ -25,11 +25,13 @@ logger = logging.getLogger(__name__)
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
 MAX_TOKENS_ENV = "HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS"
 UNIT_GRAPHS_ENV = "HALO_GEMMA4_UNIT_GRAPHS"
-# Tokens per rank above which segment a stays eager on standard-VRAM (<200 GiB) GPUs. On high-VRAM (>=200 GiB, e.g.
-# B300 288 GiB) GPUs, whole-layer graphs + zero-sentinel sync-free EP2 scale to 8,192 tokens/rank with >80 GiB free.
+# Tokens per rank above which per-layer dense graphs stay eager: 4,096 keeps 30 private graph pools cleanly under
+# 185 GiB reserved even without expandable_segments (8,192 would reserve ~277 GiB > 268.6 GiB B300 HBM). On >=200 GiB
+# GPUs, FSDP2 LPU=10 scales to 8,192 tokens and sync-free EP2 scales independently to 16,384 tokens (compacted >8,192).
 MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
 HIGH_VRAM_MIN_BYTES = 200 * (1 << 30)
-HIGH_VRAM_MAX_TOKENS = 8192
+HIGH_VRAM_LPU10_MAX_TOKENS = 8192
+HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 16384
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2
@@ -72,12 +74,14 @@ def is_high_vram_device(device: torch.device | int | None = None) -> bool:
 
 
 def dense_graphs_max_tokens(device: torch.device | int | None = None) -> int:
-    """Per-rank token cap for whole-layer / segment-a dense graphs: explicit env override, else 8,192 on >=200 GiB
-    GPUs (B300) and ``MAX_TOKENS`` (4,096) on smaller GPUs or CPU."""
+    """Per-rank token cap for whole-layer / segment-a dense graphs: explicit env override or ``MAX_TOKENS`` (4,096).
+
+    Decoupled from high-VRAM ``sync_free_ep2`` (16,384) and ``LPU=10`` (8,192) because 30 private per-layer graph pools
+    without ``expandable_segments`` already reserve 183.9 GiB at 4,096 tokens and would exceed 268.6 GiB B300 HBM at
+    8,192 tokens."""
+    del device
     if env_str(MAX_TOKENS_ENV, "") != "":
         return env_positive_int(MAX_TOKENS_ENV, MAX_TOKENS)
-    if is_high_vram_device(device):
-        return max(MAX_TOKENS, HIGH_VRAM_MAX_TOKENS)
     return MAX_TOKENS
 
 

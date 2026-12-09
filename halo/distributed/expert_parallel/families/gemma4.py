@@ -19,7 +19,12 @@ from halo.kernels.lowp.mxfp8_blackwell import (
     gemma4_mxfp8_moe_enabled,
     mxfp8_grouped_gemm,
 )
-from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled, dense_graphs_max_tokens
+from halo.models.families.gemma4_dense_graphs import (
+    HIGH_VRAM_SYNC_FREE_MAX_TOKENS,
+    dense_graphs_enabled,
+    dense_graphs_max_tokens,
+    is_high_vram_device,
+)
 from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
@@ -100,15 +105,18 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return dense_graphs_enabled() or full_step_graph_enabled()
 
     def sync_free_token_cap(self, device: torch.device | None = None) -> int:
-        """Up to ``dense_graphs_max_tokens(device)`` (8,192 on >=200 GiB B300, 4,096 elsewhere) when Gemma 4 per-layer
-        graphs and sync-free EP2 are active (default on for Gemma 4), or ``full_step_graph_max_tokens()`` when
-        full-step graphs are opted in, unless ``HALO_EP2_SYNC_FREE_TOKENS`` is set explicitly."""
+        """Up to ``HIGH_VRAM_SYNC_FREE_MAX_TOKENS`` (16,384) on ``>= 200 GiB`` GPUs (B300: uncompacted zero-sync
+        through 8,192 and tail-compacted at 16,384 with +0 GiB MoE HBM, leaving 4096x5 at 20,480 on DeepEP), else
+        ``dense_graphs_max_tokens(device)`` (4,096) on smaller GPUs/CPU, unless ``HALO_EP2_SYNC_FREE_TOKENS`` is set."""
         base_cap = ep2_sync_free_tokens()
         if env_str(EP2_SYNC_FREE_TOKENS_ENV, "") != "":
             return base_cap
         sync_free_allowed = self._sync_free_auto_enabled()
         if dense_graphs_enabled() and sync_free_allowed:
-            return max(base_cap, dense_graphs_max_tokens(device))
+            cap = max(base_cap, dense_graphs_max_tokens(device))
+            if is_high_vram_device(device):
+                cap = max(cap, HIGH_VRAM_SYNC_FREE_MAX_TOKENS)
+            return cap
         if full_step_graph_enabled() and sync_free_allowed:
             return max(base_cap, full_step_graph_max_tokens())
         return base_cap

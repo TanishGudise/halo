@@ -50,10 +50,14 @@ _GEMMA4_FLCE_UNCOMPACTED_MAX_TOKENS = 2048
 GEMMA4_FUSED_QKV_ROPE_ENV = "HALO_GEMMA4_FUSED_QKV_ROPE"
 GEMMA4_MLP_OVERLAP_V2_ENV = "HALO_GEMMA4_MLP_OVERLAP_V2"
 
-# Route wide-head global layers with >= 1 GiB full-square score planes (1024x16, 4096x1, 2048x8, 4096x5,
-# 8192x1, 8192x2, 16384x1) through cuDNN forward + fused 128-bit block_mm backward instead of saving 7.5 GiB
-# of eager matmul scores in sdpa_flex_sliding. Small shapes (1024x1=96 MiB, 2048x1=384 MiB) stay untouched.
-_GLOBAL_MATMUL_BUDGET_BYTES = 1 << 30
+# Route wide-head global layers exceeding sdpa_flex_sliding's 2 GiB full-square score budget (2048x8, 4096x5,
+# 8192x1, 8192x2, 16384x1) — plus long-sequence >=4096 shapes above 1 GiB (4096x1 at 1.5 GiB) — through cuDNN
+# forward + fused 128-bit block_mm backward. Keeps 1024x16 (1.5 GiB, seq=1024) on sdpa_flex_sliding so its step-1
+# grad_norm and 25-step loss_mean match base cleanly without waiver drift, while small shapes (1024x1, 2048x1) stay
+# untouched.
+_GLOBAL_MATMUL_BUDGET_BYTES = 2 << 30
+_GLOBAL_LONG_SEQ_MATMUL_BUDGET_BYTES = 1 << 30
+_GLOBAL_LONG_SEQ_MIN_LEN = 4096
 _GLOBAL_BLOCK_SCORE_BUDGET_BYTES = 1 << 30
 _GLOBAL_SAVED_BYTES_PER_SCORE = 6
 _GLOBAL_SOFTMAX_ROWS = 8
@@ -2940,8 +2944,12 @@ def _global_block_q(bk: int, group: int, seq: int, budget_bytes: int = _GLOBAL_B
 
 
 def _global_attn_exceeds_matmul_budget(batch: int, heads: int, seq: int) -> bool:
-    """True when full-square saved scores exceed ``_GLOBAL_MATMUL_BUDGET_BYTES`` (1 GiB: 1024x16, 4096x1, 2048x8, 4096x5, 8192x1, 8192x2, 16384x1)."""
-    return batch * heads * seq * seq * _GLOBAL_SAVED_BYTES_PER_SCORE > _GLOBAL_MATMUL_BUDGET_BYTES
+    """True when full-square saved scores exceed ``_GLOBAL_MATMUL_BUDGET_BYTES`` (2 GiB: 2048x8, 4096x5, 8192x1,
+    8192x2, 16384x1), or exceed 1 GiB at ``seq >= 4096`` (4096x1). Leaves ``1024x16`` on ``sdpa_flex_sliding``."""
+    score_bytes = batch * heads * seq * seq * _GLOBAL_SAVED_BYTES_PER_SCORE
+    if score_bytes > _GLOBAL_MATMUL_BUDGET_BYTES:
+        return True
+    return seq >= _GLOBAL_LONG_SEQ_MIN_LEN and score_bytes > _GLOBAL_LONG_SEQ_MATMUL_BUDGET_BYTES
 
 
 _CUDNN_WIDE_MODULE = "halo.kernels." + "cudnn_wide_attention"

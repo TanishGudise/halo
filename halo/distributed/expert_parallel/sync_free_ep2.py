@@ -17,9 +17,12 @@ from halo.kernels.moe_route_sort import sort_routing_by_expert
 
 EP2_SYNC_FREE_ENV = "HALO_EP2_SYNC_FREE"
 EP2_SYNC_FREE_TOKENS_ENV = "HALO_EP2_SYNC_FREE_TOKENS"
-# Tokens per rank up to which the exchange runs (Gate A3: 1024x1 1.82x over base, 2048x1 and 4096x1 slower than at
-# b42); a larger micro-batch takes DeepEP.
+# Tokens per rank up to which the exchange runs by default on non-Gemma models; Gemma 4 overrides via
+# EPGemma4MoELayer.sync_free_token_cap (4,096 standard; 16,384 on >=200 GiB GPUs with tail compaction above 8,192).
 DEFAULT_SYNC_FREE_TOKENS = 1024
+# Above this per-rank token count outside CUDA graph capture, trim the ~50% non-local sentinel rows to ``offs[-1]``
+# before allocating sorted_tokens/gate_up/glu/expert_out, saving ~56.8 GiB at 16,384 tokens on Gemma 4 26B-A4B.
+COMPACT_TAIL_MIN_TOKENS = 8192
 # ``(group, token count)`` pairs whose count every rank was checked to share.
 _checked_groups: set[tuple[int, int]] = set()
 
@@ -129,13 +132,16 @@ def sync_free_expert_exchange(
     expert_ffn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     out_dtype: torch.dtype,
     max_tokens: int | None = None,
+    compact_tail: bool | None = None,
 ) -> torch.Tensor:
     """``[N, H]``: each of this rank's tokens summed over its ``top_k`` experts on every rank, ``w * ffn(x)``.
 
     ``topk_idx`` holds global expert ids, ``topk_weights`` their gate weights; this rank owns experts
     ``[expert_start, expert_start + experts_per_rank)``. ``expert_ffn(sorted_tokens, offs, sorted_local_ids)`` runs
     the local experts over rows sorted by expert, ``offs`` the int32 group ends; rows past the last end belong to no
-    local expert and are discarded."""
+    local expert and are discarded. Above :data:`COMPACT_TAIL_MIN_TOKENS` outside CUDA graph capture (or when
+    ``compact_tail=True``), slices sorted buffers to ``int(offs[-1].item())`` so saved MoE activations match DeepEP's
+    ``[~N*K]`` HBM footprint with zero extra memory."""
     num_tokens = x.shape[0]
     capacity = ep2_sync_free_tokens() if max_tokens is None else max_tokens
     if num_tokens > capacity:
@@ -153,17 +159,35 @@ def sync_free_expert_exchange(
     sorted_token_idx, sorted_weights, sorted_ids, expert_offs, inv_map = sort_routing_by_expert(
         idx_all - expert_start, w_all, experts_per_rank, None, allow_nonlocal=True
     )
+    capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    should_compact = (
+        (not capturing and num_tokens > COMPACT_TAIL_MIN_TOKENS)
+        if compact_tail is None
+        else (compact_tail and not capturing)
+    )
+    end_row: torch.Tensor | None = expert_offs[-1]
+    inv_for_permute = inv_map
+    if should_compact:
+        n_valid = int(expert_offs[-1].item())
+        if n_valid > 0:
+            sorted_token_idx = sorted_token_idx[:n_valid]
+            sorted_weights = sorted_weights[:n_valid]
+            sorted_ids = sorted_ids[:n_valid]
+            # On CUDA, _gather_reduce_kernel skips inv_map entries >= n_src (= n_valid) natively; on CPU, clamp the
+            # 2*N*K sentinel to n_valid so padded_gather_reduce indexes its appended zero row.
+            if not x.is_cuda:
+                inv_for_permute = inv_map.clamp(max=n_valid)
+            end_row = None
     # A grouped GEMM ignores rows past expert_offs[-1] in forward and leaves them uninitialized in expert_out and in
-    # grad_sorted_tokens. Passing end_row into MoEGatherPermute, fused GLU (via offs[-1]), and MoEWeightedUnpermute
-    # skips the entire ~50% sentinel tail in-kernel without tail-mask passes or host syncs.
-    end_row = expert_offs[-1]
-    sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map, end_row)
+    # grad_sorted_tokens. Passing end_row (when uncompacted) skips the ~50% sentinel tail in-kernel without host syncs;
+    # when compacted, sorted buffers already hold exact valid rows [0:n_valid].
+    sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_for_permute, end_row)
     expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids)
     partial = MoEWeightedUnpermute.apply(
         expert_out.to(out_dtype).contiguous(),
         sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(out_dtype),
         sorted_token_idx,
-        inv_map,
+        inv_for_permute,
         end_row,
     )
     return _ReduceScatterRows.apply(partial, group)
