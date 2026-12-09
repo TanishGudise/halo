@@ -144,7 +144,13 @@ class ExactCounter:
         self.tools = tools
 
     def _n(self, messages: list[dict[str, Any]], *, gen: bool) -> int:
-        ids = self.tok.apply_chat_template(messages, tools=self.tools, tokenize=True, add_generation_prompt=gen)
+        out = self.tok.apply_chat_template(messages, tools=self.tools, tokenize=True, add_generation_prompt=gen)
+        # transformers 5 returns a BatchEncoding (input_ids, attention_mask) where 4.x returned the id list.
+        ids = out["input_ids"] if hasattr(out, "keys") else out
+        if ids and isinstance(ids[0], list):
+            ids = ids[0]
+        if len(ids) < 8:
+            raise ValueError(f"chat template rendered {len(ids)} tokens: the counter is not reading token ids")
         return len(ids)
 
     def lengths(self, messages: list[dict[str, Any]]) -> dict[str, int]:

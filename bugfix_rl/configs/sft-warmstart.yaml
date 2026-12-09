@@ -51,7 +51,7 @@ gradient_accumulation_steps: 4
 num_train_epochs: 2.0
 learning_rate: 1.0e-04
 lr_scheduler_type: cosine
-warmup_ratio: 0.1
+warmup_steps: 1  # transformers 5 dropped warmup_ratio; ~8 optimizer steps (34 rows, packed, GA 4, 2 epochs)
 bf16: true
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
