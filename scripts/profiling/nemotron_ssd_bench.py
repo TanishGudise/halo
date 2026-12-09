@@ -170,7 +170,13 @@ def _bench_case(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Nemotron-3.5-Lightning Mamba-2 Triton SSD micro-benchmark")
     parser.add_argument("--seq-lens", type=int, nargs="+", default=[4096, 8192, 16384])
-    parser.add_argument("--precision", type=str, default="tf32", choices=["auto", "tf32", "ieee", "bf16"])
+    parser.add_argument(
+        "--precision",
+        type=str,
+        default=None,
+        choices=["auto", "tf32", "ieee", "bf16"],
+        help="Precision mode (omit to benchmark both Wave-2 'auto' strict-IEEE and 'tf32' side by side).",
+    )
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)
     args = parser.parse_args()
@@ -179,39 +185,42 @@ def main() -> None:
         raise SystemExit("CUDA device required to run nemotron_ssd_bench.py")
 
     props = torch.cuda.get_device_properties(0)
-    print(f"GPU: {props.name} ({props.total_memory / (1024**3):.1f} GiB), precision={args.precision}")
+    precisions = [args.precision] if args.precision is not None else ["auto", "tf32"]
+    print(f"GPU: {props.name} ({props.total_memory / (1024**3):.1f} GiB), precisions={precisions}")
     print("Geometry: Nemotron-3.5-Lightning (H=64, P=64, G=8, N=128, Q=128, 23 Mamba layers)")
-    print("-" * 128)
-    for seq_len in args.seq_lens:
+    for prec in precisions:
+        print(f"\n=== Precision mode: {prec} ===")
+        print("-" * 128)
+        for seq_len in args.seq_lens:
+            _bench_case(
+                label=f"sft_1x{seq_len}",
+                batch=1,
+                seq_len=seq_len,
+                packed_docs=1,
+                heads=64,
+                head_dim=64,
+                groups=8,
+                state_size=128,
+                chunk_size=128,
+                precision=prec,
+                warmup=args.warmup,
+                iters=args.iters,
+            )
+        # Offline GRPO packed 8-row representative shape (~6,400 real tokens packed into 1 varlen row)
         _bench_case(
-            label=f"sft_1x{seq_len}",
+            label="grpo_packed_8x800",
             batch=1,
-            seq_len=seq_len,
-            packed_docs=1,
+            seq_len=6400,
+            packed_docs=8,
             heads=64,
             head_dim=64,
             groups=8,
             state_size=128,
             chunk_size=128,
-            precision=args.precision,
+            precision=prec,
             warmup=args.warmup,
             iters=args.iters,
         )
-    # Offline GRPO packed 8-row representative shape (~6,400 real tokens packed into 1 varlen row)
-    _bench_case(
-        label="grpo_packed_8x800",
-        batch=1,
-        seq_len=6400,
-        packed_docs=8,
-        heads=64,
-        head_dim=64,
-        groups=8,
-        state_size=128,
-        chunk_size=128,
-        precision=args.precision,
-        warmup=args.warmup,
-        iters=args.iters,
-    )
 
 
 if __name__ == "__main__":

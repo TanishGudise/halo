@@ -15,21 +15,26 @@ Verifies real CUDA forward + backward parity across every Wave-1 optimization be
 from __future__ import annotations
 
 import functools
+import time
 from types import SimpleNamespace
 
 import torch
 from transformers import NemotronHConfig, NemotronHForCausalLM
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHRMSNormGated
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
+from halo.distributed.fsdp import layers_per_shard_group
 from halo.env import offline_grpo_packed_enabled
 from halo.kernels.grad_norm import fused_grad_norm_enabled, sum_of_squares
 from halo.kernels.nemotron_fused_ops import (
     ep_shared_overlap_bwd_enabled,
+    fused_nemotron_rms_norm_gated,
     fused_nemotron_router,
     fused_relu2,
     nemotron_fused_ops_enabled,
 )
 from halo.kernels.nemotron_ssd import (
+    _resolve_dot_mode,
     nemotron_ssd_precision,
     nemotron_triton_ssd_enabled,
     triton_mamba2_chunk_scan,
@@ -43,6 +48,8 @@ from halo.models.families.nemotron_h_sac import (
     nemotron_gc_token_scope,
     nemotron_sac_enabled,
 )
+from halo.optimizers import adamw_bf16 as adamw_bf16_mod
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.harness import gpu_test_main, record_check
@@ -148,9 +155,10 @@ def _run_ssd_eager_and_triton(
 
 
 def test_clean_zero_env_defaults() -> None:
-    """Every Wave-1 knob defaults ON cleanly without any runtime env vars."""
+    """Every Wave-1/Wave-2 knob defaults ON cleanly without any runtime env vars."""
     assert nemotron_triton_ssd_enabled() is True
     assert nemotron_ssd_precision() == "auto"
+    assert _resolve_dot_mode(torch.bfloat16) == ("tf32", "ieee", False)
     assert nemotron_fused_ops_enabled() is True
     assert ep_shared_overlap_bwd_enabled() is True
     assert nemotron_adaptive_gc_enabled() is True
@@ -159,6 +167,8 @@ def test_clean_zero_env_defaults() -> None:
     assert offline_grpo_packed_enabled() is True
     assert fused_grad_norm_enabled() is True
     assert EPNemotronHMoELayer._DEFAULT_SHARED_OVERLAP is True
+    assert (9, 0) in adamw_bf16_mod._MULTI_TENSOR_LAUNCH_CAPABILITIES
+    assert layers_per_shard_group(False, num_layers=52) == 4
 
 
 def test_triton_ssd_fp32_ieee_parity(device: torch.device) -> None:
@@ -424,12 +434,132 @@ def test_offline_grpo_packed_vs_per_row_cuda_parity(device: torch.device) -> Non
 
     active = comp_mask.bool()
     lp_err = max_abs_rel_err(logps_p[active].float(), logps_s[active].float())
-    max_g_err = max(
-        fro_rel_err(p.grad.float(), grads_s[n].float()) for n, p in model.named_parameters() if p.grad is not None
+    per_param_errs = sorted(
+        (
+            (n, fro_rel_err(p.grad.float(), grads_s[n].float()))
+            for n, p in model.named_parameters()
+            if p.grad is not None
+        ),
+        key=lambda item: item[1],
+        reverse=True,
     )
-    log(f"  offline_grpo_packed ({impl}) logps_err={lp_err:.2e}, max_grad_fro_err={max_g_err:.2e}")
+    max_g_err = per_param_errs[0][1]
+    top3 = ", ".join(f"{n}={err:.2e}" for n, err in per_param_errs[:3])
+    log(
+        f"  offline_grpo_packed ({impl}, ssd_dot_mode={_resolve_dot_mode(torch.bfloat16)}) "
+        f"logps_err={lp_err:.2e}, max_grad_fro_err={max_g_err:.2e} | top3=[{top3}]"
+    )
     assert lp_err <= 2e-2, f"packed logps err {lp_err}"
     assert max_g_err <= 3e-2, f"packed grad err {max_g_err}"
+
+
+def test_fused_nemotron_rms_norm_gated_cuda_parity_and_ms(device: torch.device) -> None:
+    """Wave-2 fused per-group NemotronHRMSNormGated matches eager in fp32 (<=1e-6) and bf16 (<=1e-3) + times ms."""
+    stock_forward = NemotronHRMSNormGated.forward.__wrapped__
+    for dtype, fwd_tol, bwd_tol in ((torch.float32, 1e-6, 1e-5), (torch.bfloat16, 1e-3, 5e-3)):
+        for with_gate in (True, False):
+            gen = torch.Generator(device="cpu").manual_seed(_SEED + int(with_gate))
+            x_base = torch.randn(1, 1024, 4096, generator=gen, dtype=dtype).to(device)
+            g_base = torch.randn(1, 1024, 4096, generator=gen, dtype=dtype).to(device) if with_gate else None
+            w_base = torch.randn(4096, generator=gen, dtype=dtype).to(device)
+            dy = torch.randn(1, 1024, 4096, generator=gen, dtype=dtype).to(device)
+
+            mod = NemotronHRMSNormGated(4096, eps=1e-5, group_size=512).to(device=device, dtype=dtype)
+            with torch.no_grad():
+                mod.weight.copy_(w_base)
+
+            x_ref = x_base.clone().requires_grad_(True)
+            g_ref = g_base.clone().requires_grad_(True) if with_gate else None
+            y_ref = stock_forward(mod, x_ref, g_ref)
+            y_ref.backward(dy)
+            dw_ref = mod.weight.grad.detach().clone()
+
+            x_tr = x_base.clone().requires_grad_(True)
+            g_tr = g_base.clone().requires_grad_(True) if with_gate else None
+            w_tr = w_base.clone().requires_grad_(True)
+            y_tr = fused_nemotron_rms_norm_gated(x_tr, g_tr, w_tr, group_size=512, eps=1e-5)
+            y_tr.backward(dy)
+
+            y_err = max_abs_rel_err(y_tr.float(), y_ref.float())
+            dx_err = fro_rel_err(x_tr.grad.float(), x_ref.grad.float())
+            dw_err = fro_rel_err(w_tr.grad.float(), dw_ref.float())
+            dg_err = fro_rel_err(g_tr.grad.float(), g_ref.grad.float()) if with_gate else 0.0
+            log(
+                f"  rms_norm_gated ({dtype}, gate={with_gate}) "
+                f"y_err={y_err:.2e} dx={dx_err:.2e} dg={dg_err:.2e} dw={dw_err:.2e}"
+            )
+            assert y_err <= fwd_tol and dx_err <= bwd_tol and dw_err <= bwd_tol and dg_err <= bwd_tol
+
+    # Per-layer timing at Nemotron-3.5-Lightning geometry (1x4096x4096, group_size=512, bf16)
+    x_b = torch.randn(1, 4096, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
+    g_b = torch.randn(1, 4096, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy_b = torch.randn(1, 4096, 4096, device=device, dtype=torch.bfloat16)
+    mod_b = NemotronHRMSNormGated(4096, eps=1e-5, group_size=512).to(device=device, dtype=torch.bfloat16)
+
+    def _time(fn) -> float:
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(10):
+            fn()
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 100.0
+
+    def _run_eager():
+        x_b.grad = g_b.grad = mod_b.weight.grad = None
+        stock_forward(mod_b, x_b, g_b).backward(dy_b)
+
+    def _run_fused():
+        x_b.grad = g_b.grad = mod_b.weight.grad = None
+        fused_nemotron_rms_norm_gated(x_b, g_b, mod_b.weight, group_size=512, eps=1e-5).backward(dy_b)
+
+    eager_ms = _time(_run_eager)
+    fused_ms = _time(_run_fused)
+    log(
+        f"  rms_norm_gated 1x4096x4096 bf16 fwd+bwd: eager={eager_ms:.3f} ms -> fused={fused_ms:.3f} ms "
+        f"({eager_ms / max(fused_ms, 1e-6):.2f}x, 23L: {eager_ms * 23:.1f} -> {fused_ms * 23:.1f} ms)"
+    )
+
+
+def test_sm90_multi_tensor_adamw_bf16_bit_exact(device: torch.device) -> None:
+    """Wave-2 SM90 multi-tensor AdamWBF16 matches lone-tensor launches bit-for-bit (0.0 max diff)."""
+    assert (9, 0) in adamw_bf16_mod._MULTI_TENSOR_LAUNCH_CAPABILITIES
+    gen = torch.Generator(device="cpu").manual_seed(_SEED)
+    shapes = [(4096, 2688), (2688, 128), (4096,), (1024, 512), (777, 131), (64, 64)] * 4
+    base_params = [torch.randn(s, generator=gen, dtype=torch.bfloat16).to(device) for s in shapes]
+    grads = [torch.randn(s, generator=gen, dtype=torch.bfloat16).to(device) for s in shapes]
+    names = [f"layer.{i}.weight" for i in range(len(shapes))]
+
+    def _run_two_steps(multi_enabled: bool):
+        params = [torch.nn.Parameter(p.clone()) for p in base_params]
+        groups = [
+            {"params": params[:12], "param_names": names[:12], "weight_decay": 0.01},
+            {"params": params[12:], "param_names": names[12:], "weight_decay": 0.0},
+        ]
+        saved = adamw_bf16_mod._MULTI_TENSOR_LAUNCH_CAPABILITIES
+        try:
+            if not multi_enabled:
+                adamw_bf16_mod._MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset()
+            opt = AdamWBF16(groups, lr=5e-5, betas=(0.9, 0.999), eps=1e-8)
+            for _ in range(2):
+                for p, g in zip(params, grads, strict=True):
+                    p.grad = g.clone()
+                opt.step()
+            return [
+                (p.detach().clone(), opt.state[p]["exp_avg"].clone(), opt.state[p]["exp_avg_sq"].clone())
+                for p in params
+            ]
+        finally:
+            adamw_bf16_mod._MULTI_TENSOR_LAUNCH_CAPABILITIES = saved
+
+    lone = _run_two_steps(False)
+    multi = _run_two_steps(True)
+    for i, ((lp, lea, leasq), (mp, mea, measq)) in enumerate(zip(lone, multi, strict=True)):
+        assert torch.equal(mp, lp), f"param {i} diverged between lone and multi-tensor AdamWBF16"
+        assert torch.equal(mea, lea), f"exp_avg {i} diverged"
+        assert torch.equal(measq, leasq), f"exp_avg_sq {i} diverged"
+    log(f"  sm90 multi-tensor AdamWBF16 vs lone-tensor ({len(shapes)} bf16 params, 2 steps): 0.0 max diff (bit-exact)")
 
 
 @gpu_test_main(exact_world_size=1, prefix="nemotron_wave1_gpu")
@@ -447,7 +577,17 @@ def run(ctx):
         checks, "fused_nemotron_router_cuda_parity", functools.partial(test_fused_nemotron_router_cuda_parity, device)
     )
     record_check(
+        checks,
+        "fused_nemotron_rms_norm_gated_cuda_parity_and_ms",
+        functools.partial(test_fused_nemotron_rms_norm_gated_cuda_parity_and_ms, device),
+    )
+    record_check(
         checks, "fused_grad_norm_v4_cuda_parity", functools.partial(test_fused_grad_norm_v4_cuda_parity, device)
+    )
+    record_check(
+        checks,
+        "sm90_multi_tensor_adamw_bf16_bit_exact",
+        functools.partial(test_sm90_multi_tensor_adamw_bf16_bit_exact, device),
     )
     record_check(checks, "adaptive_gc_sac_cuda_parity", functools.partial(test_adaptive_gc_sac_cuda_parity, device))
     record_check(

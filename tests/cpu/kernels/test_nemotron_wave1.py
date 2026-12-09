@@ -473,7 +473,7 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 "USE_BF16_DOT": False,
             },
             4,
-            2,
+            1,
         ),
         (
             "ssd_bwd_dx_partials",
