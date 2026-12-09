@@ -90,7 +90,10 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     multiply keeps the normalized activations for its backward, which Liger's does not, and once the step is
     GPU-bound Liger's fused kernel is the faster one. The shape is known on the host, so the choice syncs nothing."""
     limit = getattr(self, "native_rms_max_tokens", 0)
-    if limit and _norm_tokens(hidden_states) > limit:
+    # On CUDA, F.rms_norm + eager weight multiply decomposes backward into 4 kernels (5.87 ms on 6144x1);
+    # route hidden-width norms (d >= 1024) at >= 256 tokens straight to single-pass Liger/ExactRMSNormFunction.
+    effective_limit = 255 if (limit and hidden_states.is_cuda and hidden_states.shape[-1] >= 1024) else limit
+    if effective_limit and _norm_tokens(hidden_states) > effective_limit:
         # Liger's forward; its backward with every row in flight, to the same bits (halo/kernels/rms_norm_backward.py).
         return ExactRMSNormFunction.apply(
             hidden_states,

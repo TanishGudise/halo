@@ -17,6 +17,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, eager
 
 from halo.env import env_flag
 from halo.kernels.fused_gate_up_silu import fused_gate_up_silu
+from halo.kernels.fused_qk_norm_rope import fused_qkv_qk_norm_rope
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -101,17 +102,13 @@ def _fused_qwen3_attention_forward(
     hidden_shape = (*input_shape, -1, self.head_dim)
     qkv = self.qkv_proj(hidden_states)
     cos, sin = position_embeddings
-    fused_qk_rope = getattr(self, "_halo_fused_qk_norm_rope", None)
-    if fused_qk_rope is not None and qkv.is_cuda and cache is None:
-        query_states, key_states, value_states = fused_qk_rope(
-            qkv,
-            self.q_norm,
-            self.k_norm,
-            cos,
-            sin,
-            self._qkv_sizes,
-            self.head_dim,
-        )
+    fused = (
+        fused_qkv_qk_norm_rope(qkv, self.q_norm, self.k_norm, cos, sin, self._qkv_sizes, self.head_dim)
+        if qkv.is_cuda and cache is None
+        else None
+    )
+    if fused is not None:
+        query_states, key_states, value_states = fused
     else:
         q_raw, k_raw, v_raw = qkv.split(self._qkv_sizes, dim=-1)
         query_states = self.q_norm(q_raw.view(hidden_shape)).transpose(1, 2)
