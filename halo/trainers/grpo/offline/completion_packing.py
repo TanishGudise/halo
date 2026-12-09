@@ -1,0 +1,91 @@
+"""Offline GRPO's multi-row batch scored as one packed row (``HALO_OFFLINE_GRPO_PACKING``, on by default): attended
+tokens in transformers' unpadding order, each at its padded column's position, with the varlen lengths FlashAttention
+reads; only completion-predicting positions reach the head. Mechanism and limits:
+agent-docs/training-methods/grpo/offline.md#packed-scoring-and-the-checkpointing-budget."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from halo.env import env_flag
+
+OFFLINE_GRPO_PACKING_ENV = "HALO_OFFLINE_GRPO_PACKING"
+# The backends that take explicit varlen lengths (``cu_seq_lens_q`` and the rest); others would rebuild a mask.
+VARLEN_ATTN_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
+
+
+def offline_grpo_packing_enabled() -> bool:
+    return env_flag(OFFLINE_GRPO_PACKING_ENV, True)
+
+
+@dataclass(frozen=True)
+class PackedCompletionRows:
+    """``input_ids`` and ``position_ids`` are ``[1, tokens]``; ``varlen`` the attention kwargs; ``scored_index`` the
+    packed positions whose logits predict a completion token, in the order of ``targets`` (``[1, scored]``) and of
+    ``window_index``, their flat index into the ``[rows, logits_to_keep]`` completion window."""
+
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    varlen: dict
+    scored_index: torch.Tensor
+    targets: torch.Tensor
+    window_index: torch.Tensor
+    tokens: int
+    scored: int
+
+
+def pack_completion_rows(
+    input_ids: torch.Tensor, attention_mask: torch.Tensor, logits_to_keep: int
+) -> PackedCompletionRows:
+    """Rows as ``OfflineGRPOTrainer._joined_rows`` lays them out: the prompt left-padded, the completion (the last
+    ``logits_to_keep`` columns) right-padded. One host read, of the per-row lengths."""
+    rows, width = attention_mask.shape
+    prompt_width = width - logits_to_keep
+    mask = attention_mask.reshape(-1).bool()
+    window = attention_mask[:, prompt_width:].reshape(-1).bool()
+    lengths_on_device = attention_mask.sum(dim=1, dtype=torch.int32)
+    host = torch.cat(
+        [
+            lengths_on_device,
+            attention_mask[:, :prompt_width].sum(dim=1, dtype=torch.int32),
+            window.sum(dtype=torch.int32).view(1),
+        ]
+    ).tolist()
+    lengths, prompt_lengths, scored = host[:rows], host[rows : 2 * rows], int(host[-1])
+    if min(prompt_lengths, default=1) < 1:
+        raise ValueError(
+            f"An offline GRPO row has no prompt token (prompt lengths {prompt_lengths}): its first completion token "
+            f"has nothing to be predicted from."
+        )
+    tokens = sum(lengths)
+    # Row-major, as transformers' unpadding (``_get_unpad_data``) orders the same tokens.
+    source = torch.nonzero_static(mask, size=tokens).squeeze(1)
+    cu_seq_lens = F.pad(lengths_on_device.cumsum(0, dtype=torch.int32), (1, 0))
+    longest = max(lengths, default=0)
+    packed_column = mask.cumsum(0) - 1
+    window_index = torch.nonzero_static(window, size=scored).squeeze(1)
+    target_flat = (window_index // logits_to_keep) * width + prompt_width + window_index % logits_to_keep
+    return PackedCompletionRows(
+        input_ids=input_ids.reshape(-1)[source].unsqueeze(0),
+        position_ids=(source % width).unsqueeze(0),
+        varlen={
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": longest,
+            "max_length_k": longest,
+        },
+        scored_index=packed_column[target_flat - 1],
+        targets=input_ids.reshape(-1)[target_flat].unsqueeze(0),
+        window_index=window_index,
+        tokens=tokens,
+        scored=scored,
+    )
+
+
+def scatter_completion_window(values: torch.Tensor, packed: PackedCompletionRows, rows: int, width: int):
+    """``[scored]`` per-token values back into the ``[rows, width]`` completion window, zero at the padding, which
+    every consumer masks."""
+    return values.new_zeros(rows * width).index_put((packed.window_index,), values).view(rows, width)

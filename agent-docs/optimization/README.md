@@ -33,6 +33,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 - [Liger kernels](liger-kernels.md): Triton kernels for a cross-entropy that keeps the logits, RMS normalization, SwiGLU and RoPE. On by default; set `use_liger_kernel: false` to disable.
 - [torch.compile](torch-compile.md): Inductor compilation of the spans between MoE/attention graph breaks (`torch_compile: true`), at most 1% on EP MoE and slower in `reduce-overhead` mode.
 - [Checkpointing plan](../training-methods/callbacks.md#gradientcheckpointingplancallback): `gradient_checkpointing_plan: auto` measures one fully checkpointed step and checkpoints only the decoder layers the memory budget needs (opt-in, packed SFT rows).
+- [Checkpointing budget](../training-methods/grpo/offline.md#packed-scoring-and-the-checkpointing-budget): `HALO_BUDGETED_CHECKPOINTING` (on by default, one process, dense layers) runs a forward's first decoder layers uncheckpointed when its tokens fit the device budget, chosen per forward.
 - [Muon optimizer](muon-optimizer.md): Newton-Schulz orthogonalization for matrix parameters, with fused Triton momentum and update kernels. Set `optim: muon`.
 - [NUMA binding](throughput-benchmarks.md#numa-binding): `torchrun --numa-binding node` runs each rank on its GPU's NUMA node, which helps overhead-bound rows (TP, small-batch EP) on a multi-socket host. `torchrun` launches only.
 

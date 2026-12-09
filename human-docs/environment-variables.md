@@ -86,6 +86,8 @@ the default.
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_FUSED_GRAD_NORM=0`: the gradient-norm kernel of the clip.
   - `HALO_EXACT_RMS_NORM_BACKWARD=0`: the parallel RMSNorm backward of dense Qwen3's norms over 2,048 tokens.
+  - `HALO_BUDGETED_CHECKPOINTING=0`: the uncheckpointed decoder layers a training forward's tokens fit on one GPU.
+  - `HALO_OFFLINE_GRPO_PACKING=0`: offline GRPO's packed scoring of a multi-row batch.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back

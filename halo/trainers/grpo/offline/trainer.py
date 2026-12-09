@@ -13,8 +13,9 @@
 checkpoints them; CP owns token shards of the same rows, and every micro-batch divides by its share of the optimizer
 step's denominator."""
 
+import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Union
 
 import datasets
@@ -48,7 +49,11 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.budgeted_checkpointing import ACTIVATION_BYTES, CheckpointBudget, build_checkpoint_budget
+from halo.models.introspection.config_access import text_config
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -63,6 +68,12 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+)
+from halo.trainers.grpo.offline.completion_packing import (
+    VARLEN_ATTN_IMPLEMENTATIONS,
+    offline_grpo_packing_enabled,
+    pack_completion_rows,
+    scatter_completion_window,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
@@ -288,6 +299,8 @@ class OfflineGRPOTrainer(
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
+        self._packs_completion_rows = self._completion_packing_applies()
+        self._checkpoint_budget: CheckpointBudget | None | bool = False
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
@@ -424,11 +437,14 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1)
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        if self._scores_full_logits and self._packs_completion_rows and input_ids.size(0) > 1:
+            return self._packed_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
-            logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
-            ).logits
+            with self._checkpointing_budget(model, input_ids.numel(), input_ids.size(0) * (logits_to_keep + 1)):
+                logits = model(
+                    input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
+                ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
             input_ids = input_ids[:, -logits_to_keep:]
@@ -437,6 +453,56 @@ class OfflineGRPOTrainer(
         else:
             selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         return selected_logps
+
+    def _packed_completion_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        """The full-logits scorer over the batch packed into one row (``completion_packing``): the same model call and
+        TRL kernel, with no padding position forwarded and only the completion-predicting positions through the head."""
+        packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep)
+        with self._checkpointing_budget(model, packed.tokens, packed.scored):
+            logits = model(
+                input_ids=packed.input_ids,
+                position_ids=packed.position_ids,
+                logits_to_keep=packed.scored_index,
+                use_cache=False,
+                **packed.varlen,
+            ).logits
+        logps = selective_log_softmax(logits, packed.targets)[0]
+        return scatter_completion_window(logps, packed, input_ids.size(0), logits_to_keep)
+
+    def _completion_packing_applies(self) -> bool:
+        """Packed scoring takes the full-logits path on one model replica per process, over a varlen FlashAttention
+        backend and a family whose attention reads positions only through RoPE (not a row's index)."""
+        if not offline_grpo_packing_enabled() or not self._scores_full_logits:
+            return False
+        pc = self.parallelism_config
+        if pc is not None and (pc.is_cp_mode or pc.is_pp_mode or pc.tp_size > 1 or pc.ep_size > 1):
+            return False
+        config = getattr(self.accelerator.unwrap_model(self.model), "config", None)
+        return (
+            config is not None
+            and not attention_reads_row_positions(config)
+            and effective_attn_implementation(config) in VARLEN_ATTN_IMPLEMENTATIONS
+        )
+
+    @contextlib.contextmanager
+    def _checkpointing_budget(self, model, tokens: int, scored: int) -> Iterator[None]:
+        """A training forward of ``tokens`` tokens, ``scored`` of them through the head, under the run's checkpointing
+        budget (``halo/models/budgeted_checkpointing.py``), built at the first such forward, once the Trainer has
+        enabled checkpointing."""
+        if not (model.training and torch.is_grad_enabled()):
+            yield
+            return
+        unwrapped = self.accelerator.unwrap_model(model)
+        if self._checkpoint_budget is False:
+            self._checkpoint_budget = build_checkpoint_budget(unwrapped, self.args)
+        if self._checkpoint_budget is None:
+            yield
+            return
+        cfg = text_config(unwrapped.config)
+        # The logits, their gradient and the kernel's copy; the MLP's gate and up outside any saved set.
+        transient = ACTIVATION_BYTES * (3 * scored * cfg.vocab_size + 2 * tokens * cfg.intermediate_size)
+        with self._checkpoint_budget.forward(tokens, transient):
+            yield
 
     @property
     def _scores_full_logits(self) -> bool:
