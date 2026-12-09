@@ -69,8 +69,10 @@ class _LayerGraphs:
         # Read once: modules and dropout are fixed at load; hooks are re-read every call.
         self.inner = tuple(module for name, module in layer.named_modules() if name)
         self.dropout = _dropout(layer)
-        # A scoped layer captures and replays only inside graph_scope() (scope_layer_graphs).
+        # A scoped layer captures and replays only inside graph_scope() (scope_layer_graphs), all its geometries in
+        # one memory pool, made at its first capture.
         self.scoped = False
+        self.pool = None
 
 
 def _dropout(layer: nn.Module) -> str | None:
@@ -278,6 +280,8 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
     # AccumulateGrad nodes alive into the capture; a loss the caller keeps does too, and only the caller can drop it.
     if _COLLECTS.get():
         gc.collect()
+    if state.scoped and state.pool is None:
+        state.pool = torch.cuda.graph_pool_handle()
     caught: list[warnings.WarningMessage] = []
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -288,6 +292,7 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
                     tuple(_sample(t) for t in inputs),
                     num_warmup_iters=CAPTURE_WARMUP_ITERS,
                     allow_unused_input=True,
+                    pool=state.pool,
                 )
     except Exception as error:  # noqa: BLE001 - any capture failure keeps the layer eager
         state.refused = f"capture failed: {type(error).__name__}: {error}"
@@ -307,8 +312,8 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
 
 def scope_layer_graphs(model: nn.Module) -> int:
     """Hold every bound layer of ``model`` to :func:`graph_scope`: outside it the layer runs eager and counts no
-    geometry. For a trainer whose forwards vary in length except one call it pads to a few fixed ones. Returns how many
-    layers are bound."""
+    geometry. A layer's geometries then share one memory pool, so the caller finishes each scoped forward's backward
+    before the next scoped forward, as one training row a step does. Returns how many layers are bound."""
     states = [module.__dict__[_STATE_ATTR] for module in model.modules() if _STATE_ATTR in module.__dict__]
     for state in states:
         state.scoped = True

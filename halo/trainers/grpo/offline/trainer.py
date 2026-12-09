@@ -508,7 +508,8 @@ class OfflineGRPOTrainer(
         measured steps would capture there."""
         self._one_row_buckets_captured = True
         device = next(model.parameters()).device
-        for bucket in ONE_ROW_BUCKETS:
+        # Largest first: a layer's buckets share its graph pool, so each smaller one fits in the memory before it.
+        for bucket in sorted(ONE_ROW_BUCKETS, reverse=True):
             length = bucket // 2
             cu_seq_lens = torch.tensor([0, length], dtype=torch.int32, device=device)
             row = PackedCompletionRows(

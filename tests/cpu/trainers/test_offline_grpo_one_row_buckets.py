@@ -137,12 +137,13 @@ def fake_capture(monkeypatch):
     calls = []
 
     def capture(module, samples, **kwargs):
-        calls.append(samples[0].shape)
+        calls.append((samples[0].shape, kwargs.get("pool")))
         return module
 
     collects = []
     real_collect = gc.collect
     monkeypatch.setattr(torch.cuda, "make_graphed_callables", capture)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(
         graphs, "_cuda_training_call", lambda layer, hidden: layer.training and torch.is_grad_enabled()
     )
@@ -161,7 +162,11 @@ def test_each_layer_captures_once_per_bucket_before_the_first_score(fake_capture
 
     scores = _score(scorer, model, ids, mask, width).detach()
     assert len(calls) == LAYERS * len(ONE_ROW_BUCKETS)
-    assert sorted({shape[1] for shape in calls}) == list(ONE_ROW_BUCKETS)
+    # Largest bucket first, each layer's five in one pool of its own: a step replays one bucket, so they never overlap.
+    assert [shape[1] for shape, _ in calls[::LAYERS]] == sorted(ONE_ROW_BUCKETS, reverse=True)
+    pools = [pool for _, pool in calls]
+    assert None not in pools and len(set(map(id, pools))) == LAYERS
+    assert all(pools[i] is pools[i % LAYERS] for i in range(len(pools)))
     assert len(collects) == len(ONE_ROW_BUCKETS)
     # The fake replay runs the eager layer: the bucketed call scores as an unbound model does.
     assert torch.equal(scores, _score(_scorer(pads=True), eager, ids, mask, width).detach())
