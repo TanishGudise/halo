@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
@@ -61,6 +62,98 @@ _logged: set[str] = set()
 _IN_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar("halo_layer_graph_scope", default=False)
 # Off inside capture_without_collecting(), whose caller collected once before its captures.
 _COLLECTS: contextvars.ContextVar[bool] = contextvars.ContextVar("halo_layer_graph_collects", default=True)
+# Active weight-id -> shared dW buffer map while capturing/running graphed decoder modules.
+_ACTIVE_SHARED_DW: contextvars.ContextVar[dict[int, torch.Tensor] | None] = contextvars.ContextVar(
+    "halo_graph_shared_dw", default=None
+)
+_SHARED_DW_WRAPPED = "_halo_shared_dw_linear"
+
+
+class _GraphOutLinear(torch.autograd.Function):
+    """``F.linear`` whose backward writes ``dW`` into a pre-allocated buffer shared across captured buckets.
+
+    ``make_graphed_callables`` pins every parameter's gradient tensor in ``static_grad_inputs`` per captured bucket.
+    Writing ``dW`` into one shared buffer via ``torch.mm(..., out=shared_dw)`` removes ``(num_buckets - 1) * dW``
+    VRAM across buckets at 0 ms extra compute/copy cost while keeping exact ``aten::mm`` backward math.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        shared_dw: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.shared_dw = shared_dw
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        return F.linear(x, weight, bias)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        x_2d = x.reshape(-1, x.shape[-1])
+        dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            w = weight if weight.dtype == dy_2d.dtype else weight.to(dy_2d.dtype)
+            grad_x = torch.mm(dy_2d, w).view_as(x)
+        grad_w = None
+        if ctx.needs_input_grad[1]:
+            dw = ctx.shared_dw
+            dy_w = dy_2d if dy_2d.dtype == dw.dtype else dy_2d.to(dw.dtype)
+            x_w = x_2d if x_2d.dtype == dw.dtype else x_2d.to(dw.dtype)
+            torch.mm(dy_w.t(), x_w, out=dw)
+            grad_w = dw
+        grad_b = None
+        if ctx.bias_dtype is not None and ctx.needs_input_grad[2]:
+            grad_b = dy_2d.sum(dim=0)
+            if grad_b.dtype != ctx.bias_dtype:
+                grad_b = grad_b.to(ctx.bias_dtype)
+        return grad_x, grad_w, grad_b, None
+
+
+def _shared_dw_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.Tensor:
+    shared = _ACTIVE_SHARED_DW.get()
+    if shared is not None:
+        dw = shared.get(id(self.weight))
+        if dw is not None:
+            return _GraphOutLinear.apply(input, self.weight, self.bias, dw)
+    return F.linear(input, self.weight, self.bias)
+
+
+def _init_shared_dw(
+    modules: Sequence[nn.Module],
+) -> tuple[dict[int, torch.Tensor], tuple[tuple[nn.Parameter, torch.Tensor], ...]]:
+    """Wrap plain hook-free ``nn.Linear`` submodules and allocate one shared ``dW`` buffer per trainable weight."""
+    shared: dict[int, torch.Tensor] = {}
+    pairs: list[tuple[nn.Parameter, torch.Tensor]] = []
+    for root in modules:
+        for module in root.modules():
+            if type(module) is nn.Linear and not _has_hooks(module) and module.weight.requires_grad:
+                w = module.weight
+                wid = id(w)
+                if wid in shared:
+                    continue
+                if _SHARED_DW_WRAPPED not in module.__dict__:
+                    object.__setattr__(module, _SHARED_DW_WRAPPED, True)
+                    module.forward = types.MethodType(_shared_dw_linear_forward, module)
+                dw = torch.empty_like(w)
+                shared[wid] = dw
+                pairs.append((w, dw))
+    return shared, tuple(pairs)
+
+
+def _detach_aliased_grads(pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...]) -> None:
+    """Clone ``p.grad`` if a prior graphed backward left it aliasing our shared ``dW`` buffer (``grad_accum > 1``).
+
+    Zero-cost when ``p.grad`` is ``None`` (the standard ``grad_accum == 1`` case after ``zero_grad(set_to_none=True)``).
+    """
+    for param, dw in pairs:
+        grad = param.grad
+        if grad is not None and grad.data_ptr() == dw.data_ptr():
+            param.grad = grad.clone()
 
 
 def layer_graphs_enabled() -> bool:
@@ -100,9 +193,11 @@ class _LayerGraphs:
         self.inner = tuple(module for name, module in layer.named_modules() if name)
         self.dropout = _dropout(layer)
         # A scoped layer captures and replays only inside graph_scope() (scope_layer_graphs), all its geometries in
-        # one memory pool, made at its first capture.
+        # one memory pool, made at its first capture, sharing one dW buffer per linear weight across buckets.
         self.scoped = False
         self.pool = None
+        self.shared_dw: dict[int, torch.Tensor] | None = None
+        self.shared_dw_pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
 
 
 def _dropout(layer: nn.Module) -> str | None:
@@ -225,10 +320,11 @@ class _Layer(nn.Module):
     """The layer's eager forward over flat tensors, as the module ``make_graphed_callables`` takes: its parameters are
     the layer's, held without registering the layer as a child (the model owns it), and it carries no hooks."""
 
-    def __init__(self, layer: nn.Module, spec: tuple):
+    def __init__(self, layer: nn.Module, spec: tuple, shared_dw: dict[int, torch.Tensor] | None = None):
         super().__init__()
         object.__setattr__(self, "_layer", layer)
         object.__setattr__(self, "_spec", spec)
+        object.__setattr__(self, "_shared_dw", shared_dw)
 
     def parameters(self, recurse: bool = True):
         return self._layer.parameters()
@@ -237,7 +333,13 @@ class _Layer(nn.Module):
         return iter(())
 
     def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor):
-        return type(self._layer).forward(self._layer, hidden_states, **_unflatten(self._spec, tensors))
+        if self._shared_dw is None:
+            return type(self._layer).forward(self._layer, hidden_states, **_unflatten(self._spec, tensors))
+        token = _ACTIVE_SHARED_DW.set(self._shared_dw)
+        try:
+            return type(self._layer).forward(self._layer, hidden_states, **_unflatten(self._spec, tensors))
+        finally:
+            _ACTIVE_SHARED_DW.reset(token)
 
 
 def _key(spec: tuple, tensors: Sequence[torch.Tensor]) -> tuple:
@@ -290,12 +392,18 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
             # A parameter moved: the graph would read memory the layer no longer owns.
             state.refused = "parameters moved between steps"
             state.graphed.clear()
+            state.shared_dw = None
+            state.shared_dw_pairs = ()
             _log_once(f"moved:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
             return eager(self, hidden_states, **kwargs)
+        if state.shared_dw_pairs:
+            _detach_aliased_grads(state.shared_dw_pairs)
         return graphed(*inputs)
     if key not in state.calls and len(state.calls) >= MAX_GEOMETRIES:
         state.refused = f"more than {MAX_GEOMETRIES} input geometries"
         state.graphed.clear()
+        state.shared_dw = None
+        state.shared_dw_pairs = ()
         _log_once(f"geometries:{type(self).__name__}", f"Layer graphs: {state.refused}; layers run eager")
         return eager(self, hidden_states, **kwargs)
     calls = state.calls.get(key, 0) + 1
@@ -310,15 +418,18 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
     # AccumulateGrad nodes alive into the capture; a loss the caller keeps does too, and only the caller can drop it.
     if _COLLECTS.get():
         gc.collect()
-    if state.scoped and state.pool is None:
-        state.pool = torch.cuda.graph_pool_handle()
+    if state.scoped:
+        if state.pool is None:
+            state.pool = torch.cuda.graph_pool_handle()
+        if state.shared_dw is None:
+            state.shared_dw, state.shared_dw_pairs = _init_shared_dw((self,))
     caught: list[warnings.WarningMessage] = []
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with _autocast_cache_off():
                 graphed = torch.cuda.make_graphed_callables(
-                    _Layer(self, spec),
+                    _Layer(self, spec, shared_dw=state.shared_dw),
                     tuple(_sample(t) for t in inputs),
                     num_warmup_iters=CAPTURE_WARMUP_ITERS,
                     allow_unused_input=True,
@@ -326,6 +437,8 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
                 )
     except Exception as error:  # noqa: BLE001 - any capture failure keeps the layer eager
         state.refused = f"capture failed: {type(error).__name__}: {error}"
+        state.shared_dw = None
+        state.shared_dw_pairs = ()
         if any(_STALE_NODE in str(w.message) for w in caught):
             state.refused += (
                 "; an AccumulateGrad node made before the capture was alive (a loss or autograd graph kept from an "
@@ -337,6 +450,8 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
         warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
     state.graphed[key] = (graphed, _identity(self))
     _log_once(f"captured:{key}", f"Layer graphs: capturing each {type(self).__name__} at {tuple(hidden_states.shape)}")
+    if state.shared_dw_pairs:
+        _detach_aliased_grads(state.shared_dw_pairs)
     return graphed(*inputs)
 
 
@@ -431,6 +546,8 @@ class _UnifiedDecoderState:
         self.inner = tuple(m for layer in self.layers for name, m in layer.named_modules() if name) + (self.norm,)
         self.dropout = next((d for layer in self.layers if (d := _dropout(layer)) is not None), None)
         self.pool = None
+        self.shared_dw: dict[int, torch.Tensor] | None = None
+        self.shared_dw_pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
 
 
 def _can_fuse_stack_residuals(layers: tuple[nn.Module, ...], norm: nn.Module) -> bool:
@@ -462,13 +579,14 @@ def _use_fused_stack_residuals(hidden_states: torch.Tensor) -> bool:
 class _UnifiedDecoderStack(nn.Module):
     """All decoder layers (invoking each layer class's eager forward directly) plus final norm over flat tensors."""
 
-    def __init__(self, backbone: nn.Module, spec: tuple):
+    def __init__(self, backbone: nn.Module, spec: tuple, shared_dw: dict[int, torch.Tensor] | None = None):
         super().__init__()
         object.__setattr__(self, "_backbone", backbone)
         object.__setattr__(self, "_layers", tuple(backbone.layers))
         object.__setattr__(self, "_norm", backbone.norm)
         object.__setattr__(self, "_spec", spec)
         object.__setattr__(self, "_fuse_residuals", _can_fuse_stack_residuals(self._layers, self._norm))
+        object.__setattr__(self, "_shared_dw", shared_dw)
 
     def parameters(self, recurse: bool = True):
         for layer in self._layers:
@@ -478,8 +596,7 @@ class _UnifiedDecoderStack(nn.Module):
     def buffers(self, recurse: bool = True):
         return iter(())
 
-    def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
-        kw = _unflatten(self._spec, tensors)
+    def _run_stack(self, hidden_states: torch.Tensor, kw: dict) -> torch.Tensor:
         if self._fuse_residuals and _use_fused_stack_residuals(hidden_states):
             residual = hidden_states
             normed = self._layers[0].input_layernorm(hidden_states)
@@ -498,6 +615,16 @@ class _UnifiedDecoderStack(nn.Module):
         for layer in self._layers:
             hidden_states = type(layer).forward(layer, hidden_states, **kw)
         return self._norm(hidden_states)
+
+    def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
+        kw = _unflatten(self._spec, tensors)
+        if self._shared_dw is None:
+            return self._run_stack(hidden_states, kw)
+        token = _ACTIVE_SHARED_DW.set(self._shared_dw)
+        try:
+            return self._run_stack(hidden_states, kw)
+        finally:
+            _ACTIVE_SHARED_DW.reset(token)
 
 
 def _unified_identity(state: _UnifiedDecoderState) -> tuple:
@@ -622,6 +749,8 @@ def _unified_backbone_forward(
         if _unified_identity(state) != captured_id:
             state.refused = "parameters moved since capture"
             state.graphed.clear()
+            state.shared_dw = None
+            state.shared_dw_pairs = ()
             _log_once("unified_moved", f"Unified decoder graph: {state.refused}; running eager")
             return eager(
                 self,
@@ -633,11 +762,15 @@ def _unified_backbone_forward(
                 use_cache=use_cache,
                 **kwargs,
             )
+        if state.shared_dw_pairs:
+            _detach_aliased_grads(state.shared_dw_pairs)
         return BaseModelOutputWithPast(last_hidden_state=graphed(*inputs), cache=None)
 
     if key not in state.calls and len(state.calls) >= UNIFIED_MAX_GEOMETRIES:
         state.refused = f"more than {UNIFIED_MAX_GEOMETRIES} input geometries"
         state.graphed.clear()
+        state.shared_dw = None
+        state.shared_dw_pairs = ()
         _log_once("unified_geom", f"Unified decoder graph: {state.refused}; running eager")
         return eager(
             self,
@@ -652,14 +785,17 @@ def _unified_backbone_forward(
 
     calls = state.calls.get(key, 0) + 1
     state.calls[key] = calls
-    stack = _UnifiedDecoderStack(self, spec)
     if calls <= WARMUP_CALLS:
-        return BaseModelOutputWithPast(last_hidden_state=stack(*inputs), cache=None)
+        warmup_stack = _UnifiedDecoderStack(self, spec)
+        return BaseModelOutputWithPast(last_hidden_state=warmup_stack(*inputs), cache=None)
 
     if _COLLECTS.get():
         gc.collect()
     if state.pool is None:
         state.pool = torch.cuda.graph_pool_handle()
+    if state.shared_dw is None:
+        state.shared_dw, state.shared_dw_pairs = _init_shared_dw(state.layers)
+    stack = _UnifiedDecoderStack(self, spec, shared_dw=state.shared_dw)
     caught: list[warnings.WarningMessage] = []
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -674,6 +810,8 @@ def _unified_backbone_forward(
                 )
     except Exception as error:  # noqa: BLE001 - any capture failure falls back cleanly
         state.refused = f"capture failed: {type(error).__name__}: {error}"
+        state.shared_dw = None
+        state.shared_dw_pairs = ()
         _log_once("unified_capture_err", f"Unified decoder graph: {state.refused}; falling back to per-layer/eager")
         return eager(
             self,
@@ -692,6 +830,8 @@ def _unified_backbone_forward(
         f"unified_captured:{key}",
         f"Unified decoder graph: captured {len(state.layers)} layers + norm in 1 graph at {tuple(hidden_states.shape)}",
     )
+    if state.shared_dw_pairs:
+        _detach_aliased_grads(state.shared_dw_pairs)
     return BaseModelOutputWithPast(last_hidden_state=graphed(*inputs), cache=None)
 
 

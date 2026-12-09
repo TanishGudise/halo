@@ -106,8 +106,9 @@ def pack_completion_rows(
 # (``halo/models/decoder_layer_graphs.py``): a row at the offline GRPO reference row's caps (a 512-token prompt and
 # its data's 1,083-token longest completion) fits under the last.
 ONE_ROW_BUCKETS = (512, 768, 1024, 1280, 1600)
-# Packed multi-row buckets (2 <= rows <= 8) on >= 120 GiB GPUs (H200/B200/B300), sharing one unified decoder pool.
-MULTI_ROW_BUCKETS = (2560, 3584, 4608, 5632, 6656, 8192)
+# Packed multi-row buckets (2 <= rows <= 8) on >= 120 GiB GPUs (H200/B200/B300), sharing one unified decoder pool
+# and one shared linear dW buffer (512-token spacing halves average padding waste at ~0 extra VRAM per bucket).
+MULTI_ROW_BUCKETS = (2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192)
 MULTI_ROW_MAX_ROWS = 8
 MULTI_ROW_GRAPHS_ENV = "HALO_MULTI_ROW_GRAPHS"
 

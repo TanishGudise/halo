@@ -130,8 +130,9 @@ def test_unified_graph_falls_back_when_layer_checkpointed(fake_capture):
 
 def test_multi_row_bucket_and_pad_to_bucket_for_batch_8():
     assert multi_row_bucket(2000) == MULTI_ROW_BUCKETS[0] == 2560
-    assert multi_row_bucket(3983) == 4608
-    assert multi_row_bucket(5097) == 5632
+    assert multi_row_bucket(3983) == 4096
+    assert multi_row_bucket(5097) == 5120
+    assert multi_row_bucket(7168) == 7680
     assert multi_row_bucket(8192) is None
 
     # Pack 8 variable-length rows and pad to a multi-row bucket -> cu_seq_lens has fixed length 8 + 2 = 10.
@@ -150,3 +151,92 @@ def test_multi_row_bucket_and_pad_to_bucket_for_batch_8():
     assert padded.varlen["cu_seq_lens_q"].shape == (rows + 2,)
     assert int(padded.varlen["cu_seq_lens_q"][-1]) == 512
     assert padded.varlen["max_length_q"] == 512
+
+
+def test_shared_dw_reuses_one_buffer_across_buckets_and_handles_grad_accum(fake_capture):
+    """Unified and scoped per-layer captures share ONE dW buffer per linear across buckets and stay exact for GA > 1."""
+    cap, _ = fake_capture
+    ref = _model()
+    unified = copy.deepcopy(ref)
+    assert graphs.install_unified_decoder_graph(unified, unified.config) is True
+
+    # Capture two distinct buckets (seq=16 and seq=12).
+    for seq in (16, 12):
+        for step in range(graphs.WARMUP_CALLS + 1):
+            ids = torch.randint(0, 97, (1, seq), generator=torch.Generator().manual_seed(100 + seq * 10 + step))
+            cu = torch.tensor([0, seq], dtype=torch.int32)
+            with graphs.graph_scope():
+                loss = unified(
+                    input_ids=ids,
+                    labels=ids,
+                    cu_seq_lens_q=cu,
+                    cu_seq_lens_k=cu,
+                    max_length_q=seq,
+                    max_length_k=seq,
+                    use_cache=False,
+                ).loss
+            loss.backward()
+            unified.zero_grad(set_to_none=True)
+
+    assert len(cap.calls) == 2
+    dw_0 = cap.calls[0][0]._shared_dw
+    dw_1 = cap.calls[1][0]._shared_dw
+    assert dw_0 is not None and dw_0 is dw_1
+    assert len(dw_0) > 0
+
+    # Verify exact gradient accumulation across 3 consecutive microbatches (GA=3) before optimizer step!
+    ref.zero_grad(set_to_none=True)
+    unified.zero_grad(set_to_none=True)
+    for micro in range(3):
+        seq = 16 if micro % 2 == 0 else 12
+        ids = torch.randint(0, 97, (1, seq), generator=torch.Generator().manual_seed(700 + micro))
+        cu = torch.tensor([0, seq], dtype=torch.int32)
+        kw = {
+            "input_ids": ids,
+            "labels": ids,
+            "cu_seq_lens_q": cu,
+            "cu_seq_lens_k": cu,
+            "max_length_q": seq,
+            "max_length_k": seq,
+            "use_cache": False,
+        }
+        (ref(**kw).loss / 3.0).backward()
+        with graphs.graph_scope():
+            loss_u = unified(**kw).loss / 3.0
+        loss_u.backward()
+
+    for (nr, pr), (_, pu) in zip(ref.named_parameters(), unified.named_parameters(), strict=True):
+        assert pr.grad is not None and pu.grad is not None, nr
+        torch.testing.assert_close(pu.grad, pr.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_scoped_per_layer_graphs_share_dw_across_buckets(fake_capture):
+    """Per-layer scoped graphs (as exercised by GPU offline GRPO tests) share one dW buffer per linear across buckets."""
+    cap, _ = fake_capture
+    model = _model()
+    assert graphs.install_layer_graphs(model, model.config) == _LAYERS
+    assert graphs.scope_layer_graphs(model) == _LAYERS
+
+    for seq in (16, 12):
+        for step in range(graphs.WARMUP_CALLS + 1):
+            ids = torch.randint(0, 97, (1, seq), generator=torch.Generator().manual_seed(200 + seq * 10 + step))
+            cu = torch.tensor([0, seq], dtype=torch.int32)
+            with graphs.graph_scope():
+                loss = model(
+                    input_ids=ids,
+                    labels=ids,
+                    cu_seq_lens_q=cu,
+                    cu_seq_lens_k=cu,
+                    max_length_q=seq,
+                    max_length_k=seq,
+                    use_cache=False,
+                ).loss
+            loss.backward()
+            model.zero_grad(set_to_none=True)
+
+    assert len(cap.calls) == 2 * _LAYERS
+    for layer_idx in range(_LAYERS):
+        dw_bucket0 = cap.calls[layer_idx][0]._shared_dw
+        dw_bucket1 = cap.calls[_LAYERS + layer_idx][0]._shared_dw
+        assert dw_bucket0 is not None and dw_bucket0 is dw_bucket1
+        assert len(dw_bucket0) > 0
