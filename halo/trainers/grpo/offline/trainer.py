@@ -437,7 +437,7 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1)
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
-        if self._scores_full_logits and self._packs_completion_rows and input_ids.size(0) > 1:
+        if self._scores_full_logits and self._packs_completion_rows:
             packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep)
             if packed is not None:
                 return self._packed_completion_logps(model, packed, input_ids.size(0), logits_to_keep)

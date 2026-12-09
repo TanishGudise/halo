@@ -210,6 +210,35 @@ def run(ctx) -> dict:
 
     padded_b1 = _train(model, initial, packs=False, budget=False, rows=1)
     budget_b1 = _train(model, initial, packs=False, budget=True, rows=1)
+    packed_b1 = _train(model, initial, packs=True, budget=True, rows=1)
+    one_row = _batch(0, 1, model.config.vocab_size)
+    model.load_state_dict(initial)
+    with torch.no_grad():
+        scores = [
+            OfflineGRPOTrainer._get_per_token_logps(
+                _scorer(packs=packs, budget=False), model, one_row["ids"], one_row["mask"], one_row["width"]
+            )
+            for packs in (False, True)
+        ]
+    metrics["batch_1_packed_scores_bit_for_bit"] = torch.equal(scores[0], scores[1])
+    metrics["batch_1_packed_max_score_diff"] = float((scores[0] - scores[1]).abs().max())
+    del scores
+
+    def one_row_packed_losses_stay_inside_the_kit_tolerances() -> None:
+        """The packed call reads the row's lengths instead of testing it for packing in every layer: flash's varlen
+        kernel in place of its dense one, over the same tokens and positions."""
+        base, head, other = padded_b1["losses"], packed_b1["losses"], budget_b1["losses"]
+        assert abs(head[0] - base[0]) <= 0.01 * abs(base[0]), (head[0], base[0])
+        base_mean, head_mean = statistics.fmean(base[1:]), statistics.fmean(head[1:])
+        noise = abs(statistics.fmean(other[1:]) - base_mean)
+        allowed = max(0.005 * abs(base_mean), 4 * noise)
+        assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+
+    record_check(
+        checks,
+        "one_row_packed_losses_stay_inside_the_kit_tolerances",
+        one_row_packed_losses_stay_inside_the_kit_tolerances,
+    )
     metrics["batch_8"] = {
         name: {key: value for key, value in run.items() if key != "budget"}
         for name, run in (
@@ -221,11 +250,15 @@ def run(ctx) -> dict:
     }
     metrics["batch_1"] = {
         name: {key: value for key, value in run.items() if key != "budget"}
-        for name, run in (("padded_full_checkpointing", padded_b1), ("padded_budgeted", budget_b1))
+        for name, run in (
+            ("padded_full_checkpointing", padded_b1),
+            ("padded_budgeted", budget_b1),
+            ("packed_budgeted", packed_b1),
+        )
     }
     metrics["speedup"] = {
         "batch_8": padded_a["step_ms"] / packed["step_ms"],
-        "batch_1": padded_b1["step_ms"] / budget_b1["step_ms"],
+        "batch_1": padded_b1["step_ms"] / packed_b1["step_ms"],
     }
     return {"checks": checks, "metrics": metrics}
 
