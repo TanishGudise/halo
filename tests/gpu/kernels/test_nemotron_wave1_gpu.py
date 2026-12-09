@@ -172,7 +172,7 @@ def test_clean_zero_env_defaults() -> None:
 
 
 def test_triton_ssd_fp32_ieee_parity(device: torch.device) -> None:
-    """Release geometry (H=64, P=64, G=8, N=128, Q=128) in fp32 ('auto' -> IEEE) matches eager within 1e-5."""
+    """Release geometry (H=64, P=64, G=8, N=128, Q=128) in fp32 ('auto' -> Wave-5 Hybrid IEEE) matches eager <= 1e-5."""
     out_e, grads_e, out_t, grads_t = _run_ssd_eager_and_triton(
         batch=1,
         seq_len=512,
@@ -186,12 +186,62 @@ def test_triton_ssd_fp32_ieee_parity(device: torch.device) -> None:
         doc_lengths=None,
     )
     out_err = max_abs_rel_err(out_t, out_e)
-    log(f"  ssd fp32/ieee out max_abs_rel_err={out_err:.2e}")
+    log(f"  ssd wave5 hybrid fp32/ieee out max_abs_rel_err={out_err:.2e}")
     assert out_err <= 1e-5, f"fp32 SSD output err {out_err}"
     for name, ge, gt in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), grads_e, grads_t, strict=True):
         err = fro_rel_err(gt, ge)
-        log(f"  ssd fp32/ieee d{name} fro_rel_err={err:.2e}")
+        log(f"  ssd wave5 hybrid fp32/ieee d{name} fro_rel_err={err:.2e}")
         assert err <= 1e-5, f"fp32 SSD d{name} err {err}"
+
+    # Also verify Wave-5 Hybrid strict-IEEE stays <= 1e-5 even when caller leaves allow_tf32=True!
+    prev_allow = torch.backends.cuda.matmul.allow_tf32
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        out_e2, grads_e2, out_t2, grads_t2 = _run_ssd_eager_and_triton(
+            batch=1,
+            seq_len=300,
+            heads=64,
+            head_dim=64,
+            groups=8,
+            state_size=128,
+            chunk_size=128,
+            dtype=torch.float32,
+            device=device,
+            doc_lengths=(73, 141, 86),
+        )
+        # Reference eager under high may use TF32; compare Wave-5 output directly against strict-IEEE pure-Triton.
+        x, dt, A, B, C, D, dt_bias, dout, seq_idx = _make_ssd_inputs(
+            1, 300, 64, 64, 8, 128, torch.float32, device, doc_lengths=(73, 141, 86)
+        )
+        leaves_p = [t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias)]
+        out_p = triton_mamba2_chunk_scan(
+            leaves_p[0],
+            leaves_p[1],
+            leaves_p[2],
+            leaves_p[3],
+            leaves_p[4],
+            chunk_size=128,
+            D=leaves_p[5],
+            dt_bias=leaves_p[6],
+            dt_softplus=True,
+            dt_limit=(0.0, float("inf")),
+            seq_idx=seq_idx,
+            hybrid_bmm=False,
+        )
+        out_p.float().backward(dout)
+        err_vs_ieee = max_abs_rel_err(out_t2, out_p.detach())
+        log(f"  ssd wave5 strict-ieee guard (caller allow_tf32=True) ragged 3-doc out err={err_vs_ieee:.2e}")
+        assert err_vs_ieee <= 1e-5, f"strict-IEEE guard failed: {err_vs_ieee}"
+        for name, gp, gt in zip(
+            ("x", "dt", "A", "B", "C", "D", "dt_bias"), [t.grad for t in leaves_p], grads_t2, strict=True
+        ):
+            err = fro_rel_err(gt, gp)
+            assert err <= 1e-5, f"strict-IEEE guard d{name} err {err}"
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
+        torch.backends.cuda.matmul.allow_tf32 = prev_allow
 
 
 def test_triton_ssd_bf16_packed_and_ragged(device: torch.device) -> None:

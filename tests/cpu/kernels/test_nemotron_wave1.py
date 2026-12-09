@@ -39,6 +39,7 @@ from halo.kernels.nemotron_ssd import (
     nemotron_triton_ssd_enabled,
     supports_triton_ssd,
 )
+from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.nemotron_h_sac import (
     NEMOTRON_ADAPTIVE_GC_ENV,
@@ -367,7 +368,9 @@ def _find_ptxas_binaries() -> list[tuple[str, int, str]]:
 
 
 def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
-    """Compile all Wave 1 Triton kernels to sm_90a / sm_100a / sm_103a cubins and assert 0 register spills."""
+    """Compile all Wave 1-5 Triton kernels to sm_90a / sm_100a / sm_103a cubins and assert 0 register spills."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires TRITON_INTERPRET=0")
     targets = _find_ptxas_binaries()
     if not targets or GPUTarget is None:
         pytest.skip("Triton NVIDIA ptxas compiler not present in this CPU image")
@@ -849,6 +852,231 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
             4,
             2,
         ),
+        (
+            "ssd_pack_bc_fp32",
+            ssd._ssd_pack_bc_fp32_kernel,
+            {
+                "src_ptr": "*bf16",
+                "dst_ptr": "*fp32",
+                "stride_s_b": "i32",
+                "stride_s_l": "i32",
+                "stride_s_g": "i32",
+                "stride_s_n": "i32",
+                "stride_d_b": "i32",
+                "stride_d_c": "i32",
+                "stride_d_g": "i32",
+                "stride_d_q": "i32",
+                "stride_d_n": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "state_size": "i32",
+            },
+            {"CHUNK_SIZE": 128, "BLOCK_Q": 16, "BLOCK_N": 128},
+            4,
+            2,
+        ),
+        (
+            "ssd_add_unpack_bc",
+            ssd._ssd_add_unpack_bc_kernel,
+            {
+                "a_ptr": "*fp32",
+                "b_ptr": "*fp32",
+                "out_ptr": "*bf16",
+                "stride_a_b": "i32",
+                "stride_a_c": "i32",
+                "stride_a_g": "i32",
+                "stride_a_q": "i32",
+                "stride_a_n": "i32",
+                "stride_b_b": "i32",
+                "stride_b_c": "i32",
+                "stride_b_g": "i32",
+                "stride_b_q": "i32",
+                "stride_b_n": "i32",
+                "stride_o_b": "i32",
+                "stride_o_l": "i32",
+                "stride_o_g": "i32",
+                "stride_o_n": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "state_size": "i32",
+            },
+            {"CHUNK_SIZE": 128, "BLOCK_Q": 16, "BLOCK_N": 128},
+            4,
+            2,
+        ),
+        (
+            "ssd_scale_pack_x_end",
+            ssd._ssd_scale_pack_x_end_kernel,
+            {
+                "x_ptr": "*bf16",
+                "dt_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "out_ptr": "*fp32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_o_b": "i32",
+                "stride_o_c": "i32",
+                "stride_o_g": "i32",
+                "stride_o_q": "i32",
+                "stride_o_ho": "i32",
+                "stride_o_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "head_dim": "i32",
+            },
+            {"HEADS_PER_GROUP": 8, "CHUNK_SIZE": 128, "HAS_SEQ_IDX": True, "BLOCK_Q": 32, "BLOCK_P": 64},
+            4,
+            2,
+        ),
+        (
+            "ssd_scale_pack_dout_start",
+            ssd._ssd_scale_pack_dout_start_kernel,
+            {
+                "dout_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "out_ptr": "*fp32",
+                "stride_do_b": "i32",
+                "stride_do_l": "i32",
+                "stride_do_h": "i32",
+                "stride_do_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_o_b": "i32",
+                "stride_o_c": "i32",
+                "stride_o_g": "i32",
+                "stride_o_q": "i32",
+                "stride_o_ho": "i32",
+                "stride_o_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "head_dim": "i32",
+            },
+            {"HEADS_PER_GROUP": 8, "CHUNK_SIZE": 128, "HAS_SEQ_IDX": True, "BLOCK_Q": 32, "BLOCK_P": 64},
+            4,
+            2,
+        ),
+        (
+            "ssd_chunk_scan_diag_fwd",
+            ssd._ssd_chunk_scan_diag_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "cb_ptr": "*fp32",
+                "y_off_ptr": "*fp32",
+                "dt_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "d_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "out_ptr": "*fp32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_cb_b": "i32",
+                "stride_cb_c": "i32",
+                "stride_cb_g": "i32",
+                "stride_cb_m": "i32",
+                "stride_cb_k": "i32",
+                "stride_y_b": "i32",
+                "stride_y_c": "i32",
+                "stride_y_g": "i32",
+                "stride_y_q": "i32",
+                "stride_y_ho": "i32",
+                "stride_y_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_o_b": "i32",
+                "stride_o_l": "i32",
+                "stride_o_h": "i32",
+                "stride_o_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "head_dim": "i32",
+            },
+            {
+                "HEADS_PER_GROUP": 8,
+                "CHUNK_SIZE": 128,
+                "HAS_SEQ_IDX": True,
+                "BLOCK_M": 64,
+                "BLOCK_P": 64,
+                "BLOCK_K": 32,
+                "INPUT_PRECISION": "ieee",
+                "USE_BF16_DOT": False,
+            },
+            8,
+            1,
+        ),
+        (
+            "ssd_bwd_dx_diag_partials",
+            ssd._ssd_bwd_dx_diag_partials_kernel,
+            {
+                "x_ptr": "*bf16",
+                "dout_ptr": "*fp32",
+                "out_ptr": "*fp32",
+                "cb_ptr": "*fp32",
+                "dx_st_ptr": "*fp32",
+                "dt_ptr": "*fp32",
+                "da_cs_ptr": "*fp32",
+                "d_ptr": "*fp32",
+                "seq_idx_ptr": "*i32",
+                "dx_ptr": "*bf16",
+                "ddt_direct_ptr": "*fp32",
+                "dda_pos_ptr": "*fp32",
+                "dd_partial_ptr": "*fp32",
+                "dda_state_end_ptr": "*fp32",
+                "stride_x_b": "i32",
+                "stride_x_l": "i32",
+                "stride_x_h": "i32",
+                "stride_x_p": "i32",
+                "stride_do_b": "i32",
+                "stride_do_l": "i32",
+                "stride_do_h": "i32",
+                "stride_do_p": "i32",
+                "stride_o_b": "i32",
+                "stride_o_l": "i32",
+                "stride_o_h": "i32",
+                "stride_o_p": "i32",
+                "stride_cb_b": "i32",
+                "stride_cb_c": "i32",
+                "stride_cb_g": "i32",
+                "stride_cb_m": "i32",
+                "stride_cb_k": "i32",
+                "stride_ds_b": "i32",
+                "stride_ds_c": "i32",
+                "stride_ds_g": "i32",
+                "stride_ds_q": "i32",
+                "stride_ds_ho": "i32",
+                "stride_ds_p": "i32",
+                "stride_seq_b": "i32",
+                "stride_seq_l": "i32",
+                "stride_dx_b": "i32",
+                "stride_dx_l": "i32",
+                "stride_dx_h": "i32",
+                "stride_dx_p": "i32",
+                "seq_len": "i32",
+                "n_chunks": "i32",
+                "n_heads": "i32",
+                "head_dim": "i32",
+                "n_p_tiles": "i32",
+            },
+            {
+                "HEADS_PER_GROUP": 8,
+                "CHUNK_SIZE": 128,
+                "HAS_SEQ_IDX": True,
+                "BLOCK_K": 64,
+                "BLOCK_M": 32,
+                "BLOCK_P": 64,
+                "INPUT_PRECISION": "ieee",
+                "USE_BF16_DOT": False,
+            },
+            8,
+            1,
+        ),
     ]
 
     for arch, cap, ptxas_bin in targets:
@@ -991,6 +1219,207 @@ def test_ep_nemotron_h_moe_layer_route_unwraps_native_balancing_target(monkeypat
     )
     (w_ref_bwd.sum()).backward()
     assert torch.allclose(grad_gate_fused, ep_layer.gate.weight.grad, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "case_name,batch,seq_len,chunk_size,doc_lengths,with_init,dt_softplus,has_bias,strided",
+    [
+        ("exact_chunks", 1, 64, 16, None, False, True, True, False),
+        ("ragged_remainder", 1, 45, 16, None, False, True, True, False),
+        ("packed_multidoc_cross_chunk", 1, 67, 16, (11, 23, 19, 14), False, True, True, True),
+        ("with_init_and_final_state", 2, 37, 16, None, True, True, True, False),
+        ("no_bias_no_softplus_clamped", 2, 41, 16, None, False, False, False, True),
+    ],
+)
+def test_wave5_hybrid_strict_ieee_ssd_triton_interpret_parity(
+    case_name, batch, seq_len, chunk_size, doc_lengths, with_init, dt_softplus, has_bias, strided
+):
+    """Wave-5 Hybrid Strict-IEEE cuBLAS SGEMM + Triangular Triton SSD matches eager <= 1e-6 across all grads."""
+    if triton is None or os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Run with TRITON_INTERPRET=1 in a Triton-enabled image")
+
+    gen = torch.Generator().manual_seed(700 + seq_len + batch * 17 + int(with_init) * 31)
+    n_heads, head_dim, n_groups, state_size = 8, 16, 2, 16
+    x_base = torch.randn(batch, seq_len, n_heads, head_dim, generator=gen, dtype=torch.float32) * 0.5
+    dt_base = torch.randn(batch, seq_len, n_heads, generator=gen, dtype=torch.float32) * 0.5 - 1.5
+    A_base = -0.1 * torch.linspace(0.5, 2.0, n_heads, dtype=torch.float32)
+    B_base = torch.randn(batch, seq_len, n_groups, state_size, generator=gen, dtype=torch.float32) * 0.5
+    C_base = torch.randn(batch, seq_len, n_groups, state_size, generator=gen, dtype=torch.float32) * 0.5
+    D_base = torch.linspace(0.5, 1.5, n_heads, dtype=torch.float32)
+    bias_base = torch.linspace(-0.5, 0.5, n_heads, dtype=torch.float32) if has_bias else None
+    init_base = (
+        torch.randn(batch, n_heads, head_dim, state_size, generator=gen, dtype=torch.float32) * 0.25
+        if with_init
+        else None
+    )
+    dout = torch.randn(batch, seq_len, n_heads, head_dim, generator=gen, dtype=torch.float32)
+    dfinal = (
+        torch.randn(batch, n_heads, head_dim, state_size, generator=gen, dtype=torch.float32) if with_init else None
+    )
+    dt_limit = (0.01, 0.5) if not dt_softplus else (0.0, float("inf"))
+
+    seq_idx = None
+    if doc_lengths is not None:
+        row_seq = torch.cat([torch.full((ln,), i, dtype=torch.int32) for i, ln in enumerate(doc_lengths)])
+        seq_idx = row_seq.unsqueeze(0).expand(batch, -1).contiguous()
+
+    def _maybe_strided(t: torch.Tensor) -> torch.Tensor:
+        if not strided:
+            return t
+        # Mimic non-contiguous torch.split(..., dim=-1) view whose innermost stride is still 1.
+        flat = t.reshape(batch, seq_len, -1)
+        pad = torch.zeros(batch, seq_len, 4, dtype=t.dtype)
+        cat = torch.cat([flat, pad], dim=-1)
+        return cat[:, :, : flat.shape[-1]].view(t.shape)
+
+    def _run_eager():
+        x = x_base.clone().requires_grad_(True)
+        dt = dt_base.clone().requires_grad_(True)
+        A = A_base.clone().requires_grad_(True)
+        B = B_base.clone().requires_grad_(True)
+        C = C_base.clone().requires_grad_(True)
+        D = D_base.clone().requires_grad_(True)
+        bias = bias_base.clone().requires_grad_(True) if bias_base is not None else torch.zeros_like(A_base)
+        init = init_base.clone().requires_grad_(True) if init_base is not None else None
+        if seq_idx is not None:
+            layout = nemotron_h._resolve_row_layout(seq_idx)
+            out = nemotron_h._scan_documents(
+                layout,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size=chunk_size,
+                D=D,
+                dt_bias=bias,
+                initial_states=None,
+                dt_softplus=dt_softplus,
+                dt_limit=dt_limit,
+            )
+            final = None
+        else:
+            out, final = nemotron_h._grouped_chunk_scan(
+                x, dt, A, B, C, chunk_size, D, bias, init, dt_softplus, dt_limit
+            )
+        loss = (out * dout).sum()
+        if with_init and final is not None and dfinal is not None:
+            loss = loss + (final * dfinal).sum()
+        loss.backward()
+        return (
+            out.detach(),
+            (final.detach() if with_init and final is not None else None),
+            {
+                "x": x.grad.detach(),
+                "dt": dt.grad.detach(),
+                "A": A.grad.detach(),
+                "B": B.grad.detach(),
+                "C": C.grad.detach(),
+                "D": D.grad.detach(),
+                "dt_bias": bias.grad.detach() if bias_base is not None else None,
+                "init": init.grad.detach() if init is not None else None,
+            },
+        )
+
+    def _run_ssd(hybrid: bool):
+        x = _maybe_strided(x_base.clone()).detach().requires_grad_(True)
+        dt = _maybe_strided(dt_base.clone()).detach().requires_grad_(True)
+        A = A_base.clone().requires_grad_(True)
+        B = _maybe_strided(B_base.clone()).detach().requires_grad_(True)
+        C = _maybe_strided(C_base.clone()).detach().requires_grad_(True)
+        D = D_base.clone().requires_grad_(True)
+        bias = bias_base.clone().requires_grad_(True) if bias_base is not None else None
+        init = init_base.clone().requires_grad_(True) if init_base is not None else None
+        res = ssd.triton_mamba2_chunk_scan(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size=chunk_size,
+            D=D,
+            dt_bias=bias,
+            initial_states=init,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            return_final_states=with_init,
+            seq_idx=seq_idx,
+            precision="auto",
+            hybrid_bmm=hybrid,
+        )
+        out, final = res if with_init else (res, None)
+        loss = (out * dout).sum()
+        if with_init and final is not None and dfinal is not None:
+            loss = loss + (final * dfinal).sum()
+        loss.backward()
+        return (
+            out.detach(),
+            (final.detach() if final is not None else None),
+            {
+                "x": x.grad.detach(),
+                "dt": dt.grad.detach(),
+                "A": A.grad.detach(),
+                "B": B.grad.detach(),
+                "C": C.grad.detach(),
+                "D": D.grad.detach(),
+                "dt_bias": bias.grad.detach() if bias is not None else None,
+                "init": init.grad.detach() if init is not None else None,
+            },
+        )
+
+    out_e, final_e, grads_e = _run_eager()
+    out_h, final_h, grads_h = _run_ssd(hybrid=True)
+    out_p, final_p, grads_p = _run_ssd(hybrid=False)
+
+    def _max_rel(a: torch.Tensor, b: torch.Tensor) -> float:
+        return (a - b).abs().max().item() / max(b.abs().max().item(), 1.0)
+
+    assert _max_rel(out_h, out_e) <= 1e-6, f"{case_name} out max rel diff {_max_rel(out_h, out_e)}"
+    assert _max_rel(out_h, out_p) <= 1e-6, f"{case_name} hybrid vs pure out rel diff {_max_rel(out_h, out_p)}"
+    if with_init:
+        assert final_e is not None and final_h is not None and final_p is not None
+        assert _max_rel(final_h, final_e) <= 1e-6, f"{case_name} final_states rel diff"
+        assert _max_rel(final_h, final_p) <= 1e-6, f"{case_name} hybrid vs pure final_states rel diff"
+    for key in grads_e:
+        if grads_e[key] is None:
+            assert grads_h[key] is None and grads_p[key] is None
+            continue
+        err_e = _max_rel(grads_h[key], grads_e[key])
+        err_p = _max_rel(grads_h[key], grads_p[key])
+        assert err_e <= 1e-6, f"{case_name} d{key} vs eager max rel diff {err_e}"
+        assert err_p <= 1e-6, f"{case_name} d{key} vs pure-triton max rel diff {err_p}"
+
+
+def test_strict_ieee_bmm_enforces_highest_precision_when_cuda_tf32_enabled(monkeypatch):
+    """_strict_ieee_bmm temporarily forces allow_tf32=False + highest precision whenever CUDA TF32 is on."""
+    seen: list[tuple[bool, str]] = []
+    real_bmm = torch.bmm
+
+    def spy_bmm(a, b):
+        seen.append((torch.backends.cuda.matmul.allow_tf32, torch.get_float32_matmul_precision()))
+        return real_bmm(a, b)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    prev_allow = torch.backends.cuda.matmul.allow_tf32
+    prev_prec = torch.get_float32_matmul_precision()
+    monkeypatch.setattr(torch, "bmm", spy_bmm)
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        a = torch.randn(2, 4, 4).as_subclass(_FakeCudaTensor)
+        b = torch.randn(2, 4, 4).as_subclass(_FakeCudaTensor)
+        out = ssd._strict_ieee_bmm(a, b)
+        assert out.shape == (2, 4, 4)
+        assert seen == [(False, "highest")], f"Expected strict IEEE inside bmm, got {seen}"
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
+        torch.backends.cuda.matmul.allow_tf32 = prev_allow
 
 
 if __name__ == "__main__":

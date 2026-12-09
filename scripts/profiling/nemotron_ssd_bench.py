@@ -82,6 +82,7 @@ def _bench_case(
     state_size: int,
     chunk_size: int,
     precision: str,
+    hybrid_bmm: bool,
     warmup: int,
     iters: int,
 ) -> None:
@@ -135,6 +136,7 @@ def _bench_case(
             False,
             seq_idx=seq_idx,
             precision=precision,
+            hybrid_bmm=hybrid_bmm,
         )
         out.backward(dout)
         return out
@@ -161,21 +163,21 @@ def _bench_case(
     speedup = eager_ms / max(tri_ms, 1e-9)
     print(
         f"{label:22s} | eager={eager_ms:6.2f} ms ({eager_mib:7.1f} MiB) | "
-        f"triton={tri_ms:5.2f} ms ({tri_mib:6.1f} MiB) | "
+        f"ssd={tri_ms:5.2f} ms ({tri_mib:6.1f} MiB) | "
         f"{speedup:5.2f}x (23L: {eager_ms * 23:6.1f}->{tri_ms * 23:5.1f} ms) | "
         f"fwd_abs={out_abs:.2e} fwd_rel={out_rel:.2e} max_grad_rel={grad_rel:.2e}"
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Nemotron-3.5-Lightning Mamba-2 Triton SSD micro-benchmark")
+    parser = argparse.ArgumentParser(description="Nemotron-3.5-Lightning Mamba-2 SSD micro-benchmark")
     parser.add_argument("--seq-lens", type=int, nargs="+", default=[4096, 8192, 16384])
     parser.add_argument(
         "--precision",
         type=str,
         default=None,
         choices=["auto", "tf32", "ieee", "bf16"],
-        help="Precision mode (omit to benchmark both Wave-2 'auto' strict-IEEE and 'tf32' side by side).",
+        help="Precision mode (omit to benchmark Wave-5 hybrid strict-IEEE, Wave-3 pure-Triton IEEE, and TF32).",
     )
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)
@@ -185,11 +187,18 @@ def main() -> None:
         raise SystemExit("CUDA device required to run nemotron_ssd_bench.py")
 
     props = torch.cuda.get_device_properties(0)
-    precisions = [args.precision] if args.precision is not None else ["auto", "tf32"]
-    print(f"GPU: {props.name} ({props.total_memory / (1024**3):.1f} GiB), precisions={precisions}")
+    if args.precision is not None:
+        configs = [(f"{args.precision} (hybrid_bmm=True)", args.precision, True)]
+    else:
+        configs = [
+            ("Wave-5 auto (Hybrid Strict-IEEE cuBLAS SGEMM + Triton)", "auto", True),
+            ("Wave-3 auto (Pure-Triton Strict-IEEE)", "auto", False),
+            ("Reference tf32 (Pure-Triton TF32 — disallowed under highest)", "tf32", False),
+        ]
+    print(f"GPU: {props.name} ({props.total_memory / (1024**3):.1f} GiB)")
     print("Geometry: Nemotron-3.5-Lightning (H=64, P=64, G=8, N=128, Q=128, 23 Mamba layers)")
-    for prec in precisions:
-        print(f"\n=== Precision mode: {prec} ===")
+    for title, prec, hybrid in configs:
+        print(f"\n=== {title} ===")
         print("-" * 128)
         for seq_len in args.seq_lens:
             _bench_case(
@@ -203,6 +212,7 @@ def main() -> None:
                 state_size=128,
                 chunk_size=128,
                 precision=prec,
+                hybrid_bmm=hybrid,
                 warmup=args.warmup,
                 iters=args.iters,
             )
@@ -218,6 +228,7 @@ def main() -> None:
             state_size=128,
             chunk_size=128,
             precision=prec,
+            hybrid_bmm=hybrid,
             warmup=args.warmup,
             iters=args.iters,
         )
