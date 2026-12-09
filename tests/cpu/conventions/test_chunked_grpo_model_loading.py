@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""The chunked GRPO lifecycle loads identical Qwen3 norm implementations before and after training."""
+"""The chunked GRPO lifecycle loads identical Qwen3 norm implementations before and after training, with the late
+Liger patch HF Trainer applies at ``train()`` under the config the toolkit hands it (``trl_reapplication_config``)."""
 
 import pytest
 
@@ -15,6 +16,7 @@ from liger_kernel.transformers import _apply_liger_kernel_to_instance
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from tests.common.models import TINY_QWEN3_CONFIG
+from halo.model_loading.liger.dispatch import trl_reapplication_config
 from tests.common.offline_grpo import load_liger_class_patched_model
 
 PartialState()
@@ -31,7 +33,8 @@ def qk_forwards(model):
 with tempfile.TemporaryDirectory() as checkpoint:
     Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG)).save_pretrained(checkpoint)
     original = load_liger_class_patched_model(checkpoint, attn_implementation="eager")
-    _apply_liger_kernel_to_instance(original, cross_entropy=False, fused_linear_cross_entropy=False)
+    late = trl_reapplication_config(original.config, {"cross_entropy": False, "fused_linear_cross_entropy": False})
+    _apply_liger_kernel_to_instance(original, **late)
     restored = load_liger_class_patched_model(checkpoint, attn_implementation="eager")
     before, after = qk_forwards(original), qk_forwards(restored)
     findings = ["target sets differ"] if before.keys() != after.keys() else []
