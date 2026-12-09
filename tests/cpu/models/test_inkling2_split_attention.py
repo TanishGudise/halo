@@ -121,6 +121,30 @@ def test_split_matches_the_unsplit_kernel(monkeypatch, dtype):
         assert (got.float() - want.float()).abs().max().item() <= tol * max(1.0, scale), name
 
 
+def test_the_merge_keeps_the_sinks_share_not_the_packed_projection(monkeypatch):
+    """The layers hand the sinks over as a slice of the packed projection's output (6,552 values a token at Mini's
+    dims): a saved view would hold all of it through the backward under kept attention, 13 KiB a token a call (HF job
+    6b18a2de measured 35.8 KiB per full-attention call). The merge saves the sinks' fp32 share instead."""
+    query, key, value, states, proj, _, _ = _inputs(torch.float32)
+    packed = torch.randn(2, 150, 40)
+    sinks = packed.requires_grad_()[..., 7:11].transpose(1, 2).unsqueeze(-1)  # a view of the packed storage
+    with _reference_far(monkeypatch):
+        calls: list = []
+        with _flex_on_cpu(calls, compiled=False):
+            bias = kernel.relative_logits(states.requires_grad_(), proj)
+            out, _ = kernel.inkling2_relative_flex_attention(
+                None, query, key, value, None, 0.25, sliding_window=None, position_bias=bias, sinks=sinks
+            )
+        node = out.grad_fn
+        while node is not None and "SplitMerge" not in type(node).__name__:
+            node = node.next_functions[0][0] if node.next_functions else None
+        assert node is not None, "the call did not split"
+        packed_storage = packed.untyped_storage().data_ptr()
+        assert all(t.untyped_storage().data_ptr() != packed_storage for t in node.saved_tensors)
+        out.sum().backward()
+    assert packed.grad is not None and packed.grad[..., 7:11].abs().sum() > 0
+
+
 def test_only_full_layers_of_one_document_past_twice_the_extent_split(monkeypatch):
     query = torch.zeros(1, 4, 100, 16, dtype=torch.bfloat16)
     canonical = torch.arange(100).unsqueeze(0)
@@ -157,7 +181,7 @@ def test_the_document_check_reads_once_per_position_tensor(monkeypatch):
 def test_the_split_model_matches_and_keeps_bit_for_bit(monkeypatch, dtype):
     """The tiny looped model (relative extent 16, rows of 160 tokens): split full-attention layers train as the
     unsplit ones to rounding, and kept attention over them equals them bit for bit."""
-    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None: None)
+    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None, **_: None)
     model = _make_lora_model(dtype)
     vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
     input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(23))

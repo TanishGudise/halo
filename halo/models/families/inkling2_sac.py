@@ -28,7 +28,9 @@ _aten = torch.ops.aten
 KEEP_FIRST_GIB_PER_1K_TOK = 0.12
 # From then on: the most any call measured holding (each of its storages once), plus 15%.
 _KEEP_MARGIN = 1.15
-_kept_bytes_per_token: list[float] = []
+# The most a call measured holding, per kind of call (True for full attention, False for sliding window): a
+# full-attention call split onto FlashAttention-3 also keeps its merged output (about 6 KiB a token at Mini's dims).
+_kept_bytes_per_token: dict[bool, float] = {}
 
 # Kept when the contraction is at least this long: Mini's projections (2,304 and 3,072), the expert gate/up (2,304) and
 # the message gate (4,608). The expert down projection (1,152) and the rank-r and 16-wide relative-bias products, whose
@@ -53,32 +55,36 @@ def keep_attention_enabled() -> bool:
     return env_flag("HALO_INKLING2_KEEP_ATTENTION", True)
 
 
-def kept_attention_gib_per_1k_tok() -> float:
-    """What the plan charges a call that keeps its attention: :data:`KEEP_FIRST_GIB_PER_1K_TOK` until one has kept it,
-    then the most a call measured holding, plus 15%."""
-    if not _kept_bytes_per_token:
+def kept_attention_gib_per_1k_tok(full: bool | None = None) -> float:
+    """What the plan charges a call that keeps its attention: for a full-attention call (``full``) or a sliding-window
+    one, the most a call of that kind measured holding, plus 15%, or :data:`KEEP_FIRST_GIB_PER_1K_TOK` until one of
+    that kind has kept it. With ``full`` None, the most of either kind."""
+    kinds = (True, False) if full is None else (full,)
+    if any(kind not in _kept_bytes_per_token for kind in kinds):
         return KEEP_FIRST_GIB_PER_1K_TOK
-    return _kept_bytes_per_token[0] * 1024 / float(1 << 30) * _KEEP_MARGIN
+    return max(_kept_bytes_per_token[kind] for kind in kinds) * 1024 / float(1 << 30) * _KEEP_MARGIN
 
 
-def _note_kept_attention(keep: AttentionKeep, held_bytes: int | None = None) -> None:
-    """Price kept attention by the most a call held: what its hooks counted, or on CUDA, when larger, what the
-    allocator still held after the call's first pass beyond its output (``held_bytes``), which counts whatever keeps
-    a tensor alive, not only what the hooks see."""
+def _note_kept_attention(keep: AttentionKeep, held_bytes: int | None = None, *, full: bool = False) -> None:
+    """Price kept attention for its kind of call (``full`` attention or sliding window) by the most such a call
+    held: what its hooks counted, or on CUDA, when larger, what the allocator still held after the call's first pass
+    beyond its output (``held_bytes``), which counts whatever keeps a tensor alive, not only what the hooks see."""
     if not keep.tokens:
         return
     per_token = max(keep.kept_bytes, held_bytes or 0) / keep.tokens
-    if _kept_bytes_per_token and per_token <= _kept_bytes_per_token[0]:
+    if per_token <= _kept_bytes_per_token.get(full, 0.0):
         return
-    _kept_bytes_per_token[:] = [per_token]
+    _kept_bytes_per_token[full] = per_token
     logger.info(
-        "[inkling2] kept attention holds %.1f KiB a token a call (%.1f counted by its hooks%s; relative logits rebuilt "
-        "from their factors %d time(s) in that call); the plan now prices it at %.4f GiB per 1k tokens",
+        "[inkling2] kept attention holds %.1f KiB a token a %s call (%.1f counted by its hooks%s; relative logits "
+        "rebuilt from their factors %d time(s) in that call); the plan now prices such a call at %.4f GiB per 1k "
+        "tokens",
         per_token / 1024,
+        "full-attention" if full else "sliding-window",
         keep.kept_bytes / keep.tokens / 1024,
         "" if held_bytes is None else f", {held_bytes / keep.tokens / 1024:.1f} still allocated after the call",
         keep.rebuilt,
-        kept_attention_gib_per_1k_tok(),
+        kept_attention_gib_per_1k_tok(full),
     )
 
 
@@ -142,10 +148,12 @@ def run_sac_checkpointed(
     *,
     selective: bool = True,
     keep_attention: bool = False,
+    full_attention: bool = False,
 ):
     """The layer call under a non-reentrant checkpoint, selective (:func:`sac_policy`) or full, with the cache arguments
     dropped as the reentrant full checkpoint drops them (:func:`halo.models.families.inkling2_wave1._run_checkpointed`).
-    With ``keep_attention``, the attention kernel runs once and its recompute is skipped.
+    With ``keep_attention``, the attention kernel runs once and its recompute is skipped; ``full_attention`` says
+    which kind of call prices it.
 
     A selective call keeps the outputs of its long-contraction matmuls, and the frozen experts take no weight gradient,
     so what it saves beyond them is mostly elementwise work: softcaps, the SwiGLU, norms, casts and the short
@@ -173,5 +181,5 @@ def run_sac_checkpointed(
     before = torch.cuda.memory_allocated() if measure else 0
     out = (_sac_checkpoint if selective else _full_checkpoint)(fn, *args)
     held = torch.cuda.memory_allocated() - before - _new_storage_bytes(out, args) if measure else None
-    _note_kept_attention(keep, held)
+    _note_kept_attention(keep, held, full=full_attention)
     return out

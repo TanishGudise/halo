@@ -21,6 +21,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_str
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -41,21 +42,23 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-# Hopper's (SM 9.0, the H200): the dK/dV kernel's key tile and the dQ kernel's query tile doubled to 128, each kernel's
-# reduction tile (BLOCK_M1 over queries, BLOCK_N2 over keys) left at 32, and the forward kernel unpipelined
-# (``fwd_num_stages``, the forward's own launch option). On the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the
-# backward tiles took the forward and backward to 16.97 ms from 20.59 on a sliding layer (-17.6%) and to 31.24 from
-# 38.90 on a full one (-19.7%), and one stage took the forward to 5.61 ms from 5.97 (sliding) and 9.76 from 10.52
-# (full); every output and gradient came out bit for bit the same, and c71753a6 ran the tiles at all six points. The
-# forward also loads through the Tensor Memory Accelerator (``fwd_USE_TMA``): on the H200 at 6cf50a36 (HF job
-# 6b188172, 4096x5) it took the forward to 5.33 ms from 5.53 (sliding) and to 9.01 from 9.69 (full), the forward and
-# backward 1.0% and 1.9% down, bit for bit the same (TMA on the backward made it 18-66% slower).
+# Hopper's (SM 9.0, the H200). The backward: the dK/dV kernel's key tile and the dQ kernel's query tile doubled to 128,
+# each kernel's reduction tile (BLOCK_M1 over queries, BLOCK_N2 over keys) left at 32, so every gradient sums in the
+# shipped order: on the H200 (a605ee19, HF job 6b1770ce, 4096 tokens) the forward and backward took 16.97 ms where the
+# shipped tiles took 20.59 on a sliding layer (-17.6%) and 31.24 for 38.90 on a full one (-19.7%), bit for bit. The
+# forward: 128-query by 128-key tiles in two stages, loading through the Tensor Memory Accelerator. The 128-key tile
+# halves the online softmax's steps and so changes the order of its fp32 sums (largest difference 1.6e-2 at unit-scale
+# inputs, a bf16 unit): on the H200 at e61a090d (HF job 6b18a2de, 4096x5, Mini's 40 sliding and 8 full calls) the
+# set took the forward and backward 14.0% under the shipped one, and every point passed the kit's loss checks with it
+# (6-point geomean 2.903 against 2.812).
 _HOPPER_KERNEL_OPTIONS = {
     "BLOCK_M1": 32,
     "BLOCK_N1": 128,
     "BLOCK_M2": 128,
     "BLOCK_N2": 32,
-    "fwd_num_stages": 1,
+    "BLOCK_M": 128,
+    "BLOCK_N": 128,
+    "fwd_num_stages": 2,
     "fwd_USE_TMA": 1,
 }
 KERNEL_OPTIONS_ENV = "HALO_INKLING2_FLEX_KERNEL_OPTIONS"
@@ -557,17 +560,44 @@ def _single_document(position_ids: torch.Tensor | None, length: int) -> bool:
     return cached
 
 
-def _split_applies(query, sliding_window, attention_mask, position_ids, extent) -> bool:
+def _split_declined(query, sliding_window, attention_mask, position_ids, extent) -> str | None:
+    """None when a call splits, else why not. A sliding-window call is not a candidate and gives an empty reason."""
     length = query.shape[2]
-    return (
-        split_enabled()
-        and sliding_window is None
-        and attention_mask is None
-        and length > 2 * extent
-        and query.shape[-1] in _FA3_HEAD_DIMS
-        and _far_kernels(query.device, query.dtype) is not None
-        and _single_document(position_ids, length)
-    )
+    if sliding_window is not None:
+        return ""
+    if not split_enabled():
+        return f"{SPLIT_ENV}=0"
+    if attention_mask is not None:
+        return "padding mask"
+    if length <= 2 * extent:
+        return f"length {length} not past twice the extent {extent}"
+    if query.shape[-1] not in _FA3_HEAD_DIMS:
+        return f"head dim {query.shape[-1]}"
+    if _far_kernels(query.device, query.dtype) is None:
+        if query.device.type != "cuda" or query.dtype not in (torch.bfloat16, torch.float16):
+            return f"{query.device.type} {query.dtype}"
+        return "flash_attn_interface not installed"
+    if not _single_document(position_ids, length):
+        return "packed documents"
+    return None
+
+
+_split_logged: set[str] = set()
+
+
+def _split_applies(query, sliding_window, attention_mask, position_ids, extent) -> bool:
+    """Whether a call splits; the first time each outcome occurs, rank 0 logs it (active, or declined and why)."""
+    reason = _split_declined(query, sliding_window, attention_mask, position_ids, extent)
+    if reason != "":
+        line = (
+            f"active (full-attention length {query.shape[2]}, extent {extent})"
+            if reason is None
+            else f"declined ({reason})"
+        )
+        if line not in _split_logged and is_global_main_process():
+            _split_logged.add(line)
+            logger.info("[inkling2] split FA3 full attention: %s", line)
+    return reason is None
 
 
 def _split_rows(query, key, value, scaling, position_bias, sinks, position_ids, keep) -> torch.Tensor:
@@ -609,13 +639,16 @@ class _SplitMerge(torch.autograd.Function):
         far_weight = torch.exp(far_lse - lse[..., extent:]).transpose(1, 2).unsqueeze(-1)
         merged[:, extent:] += far_out.float() * far_weight
         out = merged.to(near_out.dtype)
-        ctx.save_for_backward(near_out, near_lse, query, key, value, sinks, out, lse)
-        ctx.scale, ctx.extent = scale, extent
+        # The sinks' share of each softmax, not the sinks: they are a view of the packed projection's output (about
+        # 13 KiB a token at Mini's dims), which saving them would hold through the backward under kept attention.
+        sink_share = torch.exp(sink - lse)
+        ctx.save_for_backward(near_out, near_lse, query, key, value, sink_share, out, lse)
+        ctx.scale, ctx.extent, ctx.sinks_dtype = scale, extent, sinks.dtype
         return out
 
     @staticmethod
     def backward(ctx, grad):
-        near_out, near_lse, query, key, value, sinks, out, lse = ctx.saved_tensors
+        near_out, near_lse, query, key, value, sink_share, out, lse = ctx.saved_tensors
         _, backward = _far_kernels(query.device, query.dtype)
         extent, length = ctx.extent, query.shape[2]
         grad = grad.contiguous()
@@ -624,7 +657,7 @@ class _SplitMerge(torch.autograd.Function):
         near_weight = torch.exp(near_lse - lse)
         grad_near_out = (grad_f * near_weight.unsqueeze(-1)).to(near_out.dtype)
         grad_near_lse = near_weight * ((grad_f * near_out.float()).sum(-1) - dot)
-        grad_sinks = (-torch.exp(sinks.squeeze(-1).float() - lse) * dot).unsqueeze(-1).to(sinks.dtype)
+        grad_sinks = (-sink_share * dot).unsqueeze(-1).to(ctx.sinks_dtype)
         far_q = query.transpose(1, 2)[:, extent:]
         far_k = key.transpose(1, 2)[:, : length - extent]
         far_v = value.transpose(1, 2)[:, : length - extent]

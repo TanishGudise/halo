@@ -334,16 +334,34 @@ def _can_use_fused_inkling2_head(
     return softcap_ok
 
 
+def _aligned_head_declined(hidden: torch.Tensor, weight: torch.Tensor) -> str | None:
+    if not aligned_head_enabled():
+        return "HALO_INKLING2_ALIGNED_HEAD=0"
+    if not hidden.is_cuda:
+        return f"{hidden.device.type}"
+    if weight.requires_grad:
+        return "the head trains"
+    if hidden.dtype not in (torch.bfloat16, torch.float16) or weight.dtype != hidden.dtype:
+        return f"hidden {hidden.dtype}, head {weight.dtype}"
+    if weight.shape[0] % 8 == 0:
+        return f"vocabulary {weight.shape[0]} already aligned"
+    return None
+
+
+_aligned_head_logged: set[str] = set()
+
+
 def _takes_aligned_head(hidden: torch.Tensor, weight: torch.Tensor) -> bool:
-    """A frozen 16-bit head on CUDA whose vocabulary leaves its logits rows unaligned takes :class:`_AlignedHeadCE`."""
-    return (
-        aligned_head_enabled()
-        and hidden.is_cuda
-        and not weight.requires_grad
-        and hidden.dtype in (torch.bfloat16, torch.float16)
-        and weight.dtype == hidden.dtype
-        and weight.shape[0] % 8 != 0
-    )
+    """A frozen 16-bit head on CUDA whose vocabulary leaves its logits rows unaligned takes :class:`_AlignedHeadCE`;
+    the first time each outcome occurs, rank 0 logs it (active, or declined and why)."""
+    reason = _aligned_head_declined(hidden, weight)
+    vocab = weight.shape[0]
+    row = -(-vocab // _LOGITS_ROW_ALIGN) * _LOGITS_ROW_ALIGN
+    line = f"active (vocabulary {vocab}, logits rows of {row})" if reason is None else f"declined ({reason})"
+    if line not in _aligned_head_logged and is_global_main_process():
+        _aligned_head_logged.add(line)
+        logger.info("[inkling2] aligned LM head: %s", line)
+    return reason is None
 
 
 def fused_inkling2_lm_head_ce(
@@ -770,7 +788,7 @@ def _select_gc_plan(
     keep_attention: bool = True,
     gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
     sac_gib_per_1k_tok_per_call: float = _SAC_GIB_PER_1K_TOK_PER_CALL,
-    keep_gib_per_1k_tok_per_call: float = _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL,
+    keep_gib_per_1k_tok_per_call: float | tuple[float, float] = _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL,
 ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """``(uncheckpointed, selective, kept_attention)`` call ordinals; every call outside the first two is checkpointed,
     and those in the third keep their attention.
@@ -789,14 +807,31 @@ def _select_gc_plan(
     avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
     per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
     sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
-    keep_call_gib = max(0.0, keep_gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
+    # Kept attention per call, a full-attention call's price and a sliding-window one's.
+    full_price, sliding_price = (
+        keep_gib_per_1k_tok_per_call
+        if isinstance(keep_gib_per_1k_tok_per_call, tuple)
+        else (keep_gib_per_1k_tok_per_call,) * 2
+    )
+    full_keep_gib = max(0.0, full_price) * (n_tokens / 1024.0)
+    sliding_keep_gib = max(0.0, sliding_price) * (n_tokens / 1024.0)
+    n_full = sum(is_full_flags)
+    n_sliding = total_calls - n_full
 
     if keep_attention:
-        kept = total_calls if keep_call_gib <= 0 else min(total_calls, int(avail_gib // keep_call_gib))
+        # Full-attention calls first, as _pick_by_priority takes them.
+        full_kept = n_full if full_keep_gib <= 0 else min(n_full, int(avail_gib // full_keep_gib))
+        left_gib = avail_gib - full_kept * full_keep_gib
+        sliding_kept = 0
+        if full_kept == n_full:
+            sliding_kept = n_sliding if sliding_keep_gib <= 0 else min(n_sliding, int(left_gib // sliding_keep_gib))
+        kept = full_kept + sliding_kept
         if kept < total_calls:
             return frozenset(), frozenset(), _pick_by_priority(is_full_flags, kept, frozenset())
-        avail_gib -= total_calls * keep_call_gib
-        per_call_gib = max(1e-9, per_call_gib - keep_call_gib)
+        keep_total_gib = n_full * full_keep_gib + n_sliding * sliding_keep_gib
+        avail_gib -= keep_total_gib
+        # A lifted call keeps its attention anyway: charged the difference, at the calls' mean kept price.
+        per_call_gib = max(1e-9, per_call_gib - keep_total_gib / total_calls)
         sac_call_gib = min(sac_call_gib, per_call_gib)
 
     if not sac:
@@ -1045,6 +1080,8 @@ class _StepPlan:
     sac_calls: frozenset[int] = frozenset()
     # Checkpointed calls that keep their attention (none on that first forward either).
     keep_calls: frozenset[int] = frozenset()
+    # Full-attention calls, which kept attention prices apart from the sliding-window ones.
+    full_calls: frozenset[int] = frozenset()
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -1100,7 +1137,7 @@ def _build_step_plan(
         safety_gib=safety_gib,
         sac=sac_enabled(),
         keep_attention=keep_attention_enabled(),
-        keep_gib_per_1k_tok_per_call=kept_attention_gib_per_1k_tok(),
+        keep_gib_per_1k_tok_per_call=(kept_attention_gib_per_1k_tok(True), kept_attention_gib_per_1k_tok(False)),
     )
     if _is_first_training_forward(text_model):
         sac_calls, keep_calls = frozenset(), frozenset()
@@ -1180,6 +1217,7 @@ def _build_step_plan(
         seq_len=seq_len,
         sac_calls=sac_calls,
         keep_calls=keep_calls,
+        full_calls=frozenset(i for i, is_full in enumerate(is_full_flags) if is_full),
     )
     return plan, replacement_pos
 
@@ -1304,7 +1342,13 @@ def wrap_decoder_layer_with_wave1(inner_forward):
             keep_attention = call_idx in plan.keep_calls and not stateful
             if selective or keep_attention:
                 return run_sac_checkpointed(
-                    self, inner_forward, args, kwargs, selective=selective, keep_attention=keep_attention
+                    self,
+                    inner_forward,
+                    args,
+                    kwargs,
+                    selective=selective,
+                    keep_attention=keep_attention,
+                    full_attention=call_idx in plan.full_calls,
                 )
             return _run_checkpointed(self, inner_forward, args, kwargs)
 

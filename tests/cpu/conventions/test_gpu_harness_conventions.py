@@ -132,6 +132,73 @@ def _runs_under_the_harness(path: Path) -> bool:
     )
 
 
+def _entry_problems(tree: ast.AST) -> list[str]:
+    """What is wrong with a script's entry point: each function ``gpu_test_main`` decorates must take ``ctx`` and be
+    the one its ``__main__`` block calls. A decorator left on another function (a check
+    inserted between it and ``run``) makes the bare call raise ``TypeError`` before any check runs."""
+    decorated = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == _HARNESS
+            for d in node.decorator_list
+        )
+    }
+    called = set()
+    for node in getattr(tree, "body", []):
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+        ):
+            called |= {
+                call.func.id
+                for call in ast.walk(node)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and not call.args
+            }
+    problems = [f"{name} is decorated but __main__ does not call it" for name in sorted(set(decorated) - called)]
+    problems += [
+        f"{name} is decorated but takes {len(fn.args.args)} positional argument(s), not ctx"
+        for name, fn in sorted(decorated.items())
+        if len(fn.args.args) != 1
+    ]
+    return problems
+
+
+def test_every_harness_entry_is_the_one_main_calls():
+    offenders = {}
+    for path in sorted(_GPU_ROOT.rglob("test_*.py")):
+        if problems := _entry_problems(_parse(path)):
+            offenders[path.relative_to(_GPU_ROOT).as_posix()] = problems
+    assert not offenders, offenders
+
+
+def test_the_entry_scan_catches_a_decorator_left_on_a_check(tmp_path):
+    script = tmp_path / "test_x.py"
+    script.write_text(
+        "from tests.common.harness import gpu_test_main\n"
+        "@gpu_test_main(exact_world_size=1)\n"
+        "def check_inserted() -> None:\n"
+        "    pass\n"
+        "def run(ctx) -> dict:\n"
+        "    return {}\n"
+        "if __name__ == '__main__':\n"
+        "    run()\n"
+    )
+    assert _entry_problems(_parse(script)) == [
+        "check_inserted is decorated but __main__ does not call it",
+        "check_inserted is decorated but takes 0 positional argument(s), not ctx",
+    ]
+    script.write_text(
+        script.read_text()
+        .replace("@gpu_test_main(exact_world_size=1)\ndef check_inserted", "def check_inserted")
+        .replace("def run(ctx)", "@gpu_test_main(exact_world_size=1)\ndef run(ctx)")
+    )
+    assert _entry_problems(_parse(script)) == []
+
+
 def test_every_manifest_script_runs_under_the_harness():
     """A hand-rolled lifecycle hides a non-zero rank's error, blocks teardown until the NCCL watchdog
     on a single-rank failure, and emits no result line, so the launcher cannot tell FAIL from ERROR."""

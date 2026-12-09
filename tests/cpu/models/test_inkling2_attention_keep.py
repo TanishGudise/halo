@@ -143,7 +143,7 @@ def test_kept_attention_equals_no_checkpointing_and_skips_the_recompute_kernel(m
 
     monkeypatch.setattr(kernel._RebuiltLogits, "rebuild", counting_rebuild)
     noted = []
-    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None: noted.append(keep))
+    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None, **_: noted.append(keep))
     model = _make_lora_model(dtype)
     vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
     input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(23))
@@ -239,10 +239,11 @@ def test_flex_kernel_options_take_overrides_from_the_environment(monkeypatch):
 
 
 @pytest.mark.parametrize(("capability", "shipped"), [((9, 0), "_HOPPER_KERNEL_OPTIONS"), ((10, 0), "_KERNEL_OPTIONS")])
-def test_hopper_takes_the_bit_exact_wider_tiles_by_default(monkeypatch, capability, shipped):
-    """On SM 9.0 the dK/dV key tile and the dQ query tile are 128 and each kernel's reduction tile stays 32, so the
-    gradients sum in the shipped order (bit-exact on the H200, HF job 6b1770ce); other GPUs keep the shipped tiles,
-    which fit SM100's shared memory. The environment still overrides either."""
+def test_hopper_takes_the_wider_tiles_by_default(monkeypatch, capability, shipped):
+    """On SM 9.0 the backward's dK/dV key tile and dQ query tile are 128 and each kernel's reduction tile stays 32, so
+    the gradients sum in the shipped order (bit-exact on the H200, HF job 6b1770ce), and the forward runs 128 x 128
+    tiles in two stages through TMA (HF job 6b18a2de); other GPUs keep the shipped tiles, which fit SM100's shared
+    memory. The environment still overrides either."""
     monkeypatch.setattr(kernel, "_device_capability", lambda index: capability)
     monkeypatch.delenv(kernel.KERNEL_OPTIONS_ENV, raising=False)
     cuda = torch.device("cuda", 0)
@@ -250,6 +251,7 @@ def test_hopper_takes_the_bit_exact_wider_tiles_by_default(monkeypatch, capabili
     assert kernel.kernel_options(torch.bfloat16, cuda) == expected
     assert kernel.kernel_options(torch.float32, cuda) is None
     hopper = kernel._HOPPER_KERNEL_OPTIONS
+    assert (hopper["BLOCK_M"], hopper["BLOCK_N"], hopper["fwd_num_stages"], hopper["fwd_USE_TMA"]) == (128, 128, 2, 1)
     assert (hopper["BLOCK_M1"], hopper["BLOCK_N2"]) == (
         kernel._KERNEL_OPTIONS["BLOCK_M1"],
         kernel._KERNEL_OPTIONS["BLOCK_N2"],
@@ -331,7 +333,7 @@ def test_kept_attention_holds_what_it_counts_and_no_relative_logits(monkeypatch,
         if hasattr(module, "relative_logits"):
             monkeypatch.setattr(module, "relative_logits", tracked)
     counted: list = []
-    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None: counted.append(keep.kept_bytes))
+    monkeypatch.setattr(sac, "_note_kept_attention", lambda keep, held=None, **_: counted.append(keep.kept_bytes))
     model = _make_lora_model(torch.float32)
     vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
     input_ids = torch.randint(0, vocab, (2, _LENGTH), generator=torch.Generator().manual_seed(1))
@@ -441,15 +443,54 @@ def test_the_first_price_covers_bd493915s_failures():
 
 
 def test_kept_attention_is_priced_by_what_a_call_measured(monkeypatch):
-    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", {})
     assert sac.kept_attention_gib_per_1k_tok() == sac.KEEP_FIRST_GIB_PER_1K_TOK
     keep = kernel.AttentionKeep()
     keep.kept_bytes, keep.tokens = 17_612 * 100, 100
     sac._note_kept_attention(keep)
-    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(17_612 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok(False) == pytest.approx(17_612 * 1024 / _GIB * 1.15)
     keep.kept_bytes = 10 * 100  # a smaller measurement leaves the price at the largest
     sac._note_kept_attention(keep)
-    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(17_612 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok(False) == pytest.approx(17_612 * 1024 / _GIB * 1.15)
+
+
+def test_full_and_sliding_calls_are_priced_apart(monkeypatch):
+    """A full-attention call split onto FlashAttention-3 keeps its merged output too (HF job 6b18a2de: the plan
+    priced every call at the dearest one's measurement and kept 4 selective calls at 4096x5 for 21 before). Each kind
+    is priced by its own measurements, the first price until it has one; with no kind named, the dearer."""
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", {})
+    keep = kernel.AttentionKeep()
+    keep.kept_bytes, keep.tokens = 23_000 * 100, 100
+    sac._note_kept_attention(keep, full=True)
+    assert sac.kept_attention_gib_per_1k_tok(True) == pytest.approx(23_000 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok(False) == sac.KEEP_FIRST_GIB_PER_1K_TOK
+    keep.kept_bytes = 17_300 * 100
+    sac._note_kept_attention(keep, full=False)
+    assert sac.kept_attention_gib_per_1k_tok(False) == pytest.approx(17_300 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(23_000 * 1024 / _GIB * 1.15)
+
+
+def test_the_plan_charges_each_kind_its_own_price():
+    """At 4096x5 the 8 full-attention calls at 23 KiB a token and the 40 sliding ones at 17.3 buy back the selective
+    calls a single 23 KiB price for all 48 gives away, and partial keep takes the full-attention calls first."""
+    schedule = _mini_48_call_schedule()
+    full, sliding = (kib * 1024 * 1024 / _GIB * 1.15 for kib in (23.0, 17.3))
+    split = wave1._select_gc_plan(
+        schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=(full, sliding)
+    )
+    single = wave1._select_gc_plan(schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=full)
+    assert len(split[2]) == len(single[2]) == 48
+    assert len(split[1]) > len(single[1])
+    peak = wave1._checkpointed_step_gib(20480, _H200_PLAN_ALLOC) + 20 * (
+        len(split[1]) * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + 8 * full + 40 * sliding
+    )
+    assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
+    # A tight budget keeps the full-attention calls before any sliding one.
+    _, _, kept = wave1._select_gc_plan(
+        schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=(0.2, 0.2)
+    )
+    flags = [i for i, is_full in enumerate(schedule) if is_full]
+    assert 0 < len(kept) < 48 and set(flags) <= kept
 
 
 # a605ee19's failures (HF job 6b1770ce): (selective, kept) of the step that ran out of memory in its forward, from 49.3
@@ -478,15 +519,15 @@ def test_the_pinned_logits_account_for_a605ee19s_failures():
 
 
 def test_kept_attention_is_priced_by_what_the_allocator_still_holds_when_more(monkeypatch):
-    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", {})
     keep = kernel.AttentionKeep()
     keep.kept_bytes, keep.tokens = 16_000 * 100, 100
     sac._note_kept_attention(keep, held_bytes=64_000 * 100)
-    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(64_000 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok(False) == pytest.approx(64_000 * 1024 / _GIB * 1.15)
     # An allocator count below the hooks' (the call freed something older) leaves the hooks' count in charge.
-    monkeypatch.setattr(sac, "_kept_bytes_per_token", [])
+    monkeypatch.setattr(sac, "_kept_bytes_per_token", {})
     sac._note_kept_attention(keep, held_bytes=-5)
-    assert sac.kept_attention_gib_per_1k_tok() == pytest.approx(16_000 * 1024 / _GIB * 1.15)
+    assert sac.kept_attention_gib_per_1k_tok(False) == pytest.approx(16_000 * 1024 / _GIB * 1.15)
 
 
 def test_new_storage_bytes_skips_the_inputs_storage():

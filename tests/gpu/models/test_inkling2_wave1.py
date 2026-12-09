@@ -142,7 +142,6 @@ def check_adaptive_gc_and_cuda_graph_parity() -> None:
     )
 
 
-@gpu_test_main(exact_world_size=1, prefix="inkling2_wave1", partial_state=False)
 def check_aligned_head_parity() -> None:
     """The aligned-row head against Liger's fused linear cross-entropy on CUDA at an unaligned vocabulary (Mini's
     200,058, a frozen bf16 head, softcap 30): the same loss and accuracy to fp32 rounding, the input gradient to bf16
@@ -217,6 +216,7 @@ def check_split_fa3_parity() -> None:
         assert gap <= 3e-2, (name, gap)
 
 
+@gpu_test_main(exact_world_size=1, prefix="inkling2_wave1", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
