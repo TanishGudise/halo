@@ -28,10 +28,9 @@ from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_flags_max
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
 from halo.models.families.gemma4_dense_graphs import (
-    MAX_TOKENS as DENSE_GRAPHS_MAX_TOKENS,
-)
-from halo.models.families.gemma4_dense_graphs import (
     dense_graphs_enabled,
+    dense_graphs_max_tokens,
+    is_high_vram_device,
 )
 from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.introspection.config_access import model_type_matches
@@ -264,15 +263,23 @@ def config_batch_tokens(args) -> int | None:
     return None
 
 
+def small_batch_tokens() -> int:
+    """Per-rank token threshold for ``SMALL_BATCH_LAYERS_PER_UNIT`` (10): 8,192 on >=200 GiB GPUs (B300) when
+    Gemma 4 dense graphs & sync-free EP2 cover 8,192 tokens without DeepEP NVLink contention, else 4,096."""
+    if dense_graphs_enabled() and is_high_vram_device():
+        return max(SMALL_BATCH_TOKENS, dense_graphs_max_tokens())
+    return SMALL_BATCH_TOKENS
+
+
 def zero2_layers_per_unit() -> int:
     """``HALO_FSDP_LAYERS_PER_UNIT``, else :data:`SMALL_BATCH_LAYERS_PER_UNIT` for a micro-batch of at most
-    :data:`SMALL_BATCH_TOKENS` tokens (:func:`set_batch_tokens`), else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer
+    :func:`small_batch_tokens` tokens (:func:`set_batch_tokens`), else :data:`LAYERS_PER_UNIT`. A larger unit runs fewer
     groups' hooks, collectives and copies per step, and holds up to one more decoder layer's gathered weights,
     unreduced gradients and reduce buffer per extra layer until the unit's backward ends. Rank-uniform."""
     explicit = env_non_negative_int(LAYERS_PER_UNIT_ENV, 0)
     if explicit:
         return explicit
-    if _batch_tokens is not None and _batch_tokens <= SMALL_BATCH_TOKENS:
+    if _batch_tokens is not None and _batch_tokens <= small_batch_tokens():
         return SMALL_BATCH_LAYERS_PER_UNIT
     return LAYERS_PER_UNIT
 
@@ -431,8 +438,8 @@ def _should_pin_unsharded_storage(
 ) -> bool:
     """Pin ZeRO-2 unsharded parameter storage only when CUDA graphs can capture this batch size.
 
-    Skips pinning on large batches (e.g. ``4096x5`` at ``220.7 GiB``) where neither per-layer dense graphs nor
-    full-step graphs run, saving ~3.3-4.8 GiB of persistent HBM on Gemma 4 26B-A4B.
+    Skips pinning on large batches (e.g. ``4096x5``) where neither per-layer dense graphs nor full-step graphs run,
+    saving ~2.4-4.8 GiB of persistent HBM on Gemma 4 26B-A4B.
     """
     if reshard_after_forward:
         return False
@@ -440,7 +447,7 @@ def _should_pin_unsharded_storage(
         return False
     tokens = batch_tokens if batch_tokens is not None else globals().get("_batch_tokens")
     if dense_graphs_enabled():
-        return tokens is None or tokens <= DENSE_GRAPHS_MAX_TOKENS
+        return tokens is None or tokens <= dense_graphs_max_tokens()
     if not full_step_graph_enabled():
         return False
     return tokens is None or tokens <= full_step_graph_max_tokens()

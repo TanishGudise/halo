@@ -19,14 +19,14 @@ from halo.kernels.lowp.mxfp8_blackwell import (
     gemma4_mxfp8_moe_enabled,
     mxfp8_grouped_gemm,
 )
-from halo.models.families.gemma4_dense_graphs import MAX_TOKENS as DENSE_GRAPHS_MAX_TOKENS
-from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled
+from halo.models.families.gemma4_dense_graphs import dense_graphs_enabled, dense_graphs_max_tokens
 from halo.models.families.gemma4_full_step_graph import full_step_graph_enabled, full_step_graph_max_tokens
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
 
-# With zero-sentinel permute/unpermute/GLU kernels, Gemma 4 per-layer whole-layer graphs stay faster and lower-memory
-# than DeepEP through 2048x1/4096x1; an explicit HALO_EP2_SYNC_FREE_TOKENS always overrides this cap.
+# With zero-sentinel permute/unpermute/GLU kernels and E_PAD=64 native non-local sort, Gemma 4 per-layer whole-layer
+# graphs stay faster and lower-memory than DeepEP through 4096 tokens on standard GPUs and 8192 tokens on >=200 GiB
+# GPUs (B300); an explicit HALO_EP2_SYNC_FREE_TOKENS always overrides this cap.
 DEFAULT_DENSE_GRAPH_SYNC_FREE_TOKENS = 4096
 
 
@@ -99,16 +99,16 @@ class EPGemma4MoELayer(EPMoELayerBase):
             return ep2_sync_free_enabled()
         return dense_graphs_enabled() or full_step_graph_enabled()
 
-    def sync_free_token_cap(self) -> int:
-        """Up to ``min(DENSE_GRAPHS_MAX_TOKENS, 4096)`` when Gemma 4 per-layer graphs and sync-free EP2 are active
-        (default on for Gemma 4), or ``full_step_graph_max_tokens()`` when full-step graphs are opted in, unless
-        ``HALO_EP2_SYNC_FREE_TOKENS`` is set explicitly."""
+    def sync_free_token_cap(self, device: torch.device | None = None) -> int:
+        """Up to ``dense_graphs_max_tokens(device)`` (8,192 on >=200 GiB B300, 4,096 elsewhere) when Gemma 4 per-layer
+        graphs and sync-free EP2 are active (default on for Gemma 4), or ``full_step_graph_max_tokens()`` when
+        full-step graphs are opted in, unless ``HALO_EP2_SYNC_FREE_TOKENS`` is set explicitly."""
         base_cap = ep2_sync_free_tokens()
         if env_str(EP2_SYNC_FREE_TOKENS_ENV, "") != "":
             return base_cap
         sync_free_allowed = self._sync_free_auto_enabled()
         if dense_graphs_enabled() and sync_free_allowed:
-            return max(base_cap, min(DENSE_GRAPHS_MAX_TOKENS, DEFAULT_DENSE_GRAPH_SYNC_FREE_TOKENS))
+            return max(base_cap, dense_graphs_max_tokens(device))
         if full_step_graph_enabled() and sync_free_allowed:
             return max(base_cap, full_step_graph_max_tokens())
         return base_cap
@@ -128,7 +128,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
         )
         if not eligible or num_tokens is None:
             return eligible
-        cap = self.sync_free_token_cap()
+        weight = getattr(self, "gate_up_proj", None)
+        dev = weight.device if isinstance(weight, torch.Tensor) else None
+        cap = self.sync_free_token_cap(device=dev)
         return num_tokens <= cap and fits_sync_free_exchange(
             num_tokens, self.dispatcher.dispatch_group, max_tokens=cap
         )

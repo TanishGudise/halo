@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.nn as nn
 
-from halo.env import env_flag, env_positive_int
+from halo.env import env_flag, env_positive_int, env_str
 from halo.models.families.gemma4_full_step_graph import full_step_graph_active_for_tokens, release_full_step_graph
 from halo.runtime.ranks import is_global_main_process
 
@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
 MAX_TOKENS_ENV = "HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS"
 UNIT_GRAPHS_ENV = "HALO_GEMMA4_UNIT_GRAPHS"
-# Tokens per rank above which segment a stays eager. The whole-layer graph stops lower, at the sync-free exchange's own
-# cap (HALO_EP2_SYNC_FREE_TOKENS, 1024), past which the experts take DeepEP and the MoE runs eager after segment a.
+# Tokens per rank above which segment a stays eager on standard-VRAM (<200 GiB) GPUs. On high-VRAM (>=200 GiB, e.g.
+# B300 288 GiB) GPUs, whole-layer graphs + zero-sentinel sync-free EP2 scale to 8,192 tokens/rank with >80 GiB free.
 MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
+HIGH_VRAM_MIN_BYTES = 200 * (1 << 30)
+HIGH_VRAM_MAX_TOKENS = 8192
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2
@@ -50,6 +52,33 @@ _unit_capture_failed: str | None = None
 
 def dense_graphs_enabled() -> bool:
     return env_flag(DENSE_GRAPHS_ENV, True)
+
+
+def is_high_vram_device(device: torch.device | int | None = None) -> bool:
+    """True when ``device`` (or current CUDA device) has >= 200 GiB HBM (e.g. Blackwell B300 288 GiB)."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        idx = (
+            device.index
+            if isinstance(device, torch.device) and device.type == "cuda" and device.index is not None
+            else (device if isinstance(device, int) else torch.cuda.current_device())
+        )
+        if isinstance(device, torch.device) and device.type != "cuda":
+            return False
+        return int(torch.cuda.get_device_properties(idx).total_memory) >= HIGH_VRAM_MIN_BYTES
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def dense_graphs_max_tokens(device: torch.device | int | None = None) -> int:
+    """Per-rank token cap for whole-layer / segment-a dense graphs: explicit env override, else 8,192 on >=200 GiB
+    GPUs (B300) and ``MAX_TOKENS`` (4,096) on smaller GPUs or CPU."""
+    if env_str(MAX_TOKENS_ENV, "") != "":
+        return env_positive_int(MAX_TOKENS_ENV, MAX_TOKENS)
+    if is_high_vram_device(device):
+        return max(MAX_TOKENS, HIGH_VRAM_MAX_TOKENS)
+    return MAX_TOKENS
 
 
 def unit_graphs_enabled() -> bool:
@@ -222,8 +251,9 @@ def _refusal(layer: nn.Module, hidden_states: torch.Tensor, cache, kwargs: dict)
         return "an earlier capture that failed"
     if not (hidden_states.is_cuda and layer.training and torch.is_grad_enabled()):
         return "not a CUDA training call"
-    if hidden_states.shape[:-1].numel() > MAX_TOKENS:
-        return f"more than {MAX_TOKENS} tokens"
+    max_tok = dense_graphs_max_tokens(hidden_states.device)
+    if hidden_states.shape[:-1].numel() > max_tok:
+        return f"more than {max_tok} tokens"
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return "already capturing"
     if full_step_graph_active_for_tokens(hidden_states.shape[:-1].numel()):

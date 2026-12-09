@@ -47,10 +47,8 @@ from halo.kernels.lowp.mxfp8_blackwell import (
 )
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.families.gemma4_dense_graphs import (
-    MAX_TOKENS as DENSE_GRAPHS_MAX_TOKENS,
-)
-from halo.models.families.gemma4_dense_graphs import (
     dense_graphs_enabled,
+    dense_graphs_max_tokens,
     flatten_kwargs,
     layer_refusal,
     log_eager,
@@ -671,7 +669,9 @@ def _decoder_layer_forward(upstream):
                     key_extra=(unit_plan.layer_types, unit_plan.spec),
                 )
                 if not fell_back:
-                    log_unit_active(unit_plan.active_unit_sizes, max_tokens=DENSE_GRAPHS_MAX_TOKENS)
+                    log_unit_active(
+                        unit_plan.active_unit_sizes, max_tokens=dense_graphs_max_tokens(hidden_states.device)
+                    )
                     return out
                 unit_plan.fell_back = True
 
@@ -1461,8 +1461,9 @@ def _text_model_forward(upstream):
         if n_tokens <= 0:
             log_unit_declined("empty token batch")
             return _call_upstream()
-        if n_tokens > DENSE_GRAPHS_MAX_TOKENS:
-            log_unit_declined(f"tokens={n_tokens} > max_tokens={DENSE_GRAPHS_MAX_TOKENS}")
+        max_tok = dense_graphs_max_tokens(ref_tensor.device)
+        if n_tokens > max_tok:
+            log_unit_declined(f"tokens={n_tokens} > max_tokens={max_tok}")
             return _call_upstream()
         if full_step_graph_active_for_tokens(n_tokens):
             log_unit_declined("full-step graph active")

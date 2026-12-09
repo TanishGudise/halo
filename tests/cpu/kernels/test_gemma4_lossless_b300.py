@@ -14,13 +14,14 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from halo.kernels import fused_glu, grad_norm, moe_permute
+from halo.kernels import fused_glu, grad_norm, moe_permute, moe_route_sort
 from halo.kernels.moe_tail_mask import (
     _TAIL_MASK_BLOCK_H,
     _zero_tail_rows_kernel,
     mask_past_end,
     mask_past_end_backward,
 )
+from halo.models.families import gemma4_dense_graphs as dg
 from halo.models.families import gemma4_full_step_graph as fsg
 from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
@@ -1527,6 +1528,179 @@ def test_real_fsdp2_full_gemma4_conditional_gen_unit_graphs_and_diagnostics():
     unit_refusal, matches per-layer execution bit-for-bit, and logs rank-0 active + decline diagnostics."""
     pytest.importorskip("peft")
     assert probe_findings(_REAL_FSDP2_UNIT_GRAPHS_PROBE, _REAL_FSDP2_UNIT_GRAPHS_MARKER) == []
+
+
+_ALLOW_NONLOCAL_SORT_MARKER = "ALLOW_NONLOCAL_SORT_FINDINGS:"
+_ALLOW_NONLOCAL_SORT_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels import moe_route_sort
+
+findings = []
+torch.manual_seed(77)
+n_rows, top_k, n_local = 64, 8, 64
+raw_ids = torch.randint(-32, 96, (n_rows, top_k), dtype=torch.long)
+w_ref = torch.randn((n_rows, top_k), dtype=torch.float32, requires_grad=True)
+w_tri = w_ref.detach().clone().requires_grad_(True)
+
+n_tok, n_wt, n_eid, n_offs, n_inv = moe_route_sort._argsort_routing(raw_ids, w_ref, n_local, None, allow_nonlocal=True)
+t_tok, t_wt, t_eid, t_offs, t_inv = moe_route_sort._counting_sort(raw_ids, w_tri, n_local, None, allow_nonlocal=True)
+end = int(n_offs[-1].item())
+
+if not torch.equal(t_offs, n_offs):
+    findings.append("offs_mismatch")
+if not torch.equal(t_tok[:end], n_tok[:end]):
+    findings.append("tok_mismatch")
+if not torch.equal(t_wt[:end], n_wt[:end]):
+    findings.append("wt_mismatch")
+if not torch.equal(t_eid[:end], n_eid[:end]):
+    findings.append("eid_mismatch")
+if not torch.equal(t_inv, n_inv):
+    findings.append("inv_mismatch")
+if int(t_eid.min().item()) < 0 or int(t_eid.max().item()) >= n_local:
+    findings.append("eid_out_of_bounds")
+
+grad_sorted = torch.randn_like(t_wt)
+grad_sorted[end:] = 999.0
+mask = (torch.arange(t_wt.numel()) < end).to(t_wt.dtype)
+n_wt.backward(grad_sorted * mask)
+t_wt.backward(grad_sorted * mask)
+if not torch.equal(w_tri.grad, w_ref.grad):
+    findings.append("bwd_grad_mismatch")
+
+print("{_ALLOW_NONLOCAL_SORT_MARKER}" + "|".join(findings))
+"""
+
+
+def test_moe_route_sort_allow_nonlocal_parity():
+    """Native allow_nonlocal=True sort keeps exact E_PAD=experts_per_rank and matches sentinel-group sort bit-for-bit
+    in forward and backward on CPU and under TRITON_INTERPRET=1."""
+    torch.manual_seed(77)
+    n_rows, top_k, n_local = 64, 8, 64
+    raw_ids = torch.randint(-32, 96, (n_rows, top_k), dtype=torch.long)
+    w_ref = torch.randn((n_rows, top_k), dtype=torch.float32, requires_grad=True)
+    w_new = w_ref.detach().clone().requires_grad_(True)
+
+    # Legacy sentinel-group reference (experts_per_rank + 1 = 65 -> E_PAD = 128).
+    is_local = (raw_ids >= 0) & (raw_ids < n_local)
+    ref_ids = torch.where(is_local, raw_ids, torch.full_like(raw_ids, n_local))
+    ref_w = torch.where(is_local, w_ref, torch.zeros_like(w_ref))
+    r_tok, r_wt, r_eid, r_offs, r_inv = moe_route_sort.sort_routing_by_expert(ref_ids, ref_w, n_local + 1, None)
+    r_expert_offs = r_offs[:n_local]
+    end = int(r_expert_offs[-1].item())
+
+    # Wave 6 native allow_nonlocal=True (num_local_experts = 64 -> E_PAD = 64).
+    n_tok, n_wt, n_eid, n_offs, n_inv = moe_route_sort.sort_routing_by_expert(
+        raw_ids, w_new, n_local, None, allow_nonlocal=True
+    )
+
+    assert torch.equal(n_offs, r_expert_offs)
+    assert torch.equal(n_tok[:end], r_tok[:end])
+    assert torch.equal(n_wt[:end], r_wt[:end])
+    assert torch.equal(n_eid[:end], r_eid[:end])
+    assert int(n_eid.min().item()) >= 0 and int(n_eid.max().item()) < n_local
+    r_valid_inv = torch.sort(torch.where(r_inv < end, r_inv, n_rows * top_k), dim=1).values
+    assert torch.equal(n_inv, r_valid_inv)
+
+    grad_sorted = torch.randn_like(n_wt)
+    grad_sorted[end:] = 999.0
+    r_wt.backward(grad_sorted * (torch.arange(r_wt.numel()) < end).to(r_wt.dtype))
+    n_wt.backward(grad_sorted * (torch.arange(n_wt.numel()) < end).to(n_wt.dtype))
+    assert torch.equal(w_new.grad, w_ref.grad)
+    assert torch.equal(w_new.grad[~is_local], torch.zeros_like(w_new.grad[~is_local]))
+    assert probe_findings(_ALLOW_NONLOCAL_SORT_PROBE, _ALLOW_NONLOCAL_SORT_MARKER) == []
+
+
+@pytest.mark.parametrize("arch", [100, 103])
+def test_moe_route_sort_allow_nonlocal_ptx_blackwell_zero_spill(arch: int):
+    """Compile Wave 6 E_PAD=64 allow_nonlocal counting-sort scan kernel for Blackwell sm_100/sm_103 with 0 spills."""
+    target = GPUTarget("cuda", arch, 32)
+    sig = {
+        "hist_ptr": "*i32",
+        "offs_ptr": "*i32",
+        "shift_ptr": "*i32",
+        "ok_ptr": "*i32",
+        "n_blocks": "i32",
+        "n_local": "i32",
+        "n_valid": "i32",
+        "allow_nonlocal": "i32",
+        "E_PAD": "constexpr",
+        "CHUNK": "constexpr",
+    }
+    compiled = triton.compile(
+        ASTSource(
+            fn=moe_route_sort._scan_kernel,
+            signature=sig,
+            constexprs={"E_PAD": 64, "CHUNK": 32},
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    assert "ld.local" not in ptx and "st.local" not in ptx
+
+
+def test_wave6_high_vram_8192_caps_and_fsdp_lpu_and_pinning(monkeypatch):
+    """On >=200 GiB GPUs (B300), whole-layer dense graphs, sync-free EP2, and FSDP2 LPU=10 extend cleanly to 8,192
+    tokens while >8,192 stays on LPU=2 and unpinned; <200 GiB keeps the 4,096 cap everywhere."""
+    pytest.importorskip("peft")
+    from halo.distributed import fsdp  # noqa: PLC0415
+    from halo.distributed.expert_parallel import sync_free_ep2  # noqa: PLC0415
+    from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer  # noqa: PLC0415
+
+    for var in (
+        dg.DENSE_GRAPHS_ENV,
+        dg.MAX_TOKENS_ENV,
+        sync_free_ep2.EP2_SYNC_FREE_ENV,
+        sync_free_ep2.EP2_SYNC_FREE_TOKENS_ENV,
+        fsdp.LAYERS_PER_UNIT_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    gemma_model = SimpleNamespace(config=SimpleNamespace(model_type="gemma4"))
+    qwen_model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3"))
+    ep_layer = object.__new__(EPGemma4MoELayer)
+
+    # Standard GPU / CPU (<200 GiB): preserves 4,096 cap everywhere.
+    monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: False)
+    monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: False)
+    assert dg.dense_graphs_max_tokens() == 4096
+    assert ep_layer.sync_free_token_cap() == 4096
+    assert fsdp.small_batch_tokens() == 4096
+    try:
+        fsdp.set_batch_tokens(8192)
+        assert fsdp.zero2_layers_per_unit() == fsdp.LAYERS_PER_UNIT
+        assert not fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192)
+    finally:
+        fsdp.set_batch_tokens(None)
+
+    # High-VRAM B300 (>=200 GiB): 8,192 whole-layer + sync-free + LPU=10; >8,192 keeps LPU=2 + unpinned.
+    monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: True)
+    monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: True)
+    assert dg.dense_graphs_max_tokens() == 8192
+    assert ep_layer.sync_free_token_cap() == 8192
+    assert fsdp.small_batch_tokens() == 8192
+    try:
+        fsdp.set_batch_tokens(8192)
+        assert fsdp.zero2_layers_per_unit() == fsdp.SMALL_BATCH_LAYERS_PER_UNIT
+        assert fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192)
+        assert not fsdp._should_pin_unsharded_storage(qwen_model, reshard_after_forward=False, batch_tokens=8192)
+
+        for large_tok in (16384, 20480):
+            fsdp.set_batch_tokens(large_tok)
+            assert fsdp.zero2_layers_per_unit() == fsdp.LAYERS_PER_UNIT
+            assert not fsdp._should_pin_unsharded_storage(
+                gemma_model, reshard_after_forward=False, batch_tokens=large_tok
+            )
+
+        # Explicit HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS override is respected on high-VRAM GPUs too.
+        monkeypatch.setenv(dg.MAX_TOKENS_ENV, "4096")
+        assert dg.dense_graphs_max_tokens() == 4096
+        assert ep_layer.sync_free_token_cap() == 4096
+        assert fsdp.small_batch_tokens() == 4096
+    finally:
+        fsdp.set_batch_tokens(None)
 
 
 if __name__ == "__main__":

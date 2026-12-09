@@ -148,21 +148,17 @@ def sync_free_expert_exchange(
     idx_all = _gather_ids(topk_idx, group)
     w_all = _AllGatherRows.apply(topk_weights, group)
 
-    local = idx_all - expert_start
-    is_local = (local >= 0) & (local < experts_per_rank)
-    # The other rank's slots form a sentinel group after the local experts, so the sort keeps a fixed size.
-    local_ids = torch.where(is_local, local, torch.full_like(local, experts_per_rank))
-    local_weights = torch.where(is_local, w_all, torch.zeros_like(w_all))
-    sorted_token_idx, sorted_weights, sorted_ids, offs, inv_map = sort_routing_by_expert(
-        local_ids, local_weights, experts_per_rank + 1, None
+    # Native allow_nonlocal counting sort keeps E_PAD at experts_per_rank (64 vs 128 on Gemma 4), skips storing the
+    # ~50% non-local sentinel tail, and zeroes non-local gate weight gradients in backward via F.pad(..., (0, 1)).
+    sorted_token_idx, sorted_weights, sorted_ids, expert_offs, inv_map = sort_routing_by_expert(
+        idx_all - expert_start, w_all, experts_per_rank, None, allow_nonlocal=True
     )
-    expert_offs = offs[:experts_per_rank]
     # A grouped GEMM ignores rows past expert_offs[-1] in forward and leaves them uninitialized in expert_out and in
     # grad_sorted_tokens. Passing end_row into MoEGatherPermute, fused GLU (via offs[-1]), and MoEWeightedUnpermute
     # skips the entire ~50% sentinel tail in-kernel without tail-mask passes or host syncs.
     end_row = expert_offs[-1]
     sorted_tokens = MoEGatherPermute.apply(x_all, sorted_token_idx, inv_map, end_row)
-    expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids.clamp(max=experts_per_rank - 1))
+    expert_out = expert_ffn(sorted_tokens, expert_offs, sorted_ids)
     partial = MoEWeightedUnpermute.apply(
         expert_out.to(out_dtype).contiguous(),
         sorted_weights.float() if expert_out.is_cuda else sorted_weights.to(out_dtype),

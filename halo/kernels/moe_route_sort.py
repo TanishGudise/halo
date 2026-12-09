@@ -54,13 +54,22 @@ def _histogram_kernel(
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
 
-@triton.jit(do_not_specialize=["n_blocks", "n_valid"])
+@triton.jit(do_not_specialize=["n_blocks", "n_valid", "allow_nonlocal"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    allow_nonlocal,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
-    # ok = the local slots number n_valid, the host count that sized the outputs.
+    # ok = the local slots number n_valid (or <= n_valid when allow_nonlocal != 0 skips out-of-range sentinel slots).
     e = tl.arange(0, E_PAD)
     totals = tl.zeros((E_PAD,), dtype=tl.int32)
     for b0 in range(0, n_blocks, CHUNK):
@@ -79,7 +88,9 @@ def _scan_kernel(
         first_in_block = tl.cumsum(h, axis=1) - h
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
-    tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+    total_local = tl.sum(totals, axis=0)
+    ok_val = tl.where(allow_nonlocal != 0, total_local <= n_valid, total_local == n_valid)
+    tl.store(ok_ptr, ok_val.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -130,7 +141,12 @@ class _CountingSort(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        allow_nonlocal: bool = False,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -147,12 +163,26 @@ class _CountingSort(torch.autograd.Function):
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
         sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
         sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+        # Zero-init sorted_expert_ids under allow_nonlocal so any bias gather on sentinel rows stays in-bounds.
+        sorted_expert_ids = (
+            torch.zeros(n_valid, dtype=experts.dtype, device=device)
+            if allow_nonlocal
+            else torch.empty(n_valid, dtype=experts.dtype, device=device)
+        )
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
         _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+            hist,
+            offs,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            int(allow_nonlocal),
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -181,32 +211,60 @@ class _CountingSort(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return None, None, None, None, None
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return grad.view(ctx.weights_shape), None, None, None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
 @torch.compiler.disable
 def _counting_sort(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    allow_nonlocal: bool = False,
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    return _CountingSort.apply(weights, experts, num_local_experts, counts, allow_nonlocal)
 
 
 def _argsort_routing(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    allow_nonlocal: bool = False,
 ):
-    """``counts`` sizes the compaction, None when every id is local."""
+    """``counts`` sizes the compaction, None when every id is local (or ``allow_nonlocal`` places non-local slots in
+    the fixed-size sentinel tail past ``offs[-1]``)."""
     n_rows, top_k = experts.shape
     flat_experts = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
+    if counts is None and allow_nonlocal:
+        key = torch.where(valid, flat_experts, torch.full_like(flat_experts, num_local_experts))
+        order = torch.argsort(key, stable=True)
+        sorted_key = key[order]
+        sorted_local = sorted_key < num_local_experts
+        sorted_token_idx = flat_token_idx[order]
+        sorted_weights = torch.where(valid, flat_weights, torch.zeros_like(flat_weights))[order]
+        sorted_expert_ids = torch.where(sorted_local, sorted_key, torch.zeros_like(sorted_key))
+        offs = torch.cumsum(sync_free_bincount(sorted_key, num_local_experts + 1, dtype=torch.long), 0)[
+            :num_local_experts
+        ].to(torch.int32)
+        n_valid = n_rows * top_k
+        inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
+        # Match _place_kernel: non-local slots map to sentinel n_valid so downstream kernels skip them past offs[-1].
+        end_row = offs[-1].to(inv_map.dtype)
+        inv_map = torch.sort(torch.where(inv_map < end_row, inv_map, n_valid), dim=1).values
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
     if counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
         torch._assert_async(valid.all(), NONLOCAL_EXPERT_ID_MESSAGE)
@@ -228,18 +286,25 @@ def _argsort_routing(
 
 
 def sort_routing_by_expert(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    allow_nonlocal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
-    local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back and the kernels
-    take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
-    by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
-    paths return the same integers in the same order."""
+    local (or ``allow_nonlocal=True`` keeps a fixed-size sentinel tail past ``offs[-1]`` at exact ``E_PAD`` without
+    inflating ``num_local_experts`` by 1); a size that disagrees with the ids trips a device-side assert."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
+        if allow_nonlocal:
+            return _counting_sort(experts, weights, num_local_experts, counts, allow_nonlocal=True)
         return _counting_sort(experts, weights, num_local_experts, counts)
+    if allow_nonlocal:
+        return _argsort_routing(experts, weights, num_local_experts, counts, allow_nonlocal=True)
     return _argsort_routing(experts, weights, num_local_experts, counts)
 
 
