@@ -9,6 +9,7 @@ over ten AdamW steps at the row's learning rate, packed scoring's step-1 loss si
 its mean loss from step 2 within the larger of 0.5% and four times the padded scorer's own run-to-run difference, the
 kit's two loss checks. Step times at batch 8 and batch 1 are reported, not asserted."""
 
+import math
 import statistics
 import time
 import types
@@ -34,6 +35,13 @@ LEARNING_RATE = 5e-6
 STEPS = 10
 GROUP = 4
 GIB = 2**30
+# The kit's step-1 floor and loss_mean (scripts/benchmarks/reference/judging.py, whose import needs tensorboard): ARMS
+# arms a side, the fewest its k is calibrated for. One pair of identical-code arms scatters past the 0.5% floor (the
+# padded arm's mean moved 1.8% between two runs on one H200).
+ARMS = 3
+STEP1_LOSS_FLOOR = 0.01
+LOSS_MEAN_FLOOR = 0.005
+LOSS_MEAN_SE_K = 4.55
 
 
 def _batch(step: int, rows: int, vocab: int) -> dict:
@@ -116,6 +124,18 @@ def _train(model, initial, *, packs: bool, budget: bool, rows: int, steps: int =
     }
 
 
+def _inside_the_kit_loss_checks(base_runs: list[dict], head_runs: list[dict]) -> None:
+    """The kit's step-1 floor and its ``loss_mean`` (scripts/benchmarks/reference/judging.py), ARMS arms a side."""
+    base_step1 = base_runs[0]["losses"][0]
+    for run in head_runs:
+        assert abs(run["losses"][0] - base_step1) <= STEP1_LOSS_FLOOR * abs(base_step1), (run["losses"][0], base_step1)
+    means = [statistics.fmean(run["losses"][1:]) for run in (*base_runs, *head_runs)]
+    base_mean, head_mean = statistics.fmean(means[:ARMS]), statistics.fmean(means[ARMS:])
+    deviation = math.sqrt((statistics.variance(means[:ARMS]) + statistics.variance(means[ARMS:])) / 2)
+    allowed = max(LOSS_MEAN_FLOOR * abs(base_mean), LOSS_MEAN_SE_K * deviation * math.sqrt(2 / ARMS))
+    assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+
+
 def _one_step_grads(model, initial, *, budget: bool) -> tuple[float, list[torch.Tensor]]:
     model.load_state_dict(initial)
     loss = _loss(_scorer(packs=False, budget=budget), model, _batch(0, 8, model.config.vocab_size))
@@ -191,19 +211,14 @@ def run(ctx) -> dict:
         "budget_grad_diff": diff,
     }
 
-    padded_a = _train(model, initial, packs=False, budget=False, rows=8)
-    padded_b = _train(model, initial, packs=False, budget=False, rows=8)
+    padded = [_train(model, initial, packs=False, budget=False, rows=8) for _ in range(ARMS)]
     budget_only = _train(model, initial, packs=False, budget=True, rows=8)
-    packed = _train(model, initial, packs=True, budget=True, rows=8)
+    packeds = [_train(model, initial, packs=True, budget=True, rows=8) for _ in range(ARMS)]
+    padded_a, packed = padded[0], packeds[0]
     budget = packed["budget"]
 
     def packed_losses_stay_inside_the_kit_tolerances() -> None:
-        base, head, other = padded_a["losses"], packed["losses"], padded_b["losses"]
-        assert abs(head[0] - base[0]) <= 0.01 * abs(base[0]), (head[0], base[0])
-        base_mean, head_mean = statistics.fmean(base[1:]), statistics.fmean(head[1:])
-        noise = abs(statistics.fmean(other[1:]) - base_mean)
-        allowed = max(0.005 * abs(base_mean), 4 * noise)
-        assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+        _inside_the_kit_loss_checks(padded, packeds)
 
     def the_budgets_peak_stays_inside_it() -> None:
         assert budget is not None
@@ -212,9 +227,10 @@ def run(ctx) -> dict:
     record_check(checks, "packed_losses_stay_inside_the_kit_tolerances", packed_losses_stay_inside_the_kit_tolerances)
     record_check(checks, "the_budgets_peak_stays_inside_it", the_budgets_peak_stays_inside_it)
 
-    padded_b1 = _train(model, initial, packs=False, budget=False, rows=1)
+    padded_b1s = [_train(model, initial, packs=False, budget=False, rows=1) for _ in range(ARMS)]
     budget_b1 = _train(model, initial, packs=False, budget=True, rows=1)
-    packed_b1 = _train(model, initial, packs=True, budget=True, rows=1)
+    packed_b1s = [_train(model, initial, packs=True, budget=True, rows=1) for _ in range(ARMS)]
+    padded_b1, packed_b1 = padded_b1s[0], packed_b1s[0]
     one_row = _batch(0, 1, model.config.vocab_size)
     model.load_state_dict(initial)
     with torch.no_grad():
@@ -231,12 +247,7 @@ def run(ctx) -> dict:
     def one_row_packed_losses_stay_inside_the_kit_tolerances() -> None:
         """The packed call reads the row's lengths instead of testing it for packing in every layer: flash's varlen
         kernel in place of its dense one, over the same tokens and positions."""
-        base, head, other = padded_b1["losses"], packed_b1["losses"], budget_b1["losses"]
-        assert abs(head[0] - base[0]) <= 0.01 * abs(base[0]), (head[0], base[0])
-        base_mean, head_mean = statistics.fmean(base[1:]), statistics.fmean(head[1:])
-        noise = abs(statistics.fmean(other[1:]) - base_mean)
-        allowed = max(0.005 * abs(base_mean), 4 * noise)
-        assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+        _inside_the_kit_loss_checks(padded_b1s, packed_b1s)
 
     record_check(
         checks,
@@ -247,20 +258,17 @@ def run(ctx) -> dict:
     # captured in the first step's scorer call.
     assert graphs.install_layer_graphs(model, model.config) == model.config.num_hidden_layers
     graphs.scope_layer_graphs(model)
-    graphed_b1 = _train(model, initial, packs=True, budget=True, rows=1, pads=True)
+    graphed_b1s = [_train(model, initial, packs=True, budget=True, rows=1, pads=True) for _ in range(ARMS)]
+    graphed_b1 = graphed_b1s[0]
     captured = graphs.captured_layers(model)
 
     def one_row_graphs_stay_inside_the_kit_tolerances() -> None:
-        base, head, other = padded_b1["losses"], graphed_b1["losses"], budget_b1["losses"]
-        assert abs(head[0] - base[0]) <= 0.01 * abs(base[0]), (head[0], base[0])
-        base_mean, head_mean = statistics.fmean(base[1:]), statistics.fmean(head[1:])
-        noise = abs(statistics.fmean(other[1:]) - base_mean)
-        allowed = max(0.005 * abs(base_mean), 4 * noise)
-        assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+        _inside_the_kit_loss_checks(padded_b1s, graphed_b1s)
 
     def one_row_graphs_capture_every_bucket_inside_65_gib() -> None:
         expected = model.config.num_hidden_layers * len(ONE_ROW_BUCKETS)
         assert captured == expected, (captured, expected, graphs.refusals(model))
+        # The first arm captures: its peak holds every bucket's graphs.
         assert graphed_b1["peak_gib"] <= 65.0, graphed_b1["peak_gib"]
 
     record_check(
@@ -273,19 +281,18 @@ def run(ctx) -> dict:
     metrics["batch_8"] = {
         name: {key: value for key, value in run.items() if key != "budget"}
         for name, run in (
-            ("padded_full_checkpointing", padded_a),
-            ("padded_full_checkpointing_again", padded_b),
+            *((f"padded_full_checkpointing_{arm}", run) for arm, run in enumerate(padded)),
             ("padded_budgeted", budget_only),
-            ("packed_budgeted", packed),
+            *((f"packed_budgeted_{arm}", run) for arm, run in enumerate(packeds)),
         )
     }
     metrics["batch_1"] = {
         name: {key: value for key, value in run.items() if key != "budget"}
         for name, run in (
-            ("padded_full_checkpointing", padded_b1),
+            *((f"padded_full_checkpointing_{arm}", run) for arm, run in enumerate(padded_b1s)),
             ("padded_budgeted", budget_b1),
-            ("packed_budgeted", packed_b1),
-            ("packed_bucketed_graphs", graphed_b1),
+            *((f"packed_budgeted_{arm}", run) for arm, run in enumerate(packed_b1s)),
+            *((f"packed_bucketed_graphs_{arm}", run) for arm, run in enumerate(graphed_b1s)),
         )
     }
     metrics["speedup"] = {
