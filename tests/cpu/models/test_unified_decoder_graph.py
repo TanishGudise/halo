@@ -133,6 +133,7 @@ def test_unified_graph_falls_back_when_layer_checkpointed(fake_capture):
 def test_multi_row_bucket_and_pad_to_bucket_for_batch_8():
     assert multi_row_bucket(2000) == MULTI_ROW_BUCKETS[0] == 2560
     assert multi_row_bucket(3983) == 4096
+    assert multi_row_bucket(4100) == 4352
     assert multi_row_bucket(5097) == 5120
     assert multi_row_bucket(7168) == 7680
     assert multi_row_bucket(8192) is None

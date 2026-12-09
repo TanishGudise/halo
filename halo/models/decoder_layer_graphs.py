@@ -48,8 +48,8 @@ CAPTURE_WARMUP_ITERS = 2
 # Geometries a layer may see before it runs eager for good: each captured one holds its own memory, and a geometry
 # that changes every call (a scalar argument counting something) would warm up forever without capturing.
 MAX_GEOMETRIES = 8
-# Unified decoder graphs share one memory pool across all buckets, so supporting one-row + multi-row buckets costs ~0 GiB.
-UNIFIED_MAX_GEOMETRIES = 16
+# Unified decoder graphs share one memory pool and one shared dW buffer across all buckets (~0 GiB per extra bucket).
+UNIFIED_MAX_GEOMETRIES = 24
 _STATE_ATTR = "_halo_layer_graphs"
 _UNIFIED_ATTR = "_halo_unified_decoder_graph"
 _SCALARS = (bool, int, float, str, type(None))
@@ -551,6 +551,12 @@ class _UnifiedDecoderState:
             inner.append(rotary)
         self.inner = tuple(inner)
         self.dropout = next((d for layer in self.layers if (d := _dropout(layer)) is not None), None)
+        self.params = tuple(p for layer in self.layers for p in layer.parameters()) + tuple(self.norm.parameters())
+        self.flash_no_mask = getattr(getattr(backbone, "config", None), "_attn_implementation", None) in (
+            "flash_attention_2",
+            "flash_attention_3",
+            "flash_attention_4",
+        )
         self.pool = None
         self.shared_dw: dict[int, torch.Tensor] | None = None
         self.shared_dw_pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...] = ()
@@ -637,9 +643,7 @@ class _UnifiedDecoderStack(nn.Module):
 
 
 def _unified_identity(state: _UnifiedDecoderState) -> tuple:
-    params = [p for layer in state.layers for p in layer.parameters()]
-    params.extend(state.norm.parameters())
-    return tuple((id(p), p.data_ptr()) for p in params)
+    return tuple(p.data_ptr() for p in state.params)
 
 
 def _unified_refusal(backbone: nn.Module, hidden_states: torch.Tensor, attention_mask, cache, use_cache) -> str | None:
@@ -717,12 +721,16 @@ def _unified_backbone_forward(
     if position_ids is None:
         position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
     reason = _unified_refusal(self, hidden_states, attention_mask, cache, use_cache)
-    causal_mask = create_causal_mask(
-        config=self.config,
-        inputs_embeds=hidden_states,
-        attention_mask=attention_mask,
-        cache=cache,
-        position_ids=position_ids,
+    causal_mask = (
+        None
+        if (state.flash_no_mask and attention_mask is None and cache is None)
+        else create_causal_mask(
+            config=self.config,
+            inputs_embeds=hidden_states,
+            attention_mask=attention_mask,
+            cache=cache,
+            position_ids=position_ids,
+        )
     )
     layer_kwargs = {
         "attention_mask": causal_mask,
