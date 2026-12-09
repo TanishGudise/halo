@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.inkling2.modeling_inkling2 import Inkling2Softcap
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
 
@@ -70,6 +71,9 @@ _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
 _GRAPH_POOL_GIB = 4.3
 _GRAPH_POOL_GIB_PER_1K_TOK = 6.0
+# Single shared pool for unified whole-model 48-call capture reuses all transient scratch across calls, saving ~24 GiB
+# at 4,096 tokens and unlocking CUDA graphs on 4096x1 with ~17 GiB real headroom on H200.
+_UNIFIED_GRAPH_POOL_GIB = 4.5
 # Eager warmup calls per (call_idx, geometry) before capturing a whole-layer CUDA graph so FlexAttention,
 # attention_residual, causal_conv1d, grouped_mm, and crossing_taps/BlockMask caches are all populated first.
 _GRAPH_WARMUP_CALLS = 2
@@ -238,6 +242,10 @@ def adaptive_gc_enabled() -> bool:
 
 def cuda_graphs_enabled() -> bool:
     return env_flag("HALO_INKLING2_CUDA_GRAPHS", True)
+
+
+def unified_graph_enabled() -> bool:
+    return env_flag("HALO_INKLING2_UNIFIED_GRAPH", True)
 
 
 def graph_max_tokens() -> int:
@@ -740,6 +748,16 @@ def _graph_vram_gib(
     return avail_gib, needed_gib
 
 
+def _unified_graph_vram_gib(
+    total_calls: int, n_tokens: int, total_mem_bytes: int, alloc_bytes: int, safety_gib: float
+) -> tuple[float, float]:
+    """``(available, needed)`` GiB for one unified whole-model CUDA graph sharing a single pool across all calls."""
+    total_gib = total_mem_bytes / float(1 << 30)
+    avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
+    needed_gib = total_calls * _ACTIVATION_GIB_PER_1K_TOK_PER_CALL * (n_tokens / 1024.0) + _UNIFIED_GRAPH_POOL_GIB
+    return avail_gib, needed_gib
+
+
 def _select_skip_gc_calls(
     is_full_flags: tuple[bool, ...],
     n_tokens: int,
@@ -911,6 +929,42 @@ class _GraphEntry:
     graphed: Any
     param_ptrs: tuple[int, ...]
     param_count: int
+    trainable_slots: tuple[tuple[nn.Module, str], ...] = ()
+    submodules: tuple[nn.Module, ...] = ()
+
+
+def _any_hook_on(submodules: tuple[nn.Module, ...]) -> bool:
+    for m in submodules:
+        if m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks:
+            return True
+    return False
+
+
+def _trainable_slots_unchanged(slots: tuple[tuple[nn.Module, str], ...], ptrs: tuple[int, ...]) -> bool:
+    for (mod, name), ptr in zip(slots, ptrs, strict=True):
+        param = mod._parameters.get(name)
+        if param is None or not param.requires_grad or param.data_ptr() != ptr:
+            return False
+    return True
+
+
+def _layer_param_signature(
+    layer: nn.Module, *, exclude_prefix: str | None = None
+) -> tuple[tuple[tuple[nn.Module, str], ...], tuple[int, ...], int]:
+    slots: list[tuple[nn.Module, str]] = []
+    ptrs: list[int] = []
+    total = 0
+    for mod_name, mod in layer.named_modules():
+        if exclude_prefix and (mod_name == exclude_prefix or mod_name.startswith(f"{exclude_prefix}.")):
+            continue
+        for p_name, p in mod._parameters.items():
+            if p is None:
+                continue
+            total += 1
+            if p.requires_grad:
+                slots.append((mod, p_name))
+                ptrs.append(p.data_ptr())
+    return tuple(slots), tuple(ptrs), total
 
 
 class _GraphedLayerAdapter(nn.Module):
@@ -989,6 +1043,17 @@ class _ModelGraphState:
         if cache_key in self.failed:
             return None
 
+        entry = self.entries.get(cache_key)
+        if entry is not None:
+            if (
+                not _any_hook_on(entry.submodules)
+                and not _layer_has_stateful_moe_tracking(layer)
+                and _trainable_slots_unchanged(entry.trainable_slots, entry.param_ptrs)
+                and sum(1 for _ in layer.parameters()) == entry.param_count
+            ):
+                return entry.graphed(*dynamic_tensors)
+            del self.entries[cache_key]
+
         if (hooked := _first_hooked_submodule(layer)) is not None:
             _log_graph_refusal_once(model_id, f"hooks:{hooked}", f"call_idx={call_idx}, layer={type(layer).__name__}")
             return None
@@ -1001,15 +1066,7 @@ class _ModelGraphState:
             )
             return None
 
-        trainable_ptrs = tuple(p.data_ptr() for p in layer.parameters() if p.requires_grad)
-        param_count = sum(1 for _ in layer.parameters())
-
-        entry = self.entries.get(cache_key)
-        if entry is not None:
-            if entry.param_ptrs == trainable_ptrs and entry.param_count == param_count:
-                return entry.graphed(*dynamic_tensors)
-            # Parameters were rebound/replaced; invalidate cleanly.
-            del self.entries[cache_key]
+        trainable_slots, trainable_ptrs, param_count = _layer_param_signature(layer)
 
         seen = self.warmups.get(cache_key, 0)
         if seen < _GRAPH_WARMUP_CALLS:
@@ -1054,6 +1111,8 @@ class _ModelGraphState:
             graphed=graphed,
             param_ptrs=trainable_ptrs,
             param_count=param_count,
+            trainable_slots=trainable_slots,
+            submodules=tuple(layer.modules()),
         )
         if model_id not in _graph_active_logged_models and is_global_main_process():
             _graph_active_logged_models.add(model_id)
@@ -1063,6 +1122,172 @@ class _ModelGraphState:
                 call_idx,
             )
         return graphed(*dynamic_tensors)
+
+
+class _UnifiedTextModelAdapter(nn.Module):
+    """Wraps all decoder calls + block_states cats + message_inputs + final norm of ``text_model`` into ONE
+    ``make_graphed_callables`` graph sharing a single memory pool across all calls."""
+
+    def __init__(
+        self,
+        text_model: nn.Module,
+        upstream_forward,
+        static_position_ids: torch.Tensor,
+        total_calls: int,
+        seq_len: int,
+    ) -> None:
+        super().__init__()
+        object.__setattr__(self, "_text_model", text_model)
+        object.__setattr__(self, "_upstream_forward", upstream_forward)
+        object.__setattr__(self, "_static_position_ids", static_position_ids)
+        object.__setattr__(self, "_total_calls", total_calls)
+        object.__setattr__(self, "_seq_len", seq_len)
+
+    def parameters(self, recurse: bool = True):
+        for name, p in self._text_model.named_parameters():
+            if not name.startswith("embed_tokens."):
+                yield p
+
+    def buffers(self, recurse: bool = True):
+        return iter(())
+
+    def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        inner_plan = _StepPlan(
+            model_id=id(self._text_model),
+            total_calls=self._total_calls,
+            skip_gc_calls=frozenset(range(self._total_calls)),
+            graph_eligible=False,
+            static_position_ids=self._static_position_ids,
+            graph_state=None,
+            seq_len=self._seq_len,
+        )
+        stack = getattr(_plan_state, "stack", None)
+        if stack is None:
+            stack = _plan_state.stack = []
+        stack.append(inner_plan)
+        try:
+            out = self._upstream_forward(
+                self._text_model,
+                input_ids=None,
+                attention_mask=None,
+                position_ids=self._static_position_ids,
+                cache=None,
+                inputs_embeds=inputs_embeds,
+                use_cache=False,
+            )
+        finally:
+            stack.pop()
+        return out.last_hidden_state
+
+
+@dataclass
+class _UnifiedModelGraphState:
+    """Single-pool whole-model CUDA graph cache for ``Inkling2[Loop]TextModel``."""
+
+    warmups: dict[tuple, int] = field(default_factory=dict)
+    entries: dict[tuple, _GraphEntry] = field(default_factory=dict)
+    failed: set[tuple] = field(default_factory=set)
+    pool: Any = None
+
+    @staticmethod
+    def _decoder_signature(text_model: nn.Module) -> tuple[tuple[tuple[nn.Module, str], ...], tuple[int, ...], int]:
+        return _layer_param_signature(text_model, exclude_prefix="embed_tokens")
+
+    def run_or_capture(
+        self,
+        *,
+        text_model: nn.Module,
+        upstream_forward,
+        inputs_embeds: torch.Tensor,
+        static_position_ids: torch.Tensor,
+        total_calls: int,
+        seq_len: int,
+    ) -> torch.Tensor | None:
+        ac_enabled = torch.is_autocast_enabled("cuda")
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        key = (
+            inputs_embeds.shape,
+            inputs_embeds.dtype,
+            inputs_embeds.requires_grad,
+            seq_len,
+            text_model.training,
+            ac_enabled,
+            ac_dtype,
+        )
+        if key in self.failed:
+            return None
+
+        entry = self.entries.get(key)
+        if entry is not None:
+            if (
+                not _any_hook_on(entry.submodules)
+                and not any(_layer_has_stateful_moe_tracking(layer) for layer in text_model.layers)
+                and _trainable_slots_unchanged(entry.trainable_slots, entry.param_ptrs)
+            ):
+                return entry.graphed(inputs_embeds)
+            del self.entries[key]
+
+        if _first_hooked_submodule(text_model) is not None or any(
+            _layer_has_stateful_moe_tracking(layer) for layer in text_model.layers
+        ):
+            return None
+
+        seen = self.warmups.get(key, 0)
+        if seen < _GRAPH_WARMUP_CALLS:
+            self.warmups[key] = seen + 1
+            return None
+
+        gc.collect()
+        if self.pool is None:
+            self.pool = torch.cuda.graph_pool_handle()
+        trainable_slots, param_ptrs, param_count = self._decoder_signature(text_model)
+        adapter = _UnifiedTextModelAdapter(text_model, upstream_forward, static_position_ids, total_calls, seq_len)
+        adapter.train(text_model.training)
+        sample = (inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad),)
+        try:
+            with torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype, cache_enabled=False):
+                graphed = torch.cuda.make_graphed_callables(
+                    adapter,
+                    sample,
+                    num_warmup_iters=_GRAPH_CAPTURE_WARMUP_ITERS,
+                    allow_unused_input=True,
+                    pool=self.pool,
+                )
+        except Exception as exc:  # noqa: BLE001 - fall back cleanly to per-layer / eager
+            self.failed.add(key)
+            logger.warning(
+                "[inkling2] unified %d-call CUDA graph capture failed at %s; falling back: %s",
+                total_calls,
+                tuple(inputs_embeds.shape),
+                exc,
+            )
+            return None
+
+        self.entries[key] = _GraphEntry(
+            graphed=graphed,
+            param_ptrs=param_ptrs,
+            param_count=param_count,
+            trainable_slots=trainable_slots,
+            submodules=tuple(text_model.modules()),
+        )
+        if is_global_main_process():
+            logger.info(
+                "[inkling2] unified %d-call shared-pool CUDA graph active at %s",
+                total_calls,
+                tuple(inputs_embeds.shape),
+            )
+        return graphed(inputs_embeds)
+
+
+_unified_graph_states: weakref.WeakKeyDictionary[nn.Module, _UnifiedModelGraphState] = weakref.WeakKeyDictionary()
+
+
+def _get_unified_graph_state(text_model: nn.Module) -> _UnifiedModelGraphState:
+    state = _unified_graph_states.get(text_model)
+    if state is None:
+        state = _UnifiedModelGraphState()
+        _unified_graph_states[text_model] = state
+    return state
 
 
 _model_graph_states: weakref.WeakKeyDictionary[nn.Module, _ModelGraphState] = weakref.WeakKeyDictionary()
@@ -1108,6 +1333,8 @@ class _StepPlan:
     keep_calls: frozenset[int] = frozenset()
     # Full-attention calls, which kept attention prices apart from the sliding-window ones.
     full_calls: frozenset[int] = frozenset()
+    unified_graph_eligible: bool = False
+    unified_graph_state: _UnifiedModelGraphState | None = None
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -1169,8 +1396,12 @@ def _build_step_plan(
         sac_calls, keep_calls = frozenset(), frozenset()
 
     avail_gib, graph_vram_needed = _graph_vram_gib(total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib)
+    u_avail_gib, u_graph_vram_needed = _unified_graph_vram_gib(
+        total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib
+    )
+    want_unified = unified_graph_enabled() and attention_mask is None and _extra_kwargs_graph_refusal(kwargs) is None
 
-    # Allow 1-GPU whole-layer graphs only when every call skips GC, VRAM comfortably fits private graph pools,
+    # Allow 1-GPU unified or whole-layer graphs only when every call skips GC, VRAM fits the pool,
     # no cache/extra outputs are requested, and position_ids is canonical single-document 0..S-1.
     graph_reason = "ok"
     if not cuda_graphs_enabled():
@@ -1179,8 +1410,6 @@ def _build_step_plan(
         graph_reason = f"partial_gc({len(skip_gc_calls)}/{total_calls})"
     elif n_tokens > graph_max_tokens():
         graph_reason = f"tokens>{graph_max_tokens()}"
-    elif avail_gib < graph_vram_needed:
-        graph_reason = f"vram({avail_gib:.1f}<{graph_vram_needed:.1f}GiB)"
     elif cache is not None or use_cache:
         graph_reason = "cache_active"
     elif isinstance(attention_mask, dict):
@@ -1196,10 +1425,16 @@ def _build_step_plan(
     elif not _position_ids_are_canonical(position_ids, seq_len, device):
         graph_reason = "non_canonical_position_ids"
 
+    unified_graph_eligible = graph_reason == "ok" and want_unified and u_avail_gib >= u_graph_vram_needed
+    per_layer_eligible = graph_reason == "ok" and avail_gib >= graph_vram_needed
+    if graph_reason == "ok" and not unified_graph_eligible and not per_layer_eligible:
+        graph_reason = f"vram({avail_gib:.1f}<{graph_vram_needed:.1f}GiB)"
+
     static_pos: torch.Tensor | None = None
     replacement_pos = position_ids
-    graph_eligible = graph_reason == "ok"
-    if graph_eligible:
+    # When unified whole-model graph is active, suppress per-layer graph capture so private per-layer pools never form.
+    graph_eligible = per_layer_eligible and not unified_graph_eligible
+    if unified_graph_eligible or graph_eligible:
         static_pos = _get_canonical_position_ids(device, seq_len)
         # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
         replacement_pos = static_pos
@@ -1210,14 +1445,14 @@ def _build_step_plan(
         len(sac_calls),
         len(keep_calls),
         total_calls,
-        graph_eligible,
-        graph_reason,
+        unified_graph_eligible or graph_eligible,
+        "unified" if unified_graph_eligible else graph_reason,
     )
     if log_key not in _adaptive_gc_logged_shapes and is_global_main_process():
         _adaptive_gc_logged_shapes.add(log_key)
         logger.info(
             "[inkling2] adaptive GC plan: tokens=%d (%dx%d), skip_gc=%d/%d, sac=%d, keep_attention=%d, "
-            "graph_eligible=%s (reason=%s, "
+            "graph_eligible=%s (mode=%s, "
             "alloc=%.1f GiB, total=%.1f GiB, safety=%.1f GiB)",
             n_tokens,
             batch_size,
@@ -1226,8 +1461,8 @@ def _build_step_plan(
             total_calls,
             len(sac_calls),
             len(keep_calls),
-            graph_eligible,
-            graph_reason,
+            unified_graph_eligible or graph_eligible,
+            "unified" if unified_graph_eligible else graph_reason,
             alloc_bytes / float(1 << 30),
             total_mem_bytes / float(1 << 30),
             safety_gib,
@@ -1244,6 +1479,8 @@ def _build_step_plan(
         sac_calls=sac_calls,
         keep_calls=keep_calls,
         full_calls=frozenset(i for i, is_full in enumerate(is_full_flags) if is_full),
+        unified_graph_eligible=unified_graph_eligible,
+        unified_graph_state=_get_unified_graph_state(text_model) if unified_graph_eligible else None,
     )
     return plan, replacement_pos
 
@@ -1284,6 +1521,26 @@ def wrap_text_model_forward(upstream):
                 use_cache=use_cache,
                 **kwargs,
             )
+
+        if (
+            plan.unified_graph_eligible
+            and plan.unified_graph_state is not None
+            and plan.static_position_ids is not None
+            and ((input_ids is None) ^ (inputs_embeds is None))
+        ):
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+                input_ids = None
+            unified_out = plan.unified_graph_state.run_or_capture(
+                text_model=self,
+                upstream_forward=upstream,
+                inputs_embeds=inputs_embeds,
+                static_position_ids=plan.static_position_ids,
+                total_calls=plan.total_calls,
+                seq_len=plan.seq_len,
+            )
+            if unified_out is not None:
+                return MoeModelOutputWithPast(last_hidden_state=unified_out, cache=None)
 
         stack = getattr(_plan_state, "stack", None)
         if stack is None:
