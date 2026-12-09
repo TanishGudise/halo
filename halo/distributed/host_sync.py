@@ -16,16 +16,17 @@ CACHED_TAIL_SYNC = env_flag("HALO_CACHED_TAIL_SYNC", True)
 _MIRRORS: dict[dist.ProcessGroup, dist.ProcessGroup] = {}
 
 
-def host_group(group: dist.ProcessGroup) -> dist.ProcessGroup:
+def host_group(group: dist.ProcessGroup | None) -> dist.ProcessGroup:
     """``group`` itself on gloo, else a gloo group over the same ranks. Made under local synchronization, so only
     ``group``'s ranks take part: every caller is a collective over ``group``, which its ranks reach in one order."""
-    if dist.get_backend(group) == dist.Backend.GLOO:
-        return group
-    mirror = _MIRRORS.get(group)
+    resolved = dist.group.WORLD if group is None else group
+    if dist.get_backend(resolved) == dist.Backend.GLOO:
+        return resolved
+    mirror = _MIRRORS.get(resolved)
     if mirror is None:
-        ranks = dist.get_process_group_ranks(group)
+        ranks = dist.get_process_group_ranks(resolved)
         mirror = dist.new_group(ranks=ranks, backend=dist.Backend.GLOO, use_local_synchronization=True)
-        _MIRRORS[group] = mirror
+        _MIRRORS[resolved] = mirror
     return mirror
 
 

@@ -101,8 +101,42 @@ def _reduce_scatter(x: torch.Tensor, group: dist.ProcessGroup, world: int) -> to
     return out
 
 
+class _AllGatherRouting(torch.autograd.Function):
+    """Pack ``topk_idx`` (int32) and ``topk_weights`` (fp32 bitcast to int32) into one ``[N, K, 2]`` int32
+    ``all_gather`` collective (saving 30 NCCL launches/step across 30 Gemma 4 layers) with exact ``_reduce_scatter``
+    backward on ``topk_weights``."""
+
+    @staticmethod
+    def forward(
+        ctx, topk_idx: torch.Tensor, topk_weights: torch.Tensor, group: dist.ProcessGroup
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.group = group
+        world = dist.get_world_size(group)
+        idx_i32 = topk_idx.to(torch.int32)
+        w_bits = topk_weights.contiguous().view(torch.int32)
+        packed = torch.stack((idx_i32, w_bits), dim=-1)
+        gathered = _all_gather(packed, group, world)
+        idx_all = gathered[..., 0].to(topk_idx.dtype)
+        w_all = gathered[..., 1].contiguous().view(torch.float32)
+        ctx.mark_non_differentiable(idx_all)
+        return idx_all, w_all
+
+    @staticmethod
+    def backward(ctx, grad_idx: torch.Tensor | None, grad_w: torch.Tensor):
+        return None, _reduce_scatter(grad_w, ctx.group, dist.get_world_size(ctx.group)), None
+
+
 def _gather_ids(ids: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
     return _all_gather(ids, group, dist.get_world_size(group))
+
+
+def _gather_routing(
+    topk_idx: torch.Tensor, topk_weights: torch.Tensor, group: dist.ProcessGroup
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather routing ids and gate weights in one packed collective when ``topk_weights`` is fp32 and ids fit int32."""
+    if topk_weights.dtype == torch.float32 and topk_idx.dtype in (torch.int32, torch.int64):
+        return _AllGatherRouting.apply(topk_idx, topk_weights, group)
+    return _gather_ids(topk_idx, group), _AllGatherRows.apply(topk_weights, group)
 
 
 def _check_equal_tokens(num_tokens: int, group: dist.ProcessGroup) -> None:
@@ -151,8 +185,7 @@ def sync_free_expert_exchange(
         )
     _check_equal_tokens(num_tokens, group)
     x_all = _AllGatherRows.apply(x, group)
-    idx_all = _gather_ids(topk_idx, group)
-    w_all = _AllGatherRows.apply(topk_weights, group)
+    idx_all, w_all = _gather_routing(topk_idx, topk_weights, group)
 
     # Native allow_nonlocal counting sort keeps E_PAD at experts_per_rank (64 vs 128 on Gemma 4), skips storing the
     # ~50% non-local sentinel tail, and zeroes non-local gate weight gradients in backward via F.pad(..., (0, 1)).

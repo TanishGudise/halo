@@ -9,6 +9,7 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 
+from halo.distributed.host_sync import CACHED_TAIL_SYNC, host_group
 from halo.runtime.collectives import collective_device
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -307,8 +308,15 @@ def _world_states(
 
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
-    counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
+    counter kept across steps, read where TRL's ``log`` would report one rank's. Pure host values reduce over the
+    gloo host mirror when ``HALO_CACHED_TAIL_SYNC=1`` so logging never stalls behind GPU kernels."""
+    home = _home_device(values)
+    if CACHED_TAIL_SYNC and (home is None or home.type == "cpu"):
+        local = _column(values, torch.device("cpu"))
+        if is_multi_rank_run():
+            dist.all_reduce(local, group=host_group(dist.group.WORLD))
+        return local.tolist()
+    local = _column(values, home or collective_device())
     if is_multi_rank_run():
         local = local.to(collective_device())
         dist.all_reduce(local)
