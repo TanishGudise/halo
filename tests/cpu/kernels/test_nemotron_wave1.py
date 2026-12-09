@@ -52,6 +52,7 @@ from halo.models.families.nemotron_h_sac import (
     nemotron_sac_enabled,
     plan_nemotron_gc_tiers,
 )
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.optimizers.adamw_bf16 import _MULTI_TENSOR_LAUNCH_CAPABILITIES
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.parallelism import single_process_ep_config
@@ -1420,6 +1421,62 @@ def test_strict_ieee_bmm_enforces_highest_precision_when_cuda_tf32_enabled(monke
     finally:
         torch.set_float32_matmul_precision(prev_prec)
         torch.backends.cuda.matmul.allow_tf32 = prev_allow
+
+
+def test_adaptive_gc_engages_when_gc_only_on_layers(monkeypatch):
+    """Transformers 5.x sets gradient_checkpointing=True on GradientCheckpointingLayer blocks, not on
+    NemotronHModel itself; adaptive GC must inspect per-layer flags, uncheckpoint layers inside forward,
+    and restore them on exit."""
+    apply_nemotron_h_patches()
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    model = NemotronHForCausalLM(cfg).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    backbone = model.model
+    # Confirm the exact transformers 5.x condition that previously bypassed adaptive GC:
+    assert not getattr(backbone, "gradient_checkpointing", False)
+    assert all(getattr(layer, "gradient_checkpointing", False) for layer in backbone.layers)
+
+    observed_gc_inside_forward: list[bool] = []
+    orig_layer_forwards = []
+    for layer in backbone.layers:
+        orig_fwd = layer.forward
+        orig_layer_forwards.append((layer, orig_fwd))
+
+        def _spy(self_layer, *args, _orig=orig_fwd, **kwargs):
+            observed_gc_inside_forward.append(bool(getattr(self_layer, "gradient_checkpointing", False)))
+            return _orig(*args, **kwargs)
+
+        layer.forward = _spy.__get__(layer, type(layer))
+
+    class _FakeCudaIds(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    monkeypatch.setenv(NEMOTRON_TRITON_SSD_ENV, "0")
+    monkeypatch.setenv(NEMOTRON_FUSED_OPS_ENV, "0")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(total_memory=int(141.0 * (1024**3))),
+    )
+    ids = torch.randint(0, cfg.vocab_size, (1, 16), dtype=torch.long).as_subclass(_FakeCudaIds)
+    try:
+        with nemotron_gc_token_scope(4096):
+            out = backbone(input_ids=ids, use_cache=False)
+        assert out.last_hidden_state.shape == (1, 16, cfg.hidden_size)
+    finally:
+        for layer, orig_fwd in orig_layer_forwards:
+            layer.forward = orig_fwd
+
+    assert len(observed_gc_inside_forward) == len(backbone.layers)
+    assert not any(observed_gc_inside_forward), (
+        f"Expected all {len(backbone.layers)} layers uncheckpointed at 4096 tok on 141 GiB H200, "
+        f"got flags={observed_gc_inside_forward}"
+    )
+    # Cleanly restored on exit.
+    assert all(getattr(layer, "gradient_checkpointing", False) for layer in backbone.layers)
 
 
 if __name__ == "__main__":

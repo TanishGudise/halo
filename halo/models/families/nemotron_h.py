@@ -379,19 +379,22 @@ def _patch_nemotron_adaptive_gc() -> None:
     if getattr(model_cls.forward, "_halo_adaptive_gc", False):
         return
     original_forward = model_cls.forward
-    logged_plans: set[tuple[int, int, int, int]] = set()
+    logged_plans: set[tuple[int, int, int]] = set()
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
         inputs_embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
         ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+        gc_active = getattr(self, "gradient_checkpointing", False) or any(
+            getattr(layer, "gradient_checkpointing", False) for layer in self.layers
+        )
         if (
             ref_tensor is None
             or not ref_tensor.is_cuda
             or not self.training
             or not torch.is_grad_enabled()
-            or not getattr(self, "gradient_checkpointing", False)
+            or not gc_active
             or not nemotron_adaptive_gc_enabled()
         ):
             return original_forward(self, *args, **kwargs)
@@ -399,7 +402,11 @@ def _patch_nemotron_adaptive_gc() -> None:
         raw_tokens = int(ref_tensor.shape[0] * ref_tensor.shape[1])
         plan_tokens = current_nemotron_gc_plan_tokens(raw_tokens)
         total_mem_gib = torch.cuda.get_device_properties(ref_tensor.device).total_memory / (1024**3)
-        block_types = tuple(getattr(self.config, "layers_block_type", ("moe",) * len(self.layers)))
+        block_types = tuple(
+            getattr(self.config, "layers_block_type", None)
+            or getattr(self.config, "layer_types", None)
+            or ("moe",) * len(self.layers)
+        )
         extra_static_gib = (
             NEMOTRON_REPLICATED_DDP_EXTRA_STATIC_GIB if model_uses_replicated_non_expert_ddp(self) else 0.0
         )
@@ -418,7 +425,7 @@ def _patch_nemotron_adaptive_gc() -> None:
             static_gib=48.0 + extra_static_gib,
         )
 
-        plan_key = (plan_tokens, len(unckpt), len(sac), len(full))
+        plan_key = (len(unckpt), len(sac), len(full))
         if plan_key not in logged_plans and is_global_main_process():
             logged_plans.add(plan_key)
             logger.info(
