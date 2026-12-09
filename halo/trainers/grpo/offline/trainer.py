@@ -58,10 +58,12 @@ from halo.models.budgeted_checkpointing import (
     build_checkpoint_budget,
 )
 from halo.models.decoder_layer_graphs import (
+    HIGH_VRAM_BYTES,
     WARMUP_CALLS,
     bound_layers,
     capture_without_collecting,
     graph_scope,
+    install_unified_decoder_graph,
     scope_layer_graphs,
 )
 from halo.models.introspection.config_access import text_config
@@ -83,9 +85,13 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_token_objective,
 )
 from halo.trainers.grpo.offline.completion_packing import (
+    MULTI_ROW_BUCKETS,
+    MULTI_ROW_MAX_ROWS,
     ONE_ROW_BUCKETS,
     VARLEN_ATTN_IMPLEMENTATIONS,
     PackedCompletionRows,
+    multi_row_bucket,
+    multi_row_graphs_enabled,
     offline_grpo_packing_enabled,
     one_row_bucket,
     pack_completion_rows,
@@ -318,10 +324,14 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._packs_completion_rows = self._completion_packing_applies()
         self._checkpoint_budget: CheckpointBudget | None | bool = False
-        # Scoring forwards vary in length but for a row of one padded to a bucket: only that call captures.
-        scope_layer_graphs(self.accelerator.unwrap_model(self.model))
+        # Scoring forwards vary in length except for padded buckets: only scoped calls capture and replay.
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        scope_layer_graphs(unwrapped)
+        install_unified_decoder_graph(unwrapped, getattr(unwrapped, "config", None))
         self._pads_one_row = self._one_row_graphs_apply()
         self._one_row_buckets_captured = False
+        self._pads_multi_row = self._multi_row_graphs_apply()
+        self._multi_row_buckets_captured: set[int] = set()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
@@ -480,13 +490,24 @@ class OfflineGRPOTrainer(
     def _packed_completion_logps(self, model, packed, rows: int, logits_to_keep: int):
         """The full-logits scorer over the batch packed into one row (``completion_packing``): the same model call and
         TRL kernel, with no padding position forwarded and only the completion-predicting positions through the head.
-        A training row of one pads to its bucket and replays the decoder layers' CUDA graphs."""
+        A training batch of one row (or <= 8 rows on >= 120 GiB GPUs) pads to its bucket and replays CUDA graphs."""
         scope = contextlib.nullcontext()
-        bucket = one_row_bucket(packed.tokens) if rows == 1 and self._pads_one_row else None
-        if bucket is not None and model.training and torch.is_grad_enabled():
-            if not self._one_row_buckets_captured:
-                self._capture_one_row_buckets(model)
-            packed, scope = pad_to_bucket(packed, bucket), graph_scope()
+        bucket = None
+        if rows == 1 and self._pads_one_row:
+            bucket = one_row_bucket(packed.tokens)
+            if bucket is not None and model.training and torch.is_grad_enabled():
+                if not self._one_row_buckets_captured:
+                    self._capture_one_row_buckets(model)
+                packed, scope = pad_to_bucket(packed, bucket), graph_scope()
+        elif 1 < rows <= MULTI_ROW_MAX_ROWS and getattr(self, "_pads_multi_row", False):
+            bucket = multi_row_bucket(packed.tokens)
+            if bucket is not None and model.training and torch.is_grad_enabled():
+                captured_rows = getattr(self, "_multi_row_buckets_captured", None)
+                if captured_rows is None:
+                    captured_rows = self._multi_row_buckets_captured = set()
+                if rows not in captured_rows:
+                    self._capture_multi_row_buckets(model, rows)
+                packed, scope = pad_to_bucket(packed, bucket), graph_scope()
         with scope:
             logits = self._packed_forward(model, packed)
         logps = selective_log_softmax(logits, packed.targets)[0]
@@ -528,6 +549,40 @@ class OfflineGRPOTrainer(
                 for _ in range(WARMUP_CALLS + 1):
                     self._packed_forward(model, row)
         logger.info("Offline GRPO captured a row of one's decoder layers at %s tokens", ONE_ROW_BUCKETS)
+
+    def _capture_multi_row_buckets(self, model, rows: int) -> None:
+        """Capture multi-row buckets largest-first into the unified decoder graph's single shared pool."""
+        self._multi_row_buckets_captured.add(rows)
+        device = next(model.parameters()).device
+        for bucket in sorted(MULTI_ROW_BUCKETS, reverse=True):
+            per_row = max(2, (bucket // 2) // rows)
+            length = per_row * rows
+            cu_seq_lens = torch.arange(0, rows + 1, dtype=torch.int32, device=device) * per_row
+            row = PackedCompletionRows(
+                input_ids=torch.zeros(1, length, dtype=torch.long, device=device),
+                position_ids=torch.arange(per_row, device=device).repeat(rows).unsqueeze(0),
+                varlen={"cu_seq_lens_q": cu_seq_lens, "cu_seq_lens_k": cu_seq_lens},
+                scored_index=torch.arange(length - 1, length, device=device),
+                targets=torch.zeros(1, 1, dtype=torch.long, device=device),
+                window_index=torch.zeros(1, dtype=torch.long, device=device),
+                tokens=length,
+                scored=1,
+            )
+            row = pad_to_bucket(row, bucket)
+            gc.collect()
+            with graph_scope(), capture_without_collecting():
+                for _ in range(WARMUP_CALLS + 1):
+                    self._packed_forward(model, row)
+        logger.info("Offline GRPO captured %d-row unified decoder graphs at %s tokens", rows, MULTI_ROW_BUCKETS)
+
+    def _multi_row_graphs_apply(self) -> bool:
+        """Multi-row packed bucket graphs run on >= 120 GiB GPUs (H200/B200/B300) when one-row graphs apply."""
+        if not (self._pads_one_row and multi_row_graphs_enabled()):
+            return False
+        device = next(self.accelerator.unwrap_model(self.model).parameters()).device
+        if device.type != "cuda":
+            return False
+        return torch.cuda.get_device_properties(device).total_memory >= HIGH_VRAM_BYTES
 
     def _one_row_graphs_apply(self) -> bool:
         """A row of one pads to a bucket only where its decoder layers replay from CUDA graphs: packed scoring on

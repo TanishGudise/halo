@@ -106,11 +106,24 @@ def pack_completion_rows(
 # (``halo/models/decoder_layer_graphs.py``): a row at the offline GRPO reference row's caps (a 512-token prompt and
 # its data's 1,083-token longest completion) fits under the last.
 ONE_ROW_BUCKETS = (512, 768, 1024, 1280, 1600)
+# Packed multi-row buckets (2 <= rows <= 8) on >= 120 GiB GPUs (H200/B200/B300), sharing one unified decoder pool.
+MULTI_ROW_BUCKETS = (2560, 3584, 4608, 5632, 6656, 8192)
+MULTI_ROW_MAX_ROWS = 8
+MULTI_ROW_GRAPHS_ENV = "HALO_MULTI_ROW_GRAPHS"
+
+
+def multi_row_graphs_enabled() -> bool:
+    return env_flag(MULTI_ROW_GRAPHS_ENV, True)
 
 
 def one_row_bucket(tokens: int) -> int | None:
     """The shortest bucket longer than ``tokens``: the padding is a segment of its own, of at least one token."""
     return next((bucket for bucket in ONE_ROW_BUCKETS if bucket > tokens), None)
+
+
+def multi_row_bucket(tokens: int) -> int | None:
+    """The shortest multi-row bucket strictly longer than ``tokens``, so the tail padding is a non-empty segment."""
+    return next((bucket for bucket in MULTI_ROW_BUCKETS if bucket > tokens), None)
 
 
 def pad_to_bucket(packed: PackedCompletionRows, bucket: int) -> PackedCompletionRows:

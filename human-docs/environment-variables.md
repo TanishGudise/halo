@@ -90,6 +90,8 @@ the default.
   - `HALO_OFFLINE_GRPO_PACKING=0`: offline GRPO's packed scoring of a multi-row batch.
   - `HALO_QWEN3_FUSED_PROJECTIONS=0`: fused `qkv_proj` and `gate_up_proj` projections on single-GPU dense Qwen3.
   - `HALO_QWEN3_FUSED_QK_NORM_ROPE=0`: fused QK-RMSNorm + RoPE kernel on dense Qwen3.
+  - `HALO_UNIFIED_DECODER_GRAPH=0`: unified whole-decoder CUDA graph on dense Qwen3 (reverts to per-layer graphs).
+  - `HALO_MULTI_ROW_GRAPHS=0`: multi-row packed CUDA graph bucketing (2–8 rows) on offline GRPO.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back

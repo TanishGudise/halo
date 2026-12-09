@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.env import env_flag
 from halo.runtime.ranks import get_global_world_size
@@ -22,10 +23,16 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 LAYER_GRAPHS_ENV = "HALO_LAYER_GRAPHS"
+UNIFIED_DECODER_GRAPH_ENV = "HALO_UNIFIED_DECODER_GRAPH"
 # model_type -> the decoder layer classes captured whole. Each takes ``(hidden_states, **kwargs)`` and returns a tensor.
 GRAPHED_LAYERS: dict[str, tuple[str, ...]] = {"qwen3": ("Qwen3DecoderLayer",)}
+# model_type -> the inner decoder backbone class whose layers + final norm can capture in one unified graph.
+UNIFIED_BACKBONES: dict[str, str] = {"qwen3": "Qwen3Model"}
 # Tokens per call above which a step is no longer launch-bound enough to repay a graph's memory.
 MAX_TOKENS = 4096
+# Multi-row packed batches on >= 120 GiB GPUs (H200/B200/B300) fit 36 layers in one shared pool up to 8,192 tokens.
+HIGH_VRAM_MAX_TOKENS = 8192
+HIGH_VRAM_BYTES = 120 * 2**30
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2
@@ -34,7 +41,10 @@ CAPTURE_WARMUP_ITERS = 2
 # Geometries a layer may see before it runs eager for good: each captured one holds its own memory, and a geometry
 # that changes every call (a scalar argument counting something) would warm up forever without capturing.
 MAX_GEOMETRIES = 8
+# Unified decoder graphs share one memory pool across all buckets, so supporting one-row + multi-row buckets costs ~0 GiB.
+UNIFIED_MAX_GEOMETRIES = 16
 _STATE_ATTR = "_halo_layer_graphs"
+_UNIFIED_ATTR = "_halo_unified_decoder_graph"
 _SCALARS = (bool, int, float, str, type(None))
 # Keyword arguments a replay would ignore: a cache the layer writes, or a request to build one.
 _CACHE_KWARGS = ("cache", "past_key_values", "past_key_value")
@@ -49,6 +59,20 @@ _COLLECTS: contextvars.ContextVar[bool] = contextvars.ContextVar("halo_layer_gra
 
 def layer_graphs_enabled() -> bool:
     return env_flag(LAYER_GRAPHS_ENV, True)
+
+
+def unified_decoder_graph_enabled() -> bool:
+    return layer_graphs_enabled() and env_flag(UNIFIED_DECODER_GRAPH_ENV, True)
+
+
+def _max_unified_tokens(device: torch.device) -> int:
+    if (
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(device).total_memory >= HIGH_VRAM_BYTES
+    ):
+        return HIGH_VRAM_MAX_TOKENS
+    return MAX_TOKENS
 
 
 def _log_once(key: str, message: str) -> None:
@@ -346,25 +370,289 @@ def bound_layers(model: nn.Module) -> int:
 
 
 def captured_layers(model: nn.Module) -> int:
-    """How many layer graphs the model holds."""
-    return sum(
+    """How many layer graphs the model holds (counting unified whole-decoder captures × layer count)."""
+    per_layer = sum(
         len(module.__dict__[_STATE_ATTR].graphed) for module in model.modules() if _STATE_ATTR in module.__dict__
     )
+    unified = sum(
+        len(module.__dict__[_UNIFIED_ATTR].graphed) * len(module.__dict__[_UNIFIED_ATTR].layers)
+        for module in model.modules()
+        if _UNIFIED_ATTR in module.__dict__
+    )
+    return per_layer + unified
 
 
 def call_refusals(model: nn.Module) -> list[str]:
     """Why each bound layer's last call ran eager, where that call had its own reason."""
-    return [
+    out = [
         module.__dict__[_STATE_ATTR].last_refusal
         for module in model.modules()
         if _STATE_ATTR in module.__dict__ and module.__dict__[_STATE_ATTR].last_refusal is not None
     ]
+    out.extend(
+        module.__dict__[_UNIFIED_ATTR].last_refusal
+        for module in model.modules()
+        if _UNIFIED_ATTR in module.__dict__ and module.__dict__[_UNIFIED_ATTR].last_refusal is not None
+    )
+    return out
 
 
 def refusals(model: nn.Module) -> list[str]:
     """Each bound layer's standing refusal, for a test or a log."""
-    return [
+    out = [
         module.__dict__[_STATE_ATTR].refused
         for module in model.modules()
         if _STATE_ATTR in module.__dict__ and module.__dict__[_STATE_ATTR].refused is not None
     ]
+    out.extend(
+        module.__dict__[_UNIFIED_ATTR].refused
+        for module in model.modules()
+        if _UNIFIED_ATTR in module.__dict__ and module.__dict__[_UNIFIED_ATTR].refused is not None
+    )
+    return out
+
+
+class _UnifiedDecoderState:
+    """Whole-decoder-stack CUDA graph state shared across all layers + final norm of one backbone."""
+
+    def __init__(self, backbone: nn.Module) -> None:
+        self.layers = tuple(backbone.layers)
+        self.norm = backbone.norm
+        self.calls: dict[tuple, int] = {}
+        self.graphed: dict[tuple, tuple[Callable, tuple]] = {}
+        self.refused: str | None = None
+        self.last_refusal: str | None = None
+        self.inner = tuple(m for layer in self.layers for name, m in layer.named_modules() if name) + (self.norm,)
+        self.dropout = next((d for layer in self.layers if (d := _dropout(layer)) is not None), None)
+        self.pool = None
+
+
+class _UnifiedDecoderStack(nn.Module):
+    """All decoder layers (invoking each layer class's eager forward directly) plus final norm over flat tensors."""
+
+    def __init__(self, backbone: nn.Module, spec: tuple):
+        super().__init__()
+        object.__setattr__(self, "_backbone", backbone)
+        object.__setattr__(self, "_layers", tuple(backbone.layers))
+        object.__setattr__(self, "_norm", backbone.norm)
+        object.__setattr__(self, "_spec", spec)
+
+    def parameters(self, recurse: bool = True):
+        for layer in self._layers:
+            yield from layer.parameters()
+        yield from self._norm.parameters()
+
+    def buffers(self, recurse: bool = True):
+        return iter(())
+
+    def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
+        kw = _unflatten(self._spec, tensors)
+        for layer in self._layers:
+            hidden_states = type(layer).forward(layer, hidden_states, **kw)
+        return self._norm(hidden_states)
+
+
+def _unified_identity(state: _UnifiedDecoderState) -> tuple:
+    params = [p for layer in state.layers for p in layer.parameters()]
+    params.extend(state.norm.parameters())
+    return tuple((id(p), p.data_ptr()) for p in params)
+
+
+def _unified_refusal(backbone: nn.Module, hidden_states: torch.Tensor, attention_mask, cache, use_cache) -> str | None:
+    if not unified_decoder_graph_enabled():
+        return "disabled"
+    if not _IN_SCOPE.get():
+        return "outside its graph scope"
+    if not _cuda_training_call(backbone, hidden_states):
+        return "not a CUDA training call"
+    max_toks = _max_unified_tokens(hidden_states.device)
+    if hidden_states.shape[:-1].numel() > max_toks:
+        return f"more than {max_toks} tokens"
+    if not _one_process(backbone):
+        return "more than one process"
+    if torch.compiler.is_compiling():
+        return "torch.compile tracing"
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return "already capturing"
+    if attention_mask is not None or cache is not None or use_cache:
+        return "mask or cache"
+    if getattr(backbone, "has_sliding_layers", False):
+        return "sliding attention layers"
+    state = backbone.__dict__[_UNIFIED_ATTR]
+    if any(getattr(layer, "gradient_checkpointing", False) for layer in state.layers):
+        return "gradient checkpointing"
+    if state.dropout is not None:
+        return state.dropout
+    if _global_hooks() or any(_has_hooks(m) for m in state.inner) or any(_has_hooks(layer) for layer in state.layers):
+        return "a module hook inside the decoder stack"
+    return None
+
+
+def _unified_backbone_forward(
+    self: nn.Module,
+    input_ids=None,
+    attention_mask=None,
+    position_ids=None,
+    cache=None,
+    inputs_embeds=None,
+    use_cache=None,
+    **kwargs,
+):
+    """Run ``embed_tokens`` + ``rotary_emb`` eagerly, then replay all decoder layers + ``norm`` in ONE graph."""
+    eager = type(self).forward
+    state: _UnifiedDecoderState = self.__dict__[_UNIFIED_ATTR]
+    if (
+        state.refused is not None
+        or not _IN_SCOPE.get()
+        or attention_mask is not None
+        or cache is not None
+        or use_cache
+    ):
+        return eager(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+    if (input_ids is None) ^ (inputs_embeds is not None):
+        return eager(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+    hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+    if position_ids is None:
+        position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
+    reason = _unified_refusal(self, hidden_states, attention_mask, cache, use_cache)
+    position_embeddings = self.rotary_emb(hidden_states, position_ids)
+    layer_kwargs = {
+        "attention_mask": None,
+        "position_embeddings": position_embeddings,
+        "position_ids": position_ids,
+        "cache": None,
+        "use_cache": False,
+        **kwargs,
+    }
+    flat = None if reason is not None else _flatten(layer_kwargs)
+    if flat is None:
+        reason = reason or f"keyword arguments a graph cannot take ({sorted(layer_kwargs)})"
+        state.last_refusal = reason
+        _log_once(f"unified_refusal:{reason}", f"Unified decoder graph: runs eager for {reason}")
+        return eager(
+            self,
+            input_ids=None,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=hidden_states,
+            use_cache=use_cache,
+            **kwargs,
+        )
+    state.last_refusal = None
+    spec, kw_tensors = flat
+    inputs = (hidden_states, *kw_tensors)
+    key = _key(spec, inputs)
+
+    if key in state.graphed:
+        graphed, captured_id = state.graphed[key]
+        if _unified_identity(state) != captured_id:
+            state.refused = "parameters moved since capture"
+            state.graphed.clear()
+            _log_once("unified_moved", f"Unified decoder graph: {state.refused}; running eager")
+            return eager(
+                self,
+                input_ids=None,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=hidden_states,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        return BaseModelOutputWithPast(last_hidden_state=graphed(*inputs), cache=None)
+
+    if key not in state.calls and len(state.calls) >= UNIFIED_MAX_GEOMETRIES:
+        state.refused = f"more than {UNIFIED_MAX_GEOMETRIES} input geometries"
+        state.graphed.clear()
+        _log_once("unified_geom", f"Unified decoder graph: {state.refused}; running eager")
+        return eager(
+            self,
+            input_ids=None,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=hidden_states,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    calls = state.calls.get(key, 0) + 1
+    state.calls[key] = calls
+    stack = _UnifiedDecoderStack(self, spec)
+    if calls <= WARMUP_CALLS:
+        return BaseModelOutputWithPast(last_hidden_state=stack(*inputs), cache=None)
+
+    if _COLLECTS.get():
+        gc.collect()
+    if state.pool is None:
+        state.pool = torch.cuda.graph_pool_handle()
+    caught: list[warnings.WarningMessage] = []
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with _autocast_cache_off():
+                graphed = torch.cuda.make_graphed_callables(
+                    stack,
+                    tuple(_sample(t) for t in inputs),
+                    num_warmup_iters=CAPTURE_WARMUP_ITERS,
+                    allow_unused_input=True,
+                    pool=state.pool,
+                )
+    except Exception as error:  # noqa: BLE001 - any capture failure falls back cleanly
+        state.refused = f"capture failed: {type(error).__name__}: {error}"
+        _log_once("unified_capture_err", f"Unified decoder graph: {state.refused}; falling back to per-layer/eager")
+        return eager(
+            self,
+            input_ids=None,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=hidden_states,
+            use_cache=use_cache,
+            **kwargs,
+        )
+    for warning in caught:
+        warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
+    state.graphed[key] = (graphed, _unified_identity(state))
+    _log_once(
+        f"unified_captured:{key}",
+        f"Unified decoder graph: captured {len(state.layers)} layers + norm in 1 graph at {tuple(hidden_states.shape)}",
+    )
+    return BaseModelOutputWithPast(last_hidden_state=graphed(*inputs), cache=None)
+
+
+def install_unified_decoder_graph(model: nn.Module, model_config) -> bool:
+    """Bind whole-decoder-stack CUDA graph capture on ``model.model`` for supported dense families; returns True if bound."""
+    backbone_name = UNIFIED_BACKBONES.get(getattr(model_config, "model_type", None))
+    if not backbone_name or not unified_decoder_graph_enabled():
+        return False
+    for module in model.modules():
+        if (
+            type(module).__name__ == backbone_name
+            and hasattr(module, "layers")
+            and hasattr(module, "norm")
+            and _UNIFIED_ATTR not in module.__dict__
+        ):
+            object.__setattr__(module, _UNIFIED_ATTR, _UnifiedDecoderState(module))
+            module.forward = types.MethodType(_unified_backbone_forward, module)
+            return True
+    return False
