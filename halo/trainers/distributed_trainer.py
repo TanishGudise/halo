@@ -328,6 +328,7 @@ class DistributedTrainerMixin(
         self._ep_config = None
         self._device_mesh = None
         self._fsdp_wrapped = False
+        self._replicated_ddp = None
         self._param_id_caches = {}
         self._window_modules = []
         self._window_end_armed = True
@@ -821,6 +822,7 @@ class DistributedTrainerMixin(
             )
             raise
         self._finish_fsdp2_backward(model)
+        self._finish_replicated_ddp_backward()
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss

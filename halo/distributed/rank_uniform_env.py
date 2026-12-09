@@ -30,6 +30,12 @@ from halo.distributed.fsdp import (
     zero2_layers_per_unit,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
+from halo.distributed.replicated_ddp import (
+    REPLICATED_DDP_ENV,
+    REPLICATED_DDP_LAYERS_PER_BUCKET_ENV,
+    replicated_ddp_enabled,
+    replicated_ddp_layers_per_bucket,
+)
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels.gemma4_fused_ops import (
     GEMMA4_FAST_FLCE_ENV,
@@ -109,6 +115,8 @@ def rank_uniform_settings() -> dict[str, object]:
         # Ranks grouping layers differently run different all-gathers and reduce-scatters, which hang.
         LAYERS_PER_UNIT_ENV: zero2_layers_per_unit(),
         FSDP_BACKWARD_PREFETCH_ENV: fsdp_backward_prefetch_enabled(),
+        REPLICATED_DDP_ENV: replicated_ddp_enabled(),
+        REPLICATED_DDP_LAYERS_PER_BUCKET_ENV: replicated_ddp_layers_per_bucket(),
         # One rank on the static exchange and its peer on DeepEP enter different collectives and hang.
         EP2_SYNC_FREE_ENV: ep2_sync_free_enabled(),
         EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
