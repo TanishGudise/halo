@@ -87,7 +87,7 @@ Every standard training script inherits these from `CommonScriptArguments`; `con
 
 | `optim` | Optimizer | Notes |
 |---|---|---|
-| `adamw_torch_fused` (HF default) / `adamw_torch` | AdamW, or **AdamWBF16** when auto-enabled | With `bf16: true` this resolves to [AdamWBF16](../optimization/bf16-optimizer.md) (6 B/param, stochastic rounding) everywhere except an accelerate-managed DDP launch, which is outside the validated SR matrix — set `bf16_optimizer: true` to opt in there. Mixed dtypes are handled internally: bf16 params take the SR kernel, fp32 params (`fp32_router`, `fp32_experts`, `fp32_non_ep_params`) take standard in-place AdamW. |
+| `adamw_torch_fused` (HF default) / `adamw_torch` | AdamW, or **AdamWBF16** when auto-enabled | With `bf16: true` this resolves to [AdamWBF16](../optimization/bf16-optimizer.md) (6 B/param, stochastic rounding) everywhere except an accelerate-managed DDP launch, which is outside the validated SR matrix — set `bf16_optimizer: true` to opt in there. Mixed dtypes are handled internally: bf16 params take the SR kernel, fp32 params (`fp32_router`, `fp32_experts`, `fp32_non_ep_params`) take standard AdamW, fused on CUDA into a multi-tensor kernel that writes the eager step's bits ([master-weight options](../optimization/bf16-optimizer.md#master-weight-and-grad-reduce-options)). |
 | `muon` | [Muon](../optimization/muon-optimizer.md) | Newton-Schulz orthogonalization on 2-D params; embeddings and the LM head are excluded. |
 | `flash_adamw` | [FlashAdamW](../optimization/flash-adamw.md) | Quantized optimizer states, ~5 B/param. |
 

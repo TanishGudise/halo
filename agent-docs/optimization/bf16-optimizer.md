@@ -95,7 +95,7 @@ To build it directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(
 
 ## Master-weight and grad-reduce options
 
-AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard in-place AdamW (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
+AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard AdamW (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`. On CUDA the fp32 update is fused too: one multi-tensor launch per up to 256 parameters on sm_100/103 (one per parameter elsewhere) reads the param, grad and both moments once and writes three, 28 B a parameter against about 92 B for the ten eager in-place ops. It rounds as those ops do on CUDA (an FMA for `add_`'s alpha, `addcmul_` and `addcdiv_`, IEEE square root and division, the host divisor `bc2_sqrt` applied as ATen applies it, through its fp32 reciprocal) and compiles with FP contraction off, so it writes the eager step's bits; [test_adamw_fp32_fused.py](../../tests/gpu/optimizers/test_adamw_fp32_fused.py) holds it to them. A flagged step writes nothing. Params that are not contiguous fp32 with an fp32 grad, `use_triton=False` and CPU keep the eager step.
 
 `fp32_non_ep_params: true` moves the non-expert parameters to fp32 storage (12 B/param) for exact updates, while experts stay bf16 with SR. Use it for headroom on a large-vocabulary `lm_head` and embeddings. On a MoE at `ep_size: 1` it needs `fsdp_shard_ep1_experts: false`; otherwise the FSDP-managed experts would stay bf16 inside an fp32 shard group, and the loader's `reject_unsupported_model` refuses the pair ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
 
@@ -142,6 +142,14 @@ python tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
 
 # The device skip flag on every path of AdamWBF16 and Muon, interpreted for the Triton ones (CPU)
 python tests/cpu/optimizers/test_device_step_skip.py
+
+# The fused fp32 step bit for bit against the eager one, at the launch cap, beside bf16 params, and its GPU time at a
+# Mistral Small 4 EP8 rank's expert shapes (single GPU)
+torchrun --nproc_per_node=1 tests/gpu/optimizers/test_adamw_fp32_fused.py
+
+# The fused fp32 step's routing, host scalars and compiled per-element arithmetic on sm_90, sm_100 and sm_103, and its
+# interpreted writes against the eager step's (CPU)
+python tests/cpu/optimizers/test_adamw_fp32_fused.py
 
 # EP end-to-end + SR correctness under EP=8 (8 GPUs)
 torchrun --nproc_per_node=8 \
