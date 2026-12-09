@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.mistral4_fused_ops import run_shared_overlap_bidirectional
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -294,14 +295,12 @@ class EPMoELayerBase(
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
-            side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            current.wait_stream(side)
-            shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return routed + shared
+            return run_shared_overlap_bidirectional(
+                shared_fn,
+                lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
+                side,
+                flat.device,
+            )
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return routed + shared_fn()

@@ -17,10 +17,25 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import (
+    OFFLINE_GRPO_PACKED_ENV,
+    fs_probe_timeout,
+    nccl_timeout,
+    offline_grpo_packed_enabled,
+    store_timeout,
+    weight_sync_gather_ahead,
+)
+from halo.kernels.grad_norm import fused_grad_norm_enabled
+from halo.kernels.mistral4_fused_ops import (
+    EP_SHARED_OVERLAP_BWD_ENV,
+    MISTRAL4_FUSED_OPS_ENV,
+    ep_shared_overlap_bwd_enabled,
+    mistral4_fused_ops_enabled,
+)
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.families.mistral4 import MISTRAL4_FAST_FLCE_ENV, mistral4_fast_flce_enabled
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -49,6 +64,11 @@ def rank_uniform_settings() -> dict[str, object]:
         "EP_DISABLE_GIN": os.environ.get("EP_DISABLE_GIN", "").strip() or None,
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
+        "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
+        MISTRAL4_FUSED_OPS_ENV: mistral4_fused_ops_enabled(),
+        MISTRAL4_FAST_FLCE_ENV: mistral4_fast_flce_enabled(),
+        EP_SHARED_OVERLAP_BWD_ENV: ep_shared_overlap_bwd_enabled(),
+        OFFLINE_GRPO_PACKED_ENV: offline_grpo_packed_enabled(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),

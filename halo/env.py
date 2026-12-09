@@ -181,3 +181,11 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+OFFLINE_GRPO_PACKED_ENV = "HALO_OFFLINE_GRPO_PACKED"
+
+
+def offline_grpo_packed_enabled() -> bool:
+    """Whether ``OfflineGRPOTrainer`` packs multi-row chunked micro-batches into one document-isolated varlen pass."""
+    return env_flag(OFFLINE_GRPO_PACKED_ENV, True)
