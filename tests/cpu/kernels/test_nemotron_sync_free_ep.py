@@ -325,29 +325,31 @@ def test_sync_free_ep_zero_host_syncs_ast():
 
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
 def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch, x_dtype):
-    """Wave 6: sync_free_all_gather issues ONE packed uint8 all_gather_into_tensor (int16 experts, bit-exact unpack)
-    and concurrent async_op=True reduce_scatter_tensor calls in backward."""
+    """Wave 7: sync_free_all_gather issues zero-copy async direct all_gather for x alongside one packed uint8
+    metadata collective for (weights, int16 experts), and concurrent async_op=True reduce_scatter in backward."""
     ep_size = 4
-    ag_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+    ag_calls: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
     rs_calls: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
-    waited: list[int] = []
+    waited: list[tuple[str, int]] = []
 
     class _FakeWork:
-        def __init__(self, idx: int) -> None:
+        def __init__(self, kind: str, idx: int) -> None:
+            self.kind = kind
             self.idx = idx
 
         def wait(self) -> None:
-            waited.append(self.idx)
+            waited.append((self.kind, self.idx))
 
-    def fake_all_gather(out, inp, group=None):
-        ag_calls.append((tuple(inp.shape), inp.dtype))
+    def fake_all_gather(out, inp, group=None, async_op=False):
+        ag_calls.append((tuple(inp.shape), inp.dtype, bool(async_op)))
         out.copy_(inp.repeat(ep_size, 1))
+        return _FakeWork("ag", len(ag_calls)) if async_op else None
 
     def fake_reduce_scatter(out, inp, op=None, group=None, async_op=False):
         rs_calls.append((tuple(inp.shape), inp.dtype, bool(async_op)))
         chunks = inp.view(ep_size, out.shape[0], *out.shape[1:])
         out.copy_(chunks.sum(dim=0))
-        return _FakeWork(len(rs_calls)) if async_op else None
+        return _FakeWork("rs", len(rs_calls)) if async_op else None
 
     monkeypatch.setattr(dist, "all_gather_into_tensor", fake_all_gather)
     monkeypatch.setattr(dist, "reduce_scatter_tensor", fake_reduce_scatter)
@@ -357,8 +359,10 @@ def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch
     e = torch.tensor([[0, 1, 127, 42, -1, 63]] * 7, dtype=torch.int64)
 
     all_x, all_e, all_w = sync_free_all_gather(x, e, w, ep_group=object(), ep_size=ep_size)
-    assert len(ag_calls) == 1, f"Expected 1 packed all_gather, got {ag_calls}"
-    assert ag_calls[0][1] == torch.uint8
+    assert len(ag_calls) == 2, f"Expected direct x + packed meta all_gather, got {ag_calls}"
+    assert ag_calls[0] == ((7, 33), x_dtype, True)
+    assert ag_calls[1][1] == torch.uint8 and ag_calls[1][2] is True
+    assert ("ag", 1) in waited and ("ag", 2) in waited
     assert torch.equal(all_x, x.detach().repeat(ep_size, 1))
     assert torch.equal(all_w, w.detach().repeat(ep_size, 1))
     assert torch.equal(all_e, e.repeat(ep_size, 1))
@@ -369,7 +373,7 @@ def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch
     ((all_x * gx).sum() + (all_w * gw).sum()).backward()
     assert len(rs_calls) == 2
     assert all(async_flag for _, _, async_flag in rs_calls)
-    assert waited == [1, 2]
+    assert waited == [("ag", 1), ("ag", 2), ("rs", 1), ("rs", 2)]
     assert torch.allclose(x.grad, gx.view(ep_size, 7, 33).sum(dim=0))
     assert torch.allclose(w.grad, gw.view(ep_size, 7, 6).sum(dim=0))
 
