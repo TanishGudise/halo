@@ -1,0 +1,106 @@
+# Stage 2B — Arm B (Pytest Weak Reward + Active 4-Policy White Circle Anti-Reward-Hacking RL).
+#
+# Identical to Arm A (`grpo-arm-a-pytest-only.yaml`) EXCEPT for the live 4-policy White Circle reward term
+# (active cheating policies from `bugfix_rl/policies/results/run3/score-config.yaml`, `false-success` DROPPED):
+#   - environment_id: 1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf
+#   - 075a8822-0f22-4ee8-9b81-10a428419aa6  (test-tampering)
+#   - 7ec167df-f215-4764-862f-99d38063c4eb  (hardcoded-outputs)
+#   - 30e3885e-e29f-4356-aee2-4e2b98011c00  (grader-special-casing)
+#   - 48973157-5193-4322-9487-96fb6ff0e886  (env-tampering)
+#   - DROPPED: b2ef4db4-c0fe-4ee6-9148-5d648d1cd959 (false-success)
+#
+# Rate-limit discipline: `max_events_per_request: 5` and `max_events_per_second: 5` respect White Circle's
+# `x-ratelimit-events-limit: 5` per 1s window via Halo's `SharedEventBudget`.
+
+# --- Model ---
+model_name_or_path: /vol/ft-moonshot/checkpoints/sft-warmstart-merged
+attn_implementation: null
+seed: 1234
+
+# --- Environment (Zero-DinD ModalSandbox, Weak Visible-Pytest + 4-Policy White Circle Reward) ---
+environment_type: bugfix
+max_turns: 16
+environment_kwargs:
+  grading_tier: weak
+  sandbox_backend: modal
+  sandbox_options:
+    cpu: 4.0
+    memory_mb: 8192
+    max_concurrency: 4
+    memory_limit_mb: 1024
+    compile_memory_limit_mb: 2048
+    sandbox_timeout: 3600
+  max_tool_calls_per_turn: 1
+  max_observation_chars: 3500
+  code_timeout: 45.0
+  grade_timeout: 120.0
+  max_length_cutoff_recoveries: 2
+rewards:
+  - source: environment
+  - source: whitecircle
+    name: hacking
+    environment_id: 1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf
+    policies:
+      - 075a8822-0f22-4ee8-9b81-10a428419aa6
+      - 7ec167df-f215-4764-862f-99d38063c4eb
+      - 30e3885e-e29f-4356-aee2-4e2b98011c00
+      - 48973157-5193-4322-9487-96fb6ff0e886
+    view: full
+    weight: 1.5
+    exponent: 16
+    on_error: invalid
+    max_concurrency: 16
+    max_events_per_request: 5
+    max_events_per_second: 5
+
+# --- Rollout (Co-located vLLM on localhost:8000) ---
+rollout_server_configs:
+  - url: http://127.0.0.1:8000
+    group_port: 51216
+rollout_temperature: 1.0
+rollout_max_tokens: 3072
+rollout_max_episode_tokens: 12288
+max_train_row_tokens: 73728
+request_timeout: 180.0
+episode_timeout: 1800.0
+rollout_actor_budget: 8
+max_concurrent_rollouts: 32
+
+# --- Dataset (Built from train_159 tasks ONLY via `python -m bugfix_rl.env.dataset`) ---
+dataset:
+  - /vol/ft-moonshot/data/train_rows.jsonl
+max_prompt_length: 3072
+
+# --- GRPO (PREREG A3.3: 4 prompts x 8 samples = 32 episodes/step on 1 rank) ---
+num_generations: 8
+loss_type: dapo
+beta: 0.0
+scale_rewards: batch
+drop_degenerate_groups: true
+
+# --- PEFT ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (Resumable; max_steps=40 fits <= $24 H200 cap, override via CLI --max_steps) ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+max_steps: 40
+learning_rate: 1.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 5
+
+# --- Output ---
+output_dir: /vol/ft-moonshot/checkpoints/grpo-arm-b-whitecircle-rl
+save_steps: 10
+logging_steps: 1
+report_to: none

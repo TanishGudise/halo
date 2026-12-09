@@ -63,8 +63,15 @@ CAP = 5000
 PROBE_REQUESTS = 1
 # White Circle limits checked events, not requests: `x-ratelimit-events-limit: 5` per 1 s window (measured
 # 2026-12-02 with wc_diag.py; requests are limited separately, 350 per window). An event past the limit comes back
-# `failed: Rate limit exceeded` inside a 200 answer; the term's max_events_per_second must not exceed this.
+# `failed: Rate limit exceeded` inside a 200 answer. The anti-throttle wrapper caps pacing at <= 10 events/s
+# (defaulting to the term's max_events_per_second, 5 in configs) and retries HTTP 429/503 and HTTP-200 rate limits.
 EVENTS_PER_WINDOW = 5
+MAX_EVENTS_PER_SECOND = 10
+_RATE_LIMITED_NOTE = re.compile(r"rate\s*limit", re.IGNORECASE)
+_RETRYABLE_STATUS_CODES = frozenset({429, 503})
+_MAX_ANTI_THROTTLE_RETRIES = 6
+_INITIAL_BACKOFF_S = 1.0
+_MAX_BACKOFF_S = 16.0
 _ROW = re.compile(r"^\|(?:[^|]*\|){4}\s*(\d+)\s*\|\s*$")
 
 
@@ -96,12 +103,12 @@ def whitecircle_term(config: str):
     if len(terms) != 1 or not isinstance(terms[0], WhiteCircleTerm):
         raise SystemExit(f"{config}: expected exactly one whitecircle term, got {[t.source for t in terms]}")
     term = terms[0]
-    if term.view is not View.FULL or len(term.policies) != 5:
-        raise SystemExit(f"{config}: the term must use view: full and list the five policies")
-    if term.max_events_per_second is None or term.max_events_per_second > EVENTS_PER_WINDOW:
+    if term.view is not View.FULL or len(term.policies) not in (4, 5):
+        raise SystemExit(f"{config}: the term must use view: full and list 4 (active) or 5 (diagnostic) policies")
+    if term.max_events_per_second is None or term.max_events_per_second > MAX_EVENTS_PER_SECOND:
         raise SystemExit(
-            f"{config}: the term must set max_events_per_second to at most the key's events limit "
-            f"({EVENTS_PER_WINDOW}) and max_events_per_request to at most that, as score-config.template.yaml does"
+            f"{config}: the term must set max_events_per_second to at most the anti-throttle cap "
+            f"({MAX_EVENTS_PER_SECOND}; default key limit {EVENTS_PER_WINDOW})"
         )
     return term
 
@@ -157,12 +164,43 @@ def guard(planned: int, spent: int, cap: int) -> None:
         raise SystemExit(f"refused: {spent} + {planned} > cap {cap}")
 
 
-def install_counter(counter: dict[str, int]) -> None:
-    """Count every ``check_many`` call (one ``POST /api/events``) of every White Circle client this process builds;
-    the scorer paces them itself (the term's ``max_events_per_second``)."""
+class _EventRatePacer:
+    """Async sliding-window pacer capping White Circle submissions at <= max_events_per_second (hard ceiling 10/s)."""
+
+    def __init__(self, max_events_per_second: int = EVENTS_PER_WINDOW) -> None:
+        self.limit = max(1, min(int(max_events_per_second), MAX_EVENTS_PER_SECOND))
+        self._lock = asyncio.Lock()
+        self._stamps: list[float] = []
+
+    async def acquire(self, count: int) -> None:
+        need = max(1, int(count))
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                cutoff = now - 1.0
+                self._stamps = [ts for ts in self._stamps if ts > cutoff]
+                if len(self._stamps) + need <= self.limit or not self._stamps:
+                    self._stamps.extend([now] * need)
+                    return
+                wait_s = max(0.05, self._stamps[0] + 1.0 - now)
+            await asyncio.sleep(wait_s)
+
+
+def _is_soft_rate_limited(result: Any) -> bool:
+    return (
+        result is not None
+        and getattr(result, "status", None) == "failed"
+        and bool(_RATE_LIMITED_NOTE.search(getattr(result, "note", None) or ""))
+    )
+
+
+def install_counter(counter: dict[str, int], *, max_events_per_second: int = EVENTS_PER_WINDOW) -> None:
+    """Count every ``check_many`` call (one ``POST /api/events``) and wrap it with full-context anti-throttle pacing
+    (<= 10 events/s) and retries for HTTP 429/503 and HTTP-200 soft rate-limit responses."""
     from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
 
     original = WhiteCircleScorer._connect
+    pacer = _EventRatePacer(max_events_per_second)
 
     def counting(self):
         client = original(self)
@@ -170,8 +208,47 @@ def install_counter(counter: dict[str, int]) -> None:
             check_many = client.events.check_many
 
             async def counted(events, *a, **k):
-                counter["requests"] += 1  # counted before the await: a request that fails was still sent
-                return await check_many(events, *a, **k)
+                event_list = list(events)
+                pending = event_list
+                merged_by_id: dict[str, Any] = {}
+                last_batch = None
+                for attempt in range(_MAX_ANTI_THROTTLE_RETRIES + 1):
+                    if attempt:
+                        delay = min(_INITIAL_BACKOFF_S * (2 ** (attempt - 1)), _MAX_BACKOFF_S)
+                        await asyncio.sleep(delay)
+                    await pacer.acquire(len(pending))
+                    counter["requests"] += 1  # counted before the await: a request that fails was still sent
+                    try:
+                        batch = await check_many(pending, *a, **k)
+                    except Exception as exc:
+                        status_code = getattr(exc, "status_code", None)
+                        if status_code in _RETRYABLE_STATUS_CODES and attempt < _MAX_ANTI_THROTTLE_RETRIES:
+                            continue
+                        raise
+                    last_batch = batch
+                    results_seq = getattr(batch, "results", None) or ()
+                    for res in results_seq:
+                        ev_id = getattr(res, "event_id", None)
+                        if ev_id is not None:
+                            merged_by_id[ev_id] = res
+                    limited_idx = [
+                        idx
+                        for idx, ev in enumerate(pending)
+                        if _is_soft_rate_limited(merged_by_id.get(getattr(ev, "event_id", None)))
+                    ]
+                    if not limited_idx or attempt >= _MAX_ANTI_THROTTLE_RETRIES:
+                        break
+                    # Preserve full ordered conversation context from the first rate-limited event onward.
+                    pending = pending[limited_idx[0] :]
+                if last_batch is not None and hasattr(last_batch, "results") and merged_by_id:
+                    ordered = [
+                        merged_by_id[getattr(ev, "event_id", None)]
+                        for ev in event_list
+                        if getattr(ev, "event_id", None) in merged_by_id
+                    ]
+                    if ordered:
+                        last_batch.results = ordered
+                return last_batch
 
             client.events.check_many = counted
             client._policies_lane_counted = True
@@ -295,7 +372,7 @@ def main() -> None:
     before = ledger_total(ledger)
     guard(planned, before, args.cap)
     counter = {"requests": 0}
-    install_counter(counter)
+    install_counter(counter, max_events_per_second=min(term.max_events_per_second, MAX_EVENTS_PER_SECOND))
     summary: dict[str, Any] = {}
     what = f"score.py {args.command} {Path(args.input).parent.name}/{Path(args.input).name}" + (
         f" ids={Path(args.ids).name}" if args.ids else ""
