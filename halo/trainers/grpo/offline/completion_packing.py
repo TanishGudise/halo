@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.models.attention.selection import preferred_flash_impl
 
 OFFLINE_GRPO_PACKING_ENV = "HALO_OFFLINE_GRPO_PACKING"
 # The backends that take explicit varlen lengths (``cu_seq_lens_q`` and the rest); others would rebuild a mask.
@@ -19,6 +20,23 @@ VARLEN_ATTN_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3
 
 def offline_grpo_packing_enabled() -> bool:
     return env_flag(OFFLINE_GRPO_PACKING_ENV, True)
+
+
+def packed_scoring_attn_implementation(
+    padded_default: str | None, *, pinned: str | None, chunked_logprobs: bool, parallelism_config
+) -> str | None:
+    """The attention an offline GRPO run requests: the loader's flash pick (``None``) in place of the padded
+    workload's ``sdpa`` where the scorer packs, since only a varlen FlashAttention backend takes a packed row. The
+    padded default stands where packing cannot apply (``HALO_OFFLINE_GRPO_PACKING=0``, chunked log-probs, CP, PP, TP
+    or EP), on Blackwell, whose seam chose ``sdpa`` for the checkpoint, and under a pinned attention."""
+    if pinned or padded_default != "sdpa" or not offline_grpo_packing_enabled() or chunked_logprobs:
+        return padded_default
+    pc = parallelism_config
+    if pc is not None and (pc.is_cp_mode or pc.is_pp_mode or pc.tp_size > 1 or pc.ep_size > 1):
+        return padded_default
+    if preferred_flash_impl() == "flash_attention_4":
+        return padded_default
+    return None
 
 
 @dataclass(frozen=True)

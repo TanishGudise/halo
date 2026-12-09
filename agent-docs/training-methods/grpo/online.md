@@ -236,7 +236,7 @@ Under TP, ETP or a pre-sharded dataset the dataloader enforces both geometry rul
 ## vLLM on Blackwell (B200)
 
 - **Server:** `VLLM_ATTENTION_BACKEND=FLASH_ATTN` only where FlashInfer JIT-fails on compute capability 10.0 ([Rollout Servers](../../infrastructure/rollout-servers.md#throughput)).
-- **Trainer:** with `attn_implementation` unset, all three GRPO scripts take the padded scripts' default ([padded workloads](../../optimization/flash-attention.md#model-specific-handling)), and request nothing under `reset_sinks: false` or for offline GRPO under CP. A pinned value wins.
+- **Trainer:** with `attn_implementation` unset, all three GRPO scripts take the padded scripts' default ([padded workloads](../../optimization/flash-attention.md#model-specific-handling)), and request nothing under `reset_sinks: false` or for offline GRPO under CP. Offline GRPO also requests nothing off Blackwell where its scorer packs each batch into one row (`packed_scoring_attn_implementation`, [offline.md](offline.md#packed-scoring-and-the-checkpointing-budget)), which only a varlen flash backend takes. A pinned value wins.
 
 ## Testing a setup
 

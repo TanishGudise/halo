@@ -112,10 +112,23 @@ def _requested_attn(
     return captured["requested"]
 
 
-@pytest.mark.parametrize("script", _GRPO_SCRIPTS)
+@pytest.mark.parametrize("script", [s for s in _GRPO_SCRIPTS if s != "grpo/offline.py"])
 def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
     """Padded GRPO batches would land on FA4's varlen path."""
     assert _requested_attn(script, "", tmp_path) == "sdpa"
+
+
+def test_offline_grpo_requests_the_loaders_flash_pick_where_its_scorer_packs(tmp_path):
+    """Offline GRPO's scorer forwards each batch as one packed row, which only a varlen flash backend takes
+    (``packed_scoring_attn_implementation``); without packing it keeps the padded default."""
+    assert _requested_attn("grpo/offline.py", "", tmp_path) is None
+    assert _requested_attn("grpo/offline.py", "use_chunked_grpo_logprobs: true\n", tmp_path) == "sdpa"
+    assert _requested_attn("grpo/offline.py", "attn_implementation: sdpa\n", tmp_path) == "sdpa"
+
+
+def test_offline_grpo_without_packing_keeps_the_padded_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HALO_OFFLINE_GRPO_PACKING", "0")
+    assert _requested_attn("grpo/offline.py", "", tmp_path) == "sdpa"
 
 
 # Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap.

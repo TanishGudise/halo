@@ -34,6 +34,7 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.trainers.grpo.offline.completion_packing import packed_scoring_attn_implementation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -116,9 +117,15 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. The scorer packs them
+    # where it can, which takes the loader's varlen flash backend instead.
+    requested_attn = packed_scoring_attn_implementation(
+        default_padded_attn_implementation(
+            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        ),
+        pinned=model_config.attn_implementation,
+        chunked_logprobs=offline_grpo_config.use_chunked_grpo_logprobs,
+        parallelism_config=parallelism_config,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
