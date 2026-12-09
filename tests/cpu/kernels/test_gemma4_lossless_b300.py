@@ -1677,24 +1677,21 @@ def test_wave6_high_vram_decoupled_caps_lpu_and_pinning(monkeypatch):
     finally:
         fsdp.set_batch_tokens(None)
 
-    # High-VRAM B300 (>=200 GiB): graphs/pinning=4,096, LPU=10=8,192, sync-free EP2=20,480 (tail-compacted >8,192).
+    # High-VRAM B300 (>=200 GiB): pregate-w6b proved DeepEP beats sync-free EP2 above 4,096 tokens by 28-37 ms, so
+    # graphs/pinning, LPU=10, and sync-free EP2 all stay capped at 4,096 unless explicitly overridden via env.
     monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: True)
     monkeypatch.setattr(ep_gemma4, "is_high_vram_device", lambda device=None: True)
     monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: True)
     assert dg.dense_graphs_max_tokens() == 4096
-    assert ep_layer.sync_free_token_cap() == 20480
-    assert fsdp.small_batch_tokens() == 8192
+    assert ep_layer.sync_free_token_cap() == 4096
+    assert fsdp.small_batch_tokens() == 4096
     try:
         fsdp.set_batch_tokens(4096)
         assert fsdp.zero2_layers_per_unit() == fsdp.SMALL_BATCH_LAYERS_PER_UNIT
         assert fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=4096)
         assert not fsdp._should_pin_unsharded_storage(qwen_model, reshard_after_forward=False, batch_tokens=4096)
 
-        fsdp.set_batch_tokens(8192)
-        assert fsdp.zero2_layers_per_unit() == fsdp.SMALL_BATCH_LAYERS_PER_UNIT
-        assert not fsdp._should_pin_unsharded_storage(gemma_model, reshard_after_forward=False, batch_tokens=8192)
-
-        for large_tok in (16384, 20480):
+        for large_tok in (8192, 16384, 20480):
             fsdp.set_batch_tokens(large_tok)
             assert fsdp.zero2_layers_per_unit() == fsdp.LAYERS_PER_UNIT
             assert not fsdp._should_pin_unsharded_storage(

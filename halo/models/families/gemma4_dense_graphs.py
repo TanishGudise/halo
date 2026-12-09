@@ -28,15 +28,15 @@ UNIT_GRAPHS_ENV = "HALO_GEMMA4_UNIT_GRAPHS"
 UNIFIED_GRAPH_ENV = "HALO_GEMMA4_UNIFIED_GRAPH"
 UNIFIED_GRAPH_CHUNKS_ENV = "HALO_GEMMA4_UNIFIED_GRAPH_CHUNKS"
 # Tokens per rank above which per-layer dense graphs stay eager: 4,096 keeps 30 private graph pools cleanly under
-# 185 GiB reserved even without expandable_segments (8,192 would reserve ~277 GiB > 268.6 GiB B300 HBM). Under
-# Replicated Non-Expert DDP (M1), the unified shared-pool decoder graph (M2) replaces 30 private pools with 1 shared
-# graph_pool_handle(), safely unlocking 8,192 tokens (~189-196 GiB rsvd = +72 GiB free on B300; 16,384 stays eager
-# because uncompacted MoE activations inside CUDA graphs would add +56.8 GiB -> ~268+ GiB OOM).
+# 185 GiB reserved even without expandable_segments. Gate pregate-w6b (dcf7d63d) proved live on 2x B300 that
+# sync_free_ep2 above 4,096 tokens loses by +28-37 ms to DeepEP (4x NVLink bytes: 8*N*H vs 2*N*H) and drifted
+# 8192x1 loss_mean, so high-VRAM B300 caps stay at 4,096 (<=4,096 gets sync_free_ep2 + M1 DDP + M2 Unified Graph
+# + M4; >4,096 gets DeepEP + M1 Replicated Non-Expert DDP + M4 + 1024x16 2 GiB loss_mean fix).
 MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
 HIGH_VRAM_MIN_BYTES = 200 * (1 << 30)
-HIGH_VRAM_LPU10_MAX_TOKENS = 8192
-HIGH_VRAM_UNIFIED_GRAPH_MAX_TOKENS = 8192
-HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 20480
+HIGH_VRAM_LPU10_MAX_TOKENS = 4096
+HIGH_VRAM_UNIFIED_GRAPH_MAX_TOKENS = 4096
+HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 4096
 DEFAULT_UNIFIED_GRAPH_CHUNKS = 3
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
@@ -119,9 +119,8 @@ def unified_graph_chunks() -> int:
 
 
 def unified_graph_max_tokens(device: torch.device | int | None = None) -> int:
-    """Per-rank token cap for the unified shared-pool decoder graph: 8,192 on >=200 GiB GPUs (1 shared pool fits
-    8192x1 at ~189-196 GiB rsvd with +72 GiB free, whereas 16,384 uncompacted MoE activations would add +56.8 GiB
-    and OOM against 268.6 GiB B300 HBM), else 4,096; explicit ``HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS`` overrides."""
+    """Per-rank token cap for the unified shared-pool decoder graph: 4,096 (pregate-w6b proved DeepEP beats
+    sync-free EP2 above 4,096 tokens by 28-37 ms); explicit ``HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS`` overrides."""
     if env_str(MAX_TOKENS_ENV, "") != "":
         return env_positive_int(MAX_TOKENS_ENV, MAX_TOKENS)
     if is_high_vram_device(device):

@@ -48,7 +48,7 @@ def test_unified_chunk_spans_and_high_vram_max_tokens(monkeypatch) -> None:
 
     monkeypatch.delenv(gdg.MAX_TOKENS_ENV, raising=False)
     monkeypatch.setattr(gdg, "is_high_vram_device", lambda _dev=None: True)
-    assert gdg.unified_graph_max_tokens() == 8192
+    assert gdg.unified_graph_max_tokens() == 4096
 
     monkeypatch.setattr(gdg, "is_high_vram_device", lambda _dev=None: False)
     assert gdg.unified_graph_max_tokens() == 4096
