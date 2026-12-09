@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
+from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.env import env_flag
@@ -534,8 +535,15 @@ def _unified_backbone_forward(
         position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
     reason = _unified_refusal(self, hidden_states, attention_mask, cache, use_cache)
     position_embeddings = self.rotary_emb(hidden_states, position_ids)
+    causal_mask = create_causal_mask(
+        config=self.config,
+        inputs_embeds=hidden_states,
+        attention_mask=attention_mask,
+        cache=cache,
+        position_ids=position_ids,
+    )
     layer_kwargs = {
-        "attention_mask": None,
+        "attention_mask": causal_mask,
         "position_embeddings": position_embeddings,
         "position_ids": position_ids,
         "cache": None,

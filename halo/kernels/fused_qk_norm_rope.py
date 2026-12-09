@@ -159,7 +159,7 @@ def _fused_qk_norm_rope_bwd_kernel(
     HALF_DIM: tl.constexpr,
 ):
     """Persistent SM-strided backward: writes ``d_qkv`` and SM-partial ``dq_w`` / ``dk_w`` in one read pass."""
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
     half_offs = tl.arange(0, HALF_DIM)
     HEAD_DIM: tl.constexpr = 2 * HALF_DIM
     act_dtype = qkv_ptr.dtype.element_ty
@@ -174,7 +174,8 @@ def _fused_qk_norm_rope_bwd_kernel(
     dkw0_acc = tl.zeros((HALF_DIM,), dtype=tl.float32)
     dkw1_acc = tl.zeros((HALF_DIM,), dtype=tl.float32)
 
-    for tok in range(pid, n_tokens, programs):
+    for tok_idx in range(pid, n_tokens, programs):
+        tok = tl.cast(tok_idx, tl.int64)
         b = tok // seq_len
         s = tok - b * seq_len
         c0 = tl.load(cos_ptr + tok * cos_row_stride + half_offs).to(tl.float32)
@@ -245,10 +246,11 @@ def _fused_qk_norm_rope_bwd_kernel(
             tl.store(dst + half_offs, v0)
             tl.store(dst + HALF_DIM + half_offs, v1)
 
-    tl.store(dq_w_partial_ptr + pid * HEAD_DIM + half_offs, dqw0_acc)
-    tl.store(dq_w_partial_ptr + pid * HEAD_DIM + HALF_DIM + half_offs, dqw1_acc)
-    tl.store(dk_w_partial_ptr + pid * HEAD_DIM + half_offs, dkw0_acc)
-    tl.store(dk_w_partial_ptr + pid * HEAD_DIM + HALF_DIM + half_offs, dkw1_acc)
+    pid_i64 = tl.cast(pid, tl.int64)
+    tl.store(dq_w_partial_ptr + pid_i64 * HEAD_DIM + half_offs, dqw0_acc)
+    tl.store(dq_w_partial_ptr + pid_i64 * HEAD_DIM + HALF_DIM + half_offs, dqw1_acc)
+    tl.store(dk_w_partial_ptr + pid_i64 * HEAD_DIM + half_offs, dkw0_acc)
+    tl.store(dk_w_partial_ptr + pid_i64 * HEAD_DIM + HALF_DIM + half_offs, dkw1_acc)
 
 
 class _FusedQKNormRoPE(torch.autograd.Function):

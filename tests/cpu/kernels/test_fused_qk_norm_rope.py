@@ -18,6 +18,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, apply_rotary_pos_emb
 from halo.kernels.fused_qk_norm_rope import _FusedQKNormRoPE
+from tests.common.rms_norm_reference import interpreter_compat
+interpreter_compat()
 
 torch.manual_seed(0)
 B, S, nq, nkv, D = 2, 7, 4, 2, 16
@@ -67,7 +69,7 @@ for name, a, b in (
 ):
     diff = (a - b).abs().max().item()
     if diff > 1e-4 or not a.isfinite().all():
-        findings.append(f"{name}: max_diff={diff:.3e}")
+        findings.append(f"{{name}}: max_diff={{diff:.3e}}")
 print({marker!r} + "|".join(findings))
 """
 

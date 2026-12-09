@@ -114,7 +114,7 @@ def test_unified_graph_falls_back_when_layer_checkpointed(fake_capture):
     cap, _ = fake_capture
     model = _model()
     assert graphs.install_unified_decoder_graph(model, model.config) is True
-    model.model.layers[1].gradient_checkpointing = True
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     ids = torch.randint(0, 97, (1, 12))
     cu = torch.tensor([0, 12], dtype=torch.int32)
     with graphs.graph_scope():
