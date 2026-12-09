@@ -301,6 +301,44 @@ def test_flex_reads_the_layers_layout_in_place_and_matches_contiguous_inputs(dty
         assert torch.equal(got, want)
 
 
+def _backward_nodes(tensor: torch.Tensor) -> list[str]:
+    seen, stack, names = set(), [tensor.grad_fn], []
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        names.append(type(node).__name__)
+        stack.extend(next_node for next_node, _ in node.next_functions)
+    return names
+
+
+@pytest.mark.parametrize(("batch", "padded_rows"), [(2, False), (1, False), (3, True)])
+def test_no_full_size_slice_backward_around_the_kernel(batch, padded_rows):
+    """One call takes the inputs whole and several take rows through split: no index whose backward zeroes a tensor
+    of the input's size and copies the gradient in (1 GiB of relative-logits gradient a call at 4096x5, HF job
+    6b17185c), and no full-length slice of the output."""
+    gen = torch.Generator().manual_seed(3)
+    length = 160
+    q, k, v = (torch.randn(batch, length, n, 16, generator=gen).transpose(1, 2).requires_grad_() for n in (4, 2, 2))
+    states = torch.randn(batch, length, 4, 4, generator=gen).requires_grad_()
+    sinks = torch.randn(batch, 4, length, 1, generator=gen).requires_grad_()
+    mask = None
+    if padded_rows:
+        mask = torch.ones(batch, length, dtype=torch.long)
+        mask[1, :7] = 0
+    calls: list = []
+    with _flex_on_cpu(calls, compiled=False):
+        bias = kernel.relative_logits(states, torch.randn(4, 24, generator=gen))
+        out, _ = kernel.inkling2_relative_flex_attention(
+            None, q, k, v, mask, 0.25, sliding_window=40, position_bias=bias, sinks=sinks
+        )
+    nodes = _backward_nodes(out)
+    assert "SliceBackward0" not in nodes, nodes
+    assert ("SplitBackward0" in nodes) == padded_rows
+    assert len(calls) == (batch if padded_rows else 1)
+
+
 def _live_bytes_after(fn, trace_path) -> int:
     """Bytes the CPU allocator holds after ``fn`` beyond what it held before: everything still alive, whoever holds
     it (an autograd node's saved tensor, a hook's closure, a Python reference)."""
@@ -535,6 +573,25 @@ def test_new_storage_bytes_skips_the_inputs_storage():
     out = torch.zeros(4, 8)
     assert sac._new_storage_bytes((out, hidden[1:]), (hidden,)) == out.untyped_storage().nbytes()
     assert sac._new_storage_bytes(out.view(-1), (hidden,)) == out.untyped_storage().nbytes()
+
+
+@pytest.mark.parametrize("prices", [_FIRST, (23.1 * 1024 * 1024 / _GIB * 1.15, 16.9 * 1024 * 1024 / _GIB * 1.15)])
+def test_32768x1_plans_inside_the_card(prices):
+    """At 32,768 tokens on one row the plan keeps attention on as many calls as fit, full-attention calls first, runs
+    no call selective or uncheckpointed, and predicts its peak inside the card less the safety (the model was fit at
+    up to 20,480 tokens; the kit's 32k points do not fit on the base, so they never enter the gain)."""
+    schedule = _mini_48_call_schedule()
+    skip, selective, kept = wave1._select_gc_plan(
+        schedule, 32768, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=prices
+    )
+    assert not skip and not selective and 0 < len(kept) < 48
+    full = {i for i, is_full in enumerate(schedule) if is_full}
+    assert full <= kept or kept <= full
+    full_price, sliding_price = prices if isinstance(prices, tuple) else (prices, prices)
+    peak = wave1._checkpointed_step_gib(32768, _H200_PLAN_ALLOC) + 32 * (
+        len(kept & full) * full_price + len(kept - full) * sliding_price
+    )
+    assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
 
 
 def test_a_card_without_room_for_kept_attention_keeps_none():

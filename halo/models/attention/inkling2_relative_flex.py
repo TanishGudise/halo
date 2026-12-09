@@ -469,7 +469,7 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
     # No padding mask and one position row for the batch: every row's block mask is the same, so one call serves them.
     shared_mask = batch > 1 and attention_mask is None and position_ids.shape[0] == 1
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, 1 if shared_mask else batch, length)
-    rows = [slice(None)] if shared_mask else [slice(row, row + 1) for row in range(batch)]
+    n_rows = 1 if shared_mask else batch
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         # Padded along the sequence of [batch, seq, heads, dim] storage, the layout every call reads.
@@ -497,12 +497,20 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
         )
     outputs, normalizers = [], []
     with kept, torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in zip(rows, block_masks, strict=True):
+        # One call takes the tensors whole; several take one row each through split, whose backward concatenates the
+        # rows' gradients. An index (``t[slice(None)]``, ``t[row:row + 1]``) would zero a tensor of the whole input's
+        # size in its backward and copy the gradient in: 1 GiB of relative-logits gradient a call at 4096x5.
+        pieces = (
+            zip([query], [key], [value], [position_bias], strict=True)
+            if n_rows == 1
+            else zip(query.split(1), key.split(1), value.split(1), position_bias.split(1), strict=True)
+        )
+        for (row_query, row_key, row_value, row_bias), block_mask in zip(pieces, block_masks, strict=True):
             out, aux = _compiled_flex(
-                query[row],
-                key[row],
-                value[row],
-                score_mod=_relative_score_mod(position_bias[row]),
+                row_query,
+                row_key,
+                row_value,
+                score_mod=_relative_score_mod(row_bias),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
@@ -511,9 +519,9 @@ def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, posit
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    if len(outputs) == 1:  # one call: its own outputs, no copy
-        return outputs[0][:, :, :length], normalizers[0][:, :, :length]
-    return torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
+    out, lse = (outputs[0], normalizers[0]) if len(outputs) == 1 else (torch.cat(outputs), torch.cat(normalizers))
+    # Sliced only past a padded tail: a full-length slice's backward would zero and copy the output's gradient too.
+    return (out[:, :, :length], lse[:, :, :length]) if padding else (out, lse)
 
 
 # Full-attention layers split at the relative extent: the keys within it (where the relative logits act) run the
