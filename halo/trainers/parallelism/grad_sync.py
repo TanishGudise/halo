@@ -83,6 +83,9 @@ class GradientSyncMixin:
         """FSDP2's post-backward reshard and reduce: off for microbatches 1..n-1, on for the last. A reshard left off on
         the last leaves grad-less unsharded params the optimizer never captured; a reduce left off never reaches the
         sharded grads."""
+        replicated_ddp = getattr(self, "_replicated_ddp", None)
+        if replicated_ddp is not None:
+            replicated_ddp.set_sync_enabled(is_last)
         if not self._window_modules or is_last == self._window_end_armed:
             return
         config = self.parallelism_config
@@ -92,6 +95,19 @@ class GradientSyncMixin:
             if config.fsdp_defer_grad_sync:
                 module.set_requires_gradient_sync(is_last, recurse=False)
         self._window_end_armed = is_last
+
+    def _finish_replicated_ddp_backward(self, *, force: bool = False) -> None:
+        """COLLECTIVE once per optimizer step (or unconditionally under ``force=True`` during warmup) when
+        Replicated Non-Expert DDP owns non-expert gradient sync."""
+        replicated_ddp = getattr(self, "_replicated_ddp", None)
+        if replicated_ddp is None:
+            return
+        if not force:
+            if not getattr(self.accelerator, "sync_gradients", True):
+                return
+            if not claim_optimizer_step(self, "_replicated_ddp_last_step"):
+                return
+        replicated_ddp.finish_backward()
 
     def _finish_fsdp2_backward(self, model: nn.Module) -> None:
         """COLLECTIVE where a group reduces. Complete the post-backward FSDP2's hooks left undone, then refuse one still
@@ -143,6 +159,12 @@ class GradientSyncMixin:
             "_qlora_grad_sync_hook_registered",
             lambda: getattr(self, "_qlora_grad_sync", False),
             self._sync_qlora_grads,
+        )
+        register_grad_sync_step_hook(
+            self,
+            "_replicated_ddp_step_hook_registered",
+            lambda: getattr(self, "_replicated_ddp", None) is not None,
+            self._finish_replicated_ddp_backward,
         )
 
     def _sync_qlora_grads(self) -> None:

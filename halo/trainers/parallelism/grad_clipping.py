@@ -102,6 +102,8 @@ class GradientClippingMixin:
         require_ep_config(self._ep_config)
 
         def sync(params: list) -> None:
+            # Complete any overlapped Replicated Non-Expert DDP reductions before the norm runs.
+            self._finish_replicated_ddp_backward()
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
             self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.

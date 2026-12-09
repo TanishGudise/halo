@@ -13,6 +13,10 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
+from halo.distributed.replicated_ddp import (
+    install_replicated_non_expert_ddp,
+    should_use_replicated_non_expert_ddp,
+)
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -202,14 +206,39 @@ class ModeSetupMixin:
         )
 
     def _apply_ep_fsdp2(self) -> None:
-        """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded."""
+        """FSDP2 (or Replicated Non-Expert DDP on high-VRAM Nemotron-H EP) for the EP / EP+CP gradient sync."""
         config = self.parallelism_config
         # Rank-block width, not the global world (identical without PP).
         if config.stage_world_size <= 1:
             return
+        ep_cfg = require_ep_config(self._ep_config)
+        excluded = self._fsdp_excluded_params()
+        if should_use_replicated_non_expert_ddp(
+            self.model,
+            dp_size=config.stage_world_size,
+            dp_replicate_size=config.dp_replicate_size,
+            ep_size=config.ep_size,
+            reshard_after_forward=config.fsdp_reshard_after_forward,
+            fp32_non_ep_params=config.fp32_non_ep_params,
+            experts_fsdp_managed=config.experts_fsdp_managed,
+            is_deferred_dp=ep_cfg.is_deferred_dp,
+            is_tp_mode=config.is_tp_mode,
+            is_cp_mode=config.is_cp_mode,
+            is_pp_mode=config.is_pp_mode,
+            has_quantized_params=has_packed_quantized_params(self.model),
+            has_peft=find_peft_model(self.model) is not None,
+        ):
+            self._replicated_ddp = install_replicated_non_expert_ddp(
+                self.model,
+                ignored_params=excluded,
+                dp_group=ep_cfg.dp_scope_group,
+                fp32_reduce=config.fsdp_reduces_in_fp32,
+            )
+            self._fsdp_wrapped = False
+            return
         self._apply_ep_aware_dp_fsdp2(
             self.model,
-            excluded_params=self._fsdp_excluded_params(),
+            excluded_params=excluded,
             fallback_dp_size=config.stage_world_size,
             dp_replicate_size=config.dp_replicate_size,
         )

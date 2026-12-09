@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 import torch
@@ -18,6 +19,10 @@ from halo.distributed.expert_parallel.sync_free_ep import (
     sync_free_capacity,
     sync_free_reduce_scatter,
 )
+from halo.distributed.replicated_ddp import (
+    NEMOTRON_REPLICATED_DDP_EXTRA_STATIC_GIB,
+    model_uses_replicated_non_expert_ddp,
+)
 from halo.kernels.nemotron_fused_ops import (
     fused_nemotron_router,
     fused_relu2,
@@ -26,6 +31,10 @@ from halo.kernels.nemotron_fused_ops import (
 )
 from halo.models.families.nemotron_h_sac import current_nemotron_gc_plan_tokens
 from halo.models.moe.family_specs import NEMOTRON_H
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+_router_path_logged: bool = False
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -69,6 +78,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Use the single-launch Triton sigmoid+bias top-k router on CUDA when eligible (n_group=1, no replay)."""
+        global _router_path_logged
         if router_logits.is_cuda and supports_fused_nemotron_router(
             router_logits, self.n_group, self.top_k, routing_replay=self._forced_topk_indices is not None
         ):
@@ -85,6 +95,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     and selection_bias.shape[0] == router_logits.shape[1]
                     and selection_bias.device == router_logits.device
                 ):
+                    if not _router_path_logged:
+                        _router_path_logged = True
+                        if is_global_main_process():
+                            logger.info(
+                                "EPNemotronHMoELayer router path: fused_nemotron_router "
+                                f"(bias={'yes' if selection_bias is not None else 'none'}, top_k={self.top_k})"
+                            )
                     return fused_nemotron_router(
                         router_logits,
                         selection_bias,
@@ -92,6 +109,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                         norm_topk_prob=self.norm_topk_prob,
                         routed_scaling_factor=self.routed_scaling_factor,
                     )
+        if not _router_path_logged:
+            _router_path_logged = True
+            if is_global_main_process():
+                logger.info("EPNemotronHMoELayer router path: stock (EPGroupLimitedMoELayerBase)")
         return super().route_tokens_to_experts(router_logits)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
@@ -147,7 +168,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         total_mem_gib = (
             torch.cuda.get_device_properties(latent.device).total_memory / (1024.0**3) if latent.is_cuda else None
         )
-        if can_use_sync_free_ep(self, latent.shape[0], plan_tokens, total_mem_gib=total_mem_gib):
+        extra_static_gib = (
+            NEMOTRON_REPLICATED_DDP_EXTRA_STATIC_GIB if model_uses_replicated_non_expert_ddp(self) else 0.0
+        )
+        if can_use_sync_free_ep(
+            self, latent.shape[0], plan_tokens, total_mem_gib=total_mem_gib, extra_static_gib=extra_static_gib
+        ):
             routed = self._dispatch_compute_combine_sync_free(latent, experts, weights, input_dtype, plan_tokens)
             return self.fc2_latent_proj(routed)
         routed = super()._dispatch_compute_combine(latent, experts, weights, input_dtype)

@@ -261,6 +261,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             )
             logps.sum().backward()
             self._finish_fsdp2_backward(model)
+            if hasattr(self, "_finish_replicated_ddp_backward"):
+                self._finish_replicated_ddp_backward(force=True)
         finally:
             model.zero_grad(set_to_none=True)
             model.train(was_training)

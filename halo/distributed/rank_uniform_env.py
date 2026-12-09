@@ -26,6 +26,12 @@ from halo.distributed.expert_parallel.sync_free_ep import (
 )
 from halo.distributed.fsdp import FSDP2_LAYERS_PER_UNIT_ENV, fsdp2_layers_per_unit_override
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
+from halo.distributed.replicated_ddp import (
+    NEMOTRON_DDP_LAYERS_PER_BUCKET_ENV,
+    NEMOTRON_REPLICATED_DDP_ENV,
+    nemotron_ddp_layers_per_bucket,
+    nemotron_replicated_ddp_enabled,
+)
 from halo.env import (
     OFFLINE_GRPO_PACKED_ENV,
     fs_probe_timeout,
@@ -98,6 +104,8 @@ def rank_uniform_settings() -> dict[str, object]:
         NEMOTRON_SYNC_FREE_EP_ENV: nemotron_sync_free_ep_enabled(),
         NEMOTRON_SYNC_FREE_EP_MAX_TOKENS_ENV: nemotron_sync_free_ep_max_tokens(),
         NEMOTRON_SYNC_FREE_EP_CAP_FACTOR_ENV: nemotron_sync_free_ep_cap_factor(),
+        NEMOTRON_REPLICATED_DDP_ENV: nemotron_replicated_ddp_enabled(),
+        NEMOTRON_DDP_LAYERS_PER_BUCKET_ENV: nemotron_ddp_layers_per_bucket(),
         OFFLINE_GRPO_PACKED_ENV: offline_grpo_packed_enabled(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
