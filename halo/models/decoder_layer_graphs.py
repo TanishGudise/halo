@@ -6,6 +6,7 @@ eager call. Why, and when a call stays eager: agent-docs/optimization/layer-grap
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import logging
 import types
@@ -40,6 +41,10 @@ _CACHE_KWARGS = ("cache", "past_key_values", "past_key_value")
 # torch's warning that a gradient accumulated onto a stream outside the capture: a graph from an earlier step is alive.
 _STALE_NODE = "AccumulateGrad node's stream"
 _logged: set[str] = set()
+# Inside graph_scope(): the call a scoped layer may capture and replay.
+_IN_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar("halo_layer_graph_scope", default=False)
+# Off inside capture_without_collecting(), whose caller collected once before its captures.
+_COLLECTS: contextvars.ContextVar[bool] = contextvars.ContextVar("halo_layer_graph_collects", default=True)
 
 
 def layer_graphs_enabled() -> bool:
@@ -64,6 +69,8 @@ class _LayerGraphs:
         # Read once: modules and dropout are fixed at load; hooks are re-read every call.
         self.inner = tuple(module for name, module in layer.named_modules() if name)
         self.dropout = _dropout(layer)
+        # A scoped layer captures and replays only inside graph_scope() (scope_layer_graphs).
+        self.scoped = False
 
 
 def _dropout(layer: nn.Module) -> str | None:
@@ -171,6 +178,8 @@ def call_refusal(layer: nn.Module, hidden_states, args: tuple, kwargs: dict) -> 
     if any(kwargs.get(name) is not None for name in _CACHE_KWARGS) or kwargs.get("use_cache"):
         return "a cache"
     state = layer.__dict__[_STATE_ATTR]
+    if state.scoped and not _IN_SCOPE.get():
+        return "outside its graph scope"
     if state.dropout is not None:
         return state.dropout
     if _global_hooks():
@@ -267,7 +276,8 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
         return out
     # A graph a reference cycle holds (an autograd Function keeping a tensor on its ctx) would keep its parameters'
     # AccumulateGrad nodes alive into the capture; a loss the caller keeps does too, and only the caller can drop it.
-    gc.collect()
+    if _COLLECTS.get():
+        gc.collect()
     caught: list[warnings.WarningMessage] = []
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -293,6 +303,41 @@ def graphed_layer_forward(self: nn.Module, hidden_states, *args, **kwargs):
     state.graphed[key] = (graphed, _identity(self))
     _log_once(f"captured:{key}", f"Layer graphs: capturing each {type(self).__name__} at {tuple(hidden_states.shape)}")
     return graphed(*inputs)
+
+
+def scope_layer_graphs(model: nn.Module) -> int:
+    """Hold every bound layer of ``model`` to :func:`graph_scope`: outside it the layer runs eager and counts no
+    geometry. For a trainer whose forwards vary in length except one call it pads to a few fixed ones. Returns how many
+    layers are bound."""
+    states = [module.__dict__[_STATE_ATTR] for module in model.modules() if _STATE_ATTR in module.__dict__]
+    for state in states:
+        state.scoped = True
+    return len(states)
+
+
+@contextlib.contextmanager
+def graph_scope():
+    """The calls a scoped layer may capture and replay."""
+    token = _IN_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _IN_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
+def capture_without_collecting():
+    """Captures with no ``gc.collect()`` before each: the caller collected once, with no autograd graph of its own
+    alive, before capturing every layer at one geometry."""
+    token = _COLLECTS.set(False)
+    try:
+        yield
+    finally:
+        _COLLECTS.reset(token)
+
+
+def bound_layers(model: nn.Module) -> int:
+    return sum(_STATE_ATTR in module.__dict__ for module in model.modules())
 
 
 def captured_layers(model: nn.Module) -> int:

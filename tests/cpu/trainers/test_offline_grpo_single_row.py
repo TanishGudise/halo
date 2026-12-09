@@ -50,6 +50,7 @@ def _scorer(*, packs: bool):
     me._use_chunked_grpo_logprobs = False
     me._pp_runner = None
     me._packs_completion_rows = packs
+    me._pads_one_row = False
     me._checkpoint_budget = None
     me.accelerator = types.SimpleNamespace(unwrap_model=lambda model: model)
     return me
@@ -180,3 +181,7 @@ def test_one_row_leaves_the_collated_batch_as_it_is():
     with torch.no_grad():
         _logps(_model(torch.bfloat16), ids, mask, width, packs=True)
     assert torch.equal(ids, before[0]) and torch.equal(mask, before[1])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

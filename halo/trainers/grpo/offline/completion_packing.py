@@ -84,6 +84,41 @@ def pack_completion_rows(
     )
 
 
+# Lengths a packed row of one is padded to, so whole-layer CUDA graphs capture once per length
+# (``halo/models/decoder_layer_graphs.py``): a row at the offline GRPO reference row's caps (a 512-token prompt and
+# its data's 1,083-token longest completion) fits under the last.
+ONE_ROW_BUCKETS = (512, 768, 1024, 1280, 1600)
+
+
+def one_row_bucket(tokens: int) -> int | None:
+    """The shortest bucket longer than ``tokens``: the padding is a segment of its own, of at least one token."""
+    return next((bucket for bucket in ONE_ROW_BUCKETS if bucket > tokens), None)
+
+
+def pad_to_bucket(packed: PackedCompletionRows, bucket: int) -> PackedCompletionRows:
+    """A packed row of one with a second segment of token 0 up to ``bucket`` tokens, its positions from 0, and
+    ``bucket`` as the varlen maximum. Attention keeps the segments apart and the head reads only ``scored_index``, so
+    the row's log-probs and gradients do not see the padding. Device ops only: no host copy."""
+    tail = bucket - packed.tokens
+    positions = torch.arange(tail, device=packed.position_ids.device, dtype=packed.position_ids.dtype)
+    cu_seq_lens = F.pad(packed.varlen["cu_seq_lens_q"], (0, 1), value=bucket)
+    return PackedCompletionRows(
+        input_ids=F.pad(packed.input_ids, (0, tail), value=0),
+        position_ids=torch.cat([packed.position_ids, positions.unsqueeze(0)], dim=1),
+        varlen={
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": bucket,
+            "max_length_k": bucket,
+        },
+        scored_index=packed.scored_index,
+        targets=packed.targets,
+        window_index=packed.window_index,
+        tokens=bucket,
+        scored=packed.scored,
+    )
+
+
 def scatter_completion_window(values: torch.Tensor, packed: PackedCompletionRows, rows: int, width: int):
     """``[scored]`` per-token values back into the ``[rows, width]`` completion window, zero at the padding, which
     every consumer masks."""

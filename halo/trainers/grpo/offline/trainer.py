@@ -14,6 +14,7 @@ checkpoints them; CP owns token shards of the same rows, and every micro-batch d
 step's denominator."""
 
 import contextlib
+import gc
 import logging
 from collections.abc import Callable, Iterator
 from typing import Any, Union
@@ -50,7 +51,19 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.budgeted_checkpointing import ACTIVATION_BYTES, CheckpointBudget, build_checkpoint_budget
+from halo.models.budgeted_checkpointing import (
+    ACTIVATION_BYTES,
+    CheckpointBudget,
+    budget_refusals,
+    build_checkpoint_budget,
+)
+from halo.models.decoder_layer_graphs import (
+    WARMUP_CALLS,
+    bound_layers,
+    capture_without_collecting,
+    graph_scope,
+    scope_layer_graphs,
+)
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
@@ -70,9 +83,13 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_token_objective,
 )
 from halo.trainers.grpo.offline.completion_packing import (
+    ONE_ROW_BUCKETS,
     VARLEN_ATTN_IMPLEMENTATIONS,
+    PackedCompletionRows,
     offline_grpo_packing_enabled,
+    one_row_bucket,
     pack_completion_rows,
+    pad_to_bucket,
     scatter_completion_window,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
@@ -301,6 +318,10 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._packs_completion_rows = self._completion_packing_applies()
         self._checkpoint_budget: CheckpointBudget | None | bool = False
+        # Scoring forwards vary in length but for a row of one padded to a bucket: only that call captures.
+        scope_layer_graphs(self.accelerator.unwrap_model(self.model))
+        self._pads_one_row = self._one_row_graphs_apply()
+        self._one_row_buckets_captured = False
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
@@ -458,17 +479,64 @@ class OfflineGRPOTrainer(
 
     def _packed_completion_logps(self, model, packed, rows: int, logits_to_keep: int):
         """The full-logits scorer over the batch packed into one row (``completion_packing``): the same model call and
-        TRL kernel, with no padding position forwarded and only the completion-predicting positions through the head."""
+        TRL kernel, with no padding position forwarded and only the completion-predicting positions through the head.
+        A training row of one pads to its bucket and replays the decoder layers' CUDA graphs."""
+        scope = contextlib.nullcontext()
+        bucket = one_row_bucket(packed.tokens) if rows == 1 and self._pads_one_row else None
+        if bucket is not None and model.training and torch.is_grad_enabled():
+            if not self._one_row_buckets_captured:
+                self._capture_one_row_buckets(model)
+            packed, scope = pad_to_bucket(packed, bucket), graph_scope()
+        with scope:
+            logits = self._packed_forward(model, packed)
+        logps = selective_log_softmax(logits, packed.targets)[0]
+        return scatter_completion_window(logps, packed, rows, logits_to_keep)
+
+    def _packed_forward(self, model, packed: PackedCompletionRows) -> torch.Tensor:
         with self._checkpointing_budget(model, packed.tokens, packed.scored):
-            logits = model(
+            return model(
                 input_ids=packed.input_ids,
                 position_ids=packed.position_ids,
                 logits_to_keep=packed.scored_index,
                 use_cache=False,
                 **packed.varlen,
             ).logits
-        logps = selective_log_softmax(logits, packed.targets)[0]
-        return scatter_completion_window(logps, packed, rows, logits_to_keep)
+
+    def _capture_one_row_buckets(self, model) -> None:
+        """Every bucket captured at the first bucketed forward, before it scores: through the call a row makes, one
+        ``gc.collect()`` per bucket, nothing kept and no gradient written. Lazily, a bucket first met inside the
+        measured steps would capture there."""
+        self._one_row_buckets_captured = True
+        device = next(model.parameters()).device
+        for bucket in ONE_ROW_BUCKETS:
+            length = bucket // 2
+            cu_seq_lens = torch.tensor([0, length], dtype=torch.int32, device=device)
+            row = PackedCompletionRows(
+                input_ids=torch.zeros(1, length, dtype=torch.long, device=device),
+                position_ids=torch.arange(length, device=device).unsqueeze(0),
+                varlen={"cu_seq_lens_q": cu_seq_lens, "cu_seq_lens_k": cu_seq_lens},
+                scored_index=torch.arange(length - 1, length, device=device),
+                targets=torch.zeros(1, 1, dtype=torch.long, device=device),
+                window_index=torch.zeros(1, dtype=torch.long, device=device),
+                tokens=length,
+                scored=1,
+            )
+            row = pad_to_bucket(row, bucket)
+            gc.collect()
+            with graph_scope(), capture_without_collecting():
+                for _ in range(WARMUP_CALLS + 1):
+                    self._packed_forward(model, row)
+        logger.info("Offline GRPO captured a row of one's decoder layers at %s tokens", ONE_ROW_BUCKETS)
+
+    def _one_row_graphs_apply(self) -> bool:
+        """A row of one pads to a bucket only where its decoder layers replay from CUDA graphs: packed scoring on
+        CUDA, layers bound (``HALO_LAYER_GRAPHS``) and left uncheckpointed by the budget, or checkpointing off."""
+        if not (self._packs_completion_rows and torch.cuda.is_available()):
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if not bound_layers(unwrapped):
+            return False
+        return not self.args.gradient_checkpointing or not budget_refusals(unwrapped, self.args)
 
     def _completion_packing_applies(self) -> bool:
         """Packed scoring takes the full-logits path on one model replica per process, over a varlen FlashAttention

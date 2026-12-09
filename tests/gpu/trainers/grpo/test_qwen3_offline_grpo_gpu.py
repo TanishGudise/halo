@@ -18,11 +18,12 @@ from transformers import AutoConfig, Qwen3ForCausalLM
 
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.models import decoder_layer_graphs as graphs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.budgeted_checkpointing import layer_saved_bytes_per_token
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_token_objective
-from halo.trainers.grpo.offline.completion_packing import pack_completion_rows
+from halo.trainers.grpo.offline.completion_packing import ONE_ROW_BUCKETS, pack_completion_rows
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.harness import gpu_test_main, record_check
 
@@ -55,11 +56,13 @@ def _batch(step: int, rows: int, vocab: int) -> dict:
     return {"ids": ids.cuda(), "mask": mask.cuda(), "width": width, "advantages": rewards.cuda()}
 
 
-def _scorer(*, packs: bool, budget: bool):
+def _scorer(*, packs: bool, budget: bool, pads: bool = False):
     me = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
     me._use_chunked_grpo_logprobs = False
     me._pp_runner = None
     me._packs_completion_rows = packs
+    me._pads_one_row = pads
+    me._one_row_buckets_captured = False
     me._checkpoint_budget = False if budget else None
     me.accelerator = types.SimpleNamespace(unwrap_model=lambda model: model)
     me.args = types.SimpleNamespace(
@@ -84,9 +87,9 @@ def _loss(scorer, model, batch):
     )
 
 
-def _train(model, initial, *, packs: bool, budget: bool, rows: int, steps: int = STEPS) -> dict:
+def _train(model, initial, *, packs: bool, budget: bool, rows: int, steps: int = STEPS, pads: bool = False) -> dict:
     model.load_state_dict(initial)
-    scorer = _scorer(packs=packs, budget=budget)
+    scorer = _scorer(packs=packs, budget=budget, pads=pads)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.0, foreach=True)
     torch.cuda.reset_peak_memory_stats()
     losses, times = [], []
@@ -107,6 +110,7 @@ def _train(model, initial, *, packs: bool, budget: bool, rows: int, steps: int =
     return {
         "losses": losses,
         "step_ms": statistics.median(times[2:]),
+        "first_step_ms": times[0],
         "peak_gib": torch.cuda.max_memory_allocated() / GIB,
         "budget": scorer._checkpoint_budget,
     }
@@ -239,6 +243,33 @@ def run(ctx) -> dict:
         "one_row_packed_losses_stay_inside_the_kit_tolerances",
         one_row_packed_losses_stay_inside_the_kit_tolerances,
     )
+    # Last: the bound layers keep their graphs. A row of one pads to its bucket and replays them, every bucket
+    # captured in the first step's scorer call.
+    assert graphs.install_layer_graphs(model, model.config) == model.config.num_hidden_layers
+    graphs.scope_layer_graphs(model)
+    graphed_b1 = _train(model, initial, packs=True, budget=True, rows=1, pads=True)
+    captured = graphs.captured_layers(model)
+
+    def one_row_graphs_stay_inside_the_kit_tolerances() -> None:
+        base, head, other = padded_b1["losses"], graphed_b1["losses"], budget_b1["losses"]
+        assert abs(head[0] - base[0]) <= 0.01 * abs(base[0]), (head[0], base[0])
+        base_mean, head_mean = statistics.fmean(base[1:]), statistics.fmean(head[1:])
+        noise = abs(statistics.fmean(other[1:]) - base_mean)
+        allowed = max(0.005 * abs(base_mean), 4 * noise)
+        assert abs(head_mean - base_mean) <= allowed, (head_mean, base_mean, allowed)
+
+    def one_row_graphs_capture_every_bucket_inside_65_gib() -> None:
+        expected = model.config.num_hidden_layers * len(ONE_ROW_BUCKETS)
+        assert captured == expected, (captured, expected, graphs.refusals(model))
+        assert graphed_b1["peak_gib"] <= 65.0, graphed_b1["peak_gib"]
+
+    record_check(
+        checks, "one_row_graphs_stay_inside_the_kit_tolerances", one_row_graphs_stay_inside_the_kit_tolerances
+    )
+    record_check(
+        checks, "one_row_graphs_capture_every_bucket_inside_65_gib", one_row_graphs_capture_every_bucket_inside_65_gib
+    )
+    metrics["batch_1_graphs"] = {"captured_layers": captured, "refusals": graphs.refusals(model)}
     metrics["batch_8"] = {
         name: {key: value for key, value in run.items() if key != "budget"}
         for name, run in (
@@ -254,11 +285,13 @@ def run(ctx) -> dict:
             ("padded_full_checkpointing", padded_b1),
             ("padded_budgeted", budget_b1),
             ("packed_budgeted", packed_b1),
+            ("packed_bucketed_graphs", graphed_b1),
         )
     }
     metrics["speedup"] = {
         "batch_8": padded_a["step_ms"] / packed["step_ms"],
         "batch_1": padded_b1["step_ms"] / packed_b1["step_ms"],
+        "batch_1_graphs": padded_b1["step_ms"] / graphed_b1["step_ms"],
     }
     return {"checks": checks, "metrics": metrics}
 
