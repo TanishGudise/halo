@@ -1552,10 +1552,12 @@ def _run_ssd_forward(
         num_stages=2,
     )
 
-    # 3. Chunk final states [B, C, H, P, N]
+    # 3. Chunk final states [B, C, H, P, N] (64x64x32 w8 s1 under ieee -> 0 spills on sm_90a/100a/103a)
     chunk_states = torch.empty((batch, n_chunks, n_heads, head_dim, state_size), device=device, dtype=torch.float32)
     num_p = triton.cdiv(head_dim, block_p)
     num_n = triton.cdiv(state_size, block_n)
+    ieee_warps = 8 if fp32_dot_prec == "ieee" else 4
+    ieee_stages = 1 if fp32_dot_prec == "ieee" else 2
     _ssd_chunk_state_fwd_kernel[(batch * n_chunks, n_heads, num_p * num_n)](
         x_c,
         B_c,
@@ -1590,8 +1592,8 @@ def _run_ssd_forward(
         BLOCK_K=inner_k,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=2,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
 
     # 4. Inter-chunk state passing
@@ -1633,11 +1635,9 @@ def _run_ssd_forward(
     )
     del chunk_states
 
-    # 5. Fused off-chunk + intra-chunk diagonal + residual output (64x32 under ieee -> 0 spills on sm_90a/100a/103a)
-    scan_bp = _block_size(head_dim, 32 if fp32_dot_prec == "ieee" else 64)
-    scan_num_p = triton.cdiv(head_dim, scan_bp)
+    # 5. Fused off-chunk + intra-chunk diagonal + residual output (64x64 w8 s1 under ieee -> 0 spills on sm_90a/100a/103a)
     out = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
-    _ssd_chunk_scan_fwd_kernel[(batch * n_chunks, n_heads, num_m * scan_num_p)](
+    _ssd_chunk_scan_fwd_kernel[(batch * n_chunks, n_heads, num_m * num_p)](
         x_c,
         cb,
         C_c,
@@ -1679,13 +1679,13 @@ def _run_ssd_forward(
         CHUNK_SIZE=chunk_size,
         HAS_SEQ_IDX=has_seq,
         BLOCK_M=block_m,
-        BLOCK_P=scan_bp,
+        BLOCK_P=block_p,
         BLOCK_K=inner_k,
         BLOCK_N=inner_n,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=1 if fp32_dot_prec == "ieee" else 2,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
     del cb
 
@@ -1795,7 +1795,9 @@ def _run_ssd_backward(
         num_stages=2,
     )
 
-    # 2. Local dprev_states from y_off
+    # 2. Local dprev_states from y_off (64x64x32 w8 s1 under ieee -> 0 spills on sm_90a/100a/103a)
+    ieee_warps = 8 if fp32_dot_prec == "ieee" else 4
+    ieee_stages = 1 if fp32_dot_prec == "ieee" else 2
     dprev_local = torch.empty_like(prev_states)
     _ssd_bwd_dprev_states_kernel[(batch * n_chunks, n_heads, num_p * num_n)](
         dout_c,
@@ -1830,8 +1832,8 @@ def _run_ssd_backward(
         BLOCK_M=inner_m,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=2,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
 
     # 3. Reverse inter-chunk state passing -> dchunk_states, dda_end_pass, optional dinit_states
@@ -1880,11 +1882,13 @@ def _run_ssd_backward(
     dda_end_pass = dda_end_partial.sum(dim=-1)
     del dda_end_partial
 
-    # 4. Group-shared dCB (32x32x32 + num_stages=2 -> 0 spills on sm_90a/100a/103a)
-    dcb_bm = _block_size(chunk_size, 32)
-    dcb_bk = _block_size(chunk_size, 32)
+    # 4. Group-shared dCB (64x64x32 w8 s1 under ieee -> 0 spills & 125 regs; 32x32x32 w4 s2 under tf32)
+    dcb_bm = _block_size(chunk_size, 64 if dcb_dot_prec == "ieee" else 32)
+    dcb_bk = _block_size(chunk_size, 64 if dcb_dot_prec == "ieee" else 32)
     dcb_num_m = triton.cdiv(chunk_size, dcb_bm)
     dcb_num_k = triton.cdiv(chunk_size, dcb_bk)
+    dcb_warps = 8 if dcb_dot_prec == "ieee" else 4
+    dcb_stages = 1 if dcb_dot_prec == "ieee" else 2
     dcb = torch.empty((batch, n_chunks, n_groups, chunk_size, chunk_size), device=device, dtype=torch.float32)
     _ssd_bwd_dcb_kernel[(batch * n_chunks, n_groups, dcb_num_m * dcb_num_k)](
         dout_c,
@@ -1920,14 +1924,14 @@ def _run_ssd_backward(
         BLOCK_P=inner_p,
         INPUT_PRECISION=dcb_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=2,
+        num_warps=dcb_warps,
+        num_stages=dcb_stages,
     )
 
-    # 5. dx + per-p-tile partials for ddt_direct, dda_pos, dD, dda_state_end (32x32x32 under ieee -> 0 spills)
-    dx_bk = _block_size(chunk_size, 32)
+    # 5. dx + per-p-tile partials (64x64 w8 s1 under ieee -> 0 spills & dx_num_p=1, skipping 46 .sum(dim=3) ops/step)
+    dx_bk = _block_size(chunk_size, 64 if fp32_dot_prec == "ieee" else 32)
     dx_bm = _block_size(chunk_size, 32)
-    dx_bp = _block_size(head_dim, 32 if fp32_dot_prec == "ieee" else 64)
+    dx_bp = _block_size(head_dim, 64)
     dx_num_k = triton.cdiv(chunk_size, dx_bk)
     dx_num_p = triton.cdiv(head_dim, dx_bp)
     dx = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=x.dtype)
@@ -1999,8 +2003,8 @@ def _run_ssd_backward(
         BLOCK_N=inner_n,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=1 if fp32_dot_prec == "ieee" else 2,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
     del cb
 
@@ -2049,13 +2053,12 @@ def _run_ssd_backward(
     ddt_bias = ddt_bias_part.sum(dim=(0, 1)) if has_dt_bias else None
     del ddt_direct, dda_pos, dda_end_total, da_part
 
-    # 7. Group-accumulated dC and dB (split kernels; 32x32x32 num_stages=1 under ieee -> 0 spills on sm_90a/100a/103a)
-    bc_bq = _block_size(chunk_size, 32)
+    # 7. Group-accumulated dC and dB (64x64 w8 s1 under ieee -> 0 spills & 122-128 regs; 32x64 w4 s2 under tf32)
+    bc_bq = _block_size(chunk_size, 64 if fp32_dot_prec == "ieee" else 32)
     bc_bk = _block_size(chunk_size, 32)
-    bc_bn = _block_size(state_size, 32 if fp32_dot_prec == "ieee" else 64)
+    bc_bn = _block_size(state_size, 64)
     bc_num_q = triton.cdiv(chunk_size, bc_bq)
     bc_num_n = triton.cdiv(state_size, bc_bn)
-    bc_stages = 1 if fp32_dot_prec == "ieee" else 2
     dC = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=C.dtype)
     _ssd_bwd_dc_kernel[(batch * n_chunks, n_groups, bc_num_q * bc_num_n)](
         dcb,
@@ -2103,8 +2106,8 @@ def _run_ssd_backward(
         BLOCK_P=inner_p,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=bc_stages,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
     dB = torch.empty((batch, seq_len, n_groups, state_size), device=device, dtype=B.dtype)
     _ssd_bwd_db_kernel[(batch * n_chunks, n_groups, bc_num_q * bc_num_n)](
@@ -2154,8 +2157,8 @@ def _run_ssd_backward(
         BLOCK_P=inner_p,
         INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=bc_stages,
+        num_warps=ieee_warps,
+        num_stages=ieee_stages,
     )
     del dcb, dchunk_states
 

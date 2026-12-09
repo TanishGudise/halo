@@ -445,8 +445,9 @@ def test_offline_grpo_packed_vs_per_row_cuda_parity(device: torch.device) -> Non
     )
     max_g_err = per_param_errs[0][1]
     top3 = ", ".join(f"{n}={err:.2e}" for n, err in per_param_errs[:3])
+    bf16_p, fp32_p, _ = _resolve_dot_mode(torch.bfloat16)
     log(
-        f"  offline_grpo_packed ({impl}, ssd_dot_mode={_resolve_dot_mode(torch.bfloat16)}) "
+        f"  offline_grpo_packed ({impl}, ssd_dot=(bf16={bf16_p}, fp32={fp32_p})) "
         f"logps_err={lp_err:.2e}, max_grad_fro_err={max_g_err:.2e} | top3=[{top3}]"
     )
     assert lp_err <= 2e-2, f"packed logps err {lp_err}"
@@ -454,9 +455,12 @@ def test_offline_grpo_packed_vs_per_row_cuda_parity(device: torch.device) -> Non
 
 
 def test_fused_nemotron_rms_norm_gated_cuda_parity_and_ms(device: torch.device) -> None:
-    """Wave-2 fused per-group NemotronHRMSNormGated matches eager in fp32 (<=1e-6) and bf16 (<=1e-3) + times ms."""
+    """Wave-2 fused per-group NemotronHRMSNormGated matches eager in fp32 (<=1e-6) and bf16 (fro<=1e-3, max<=5e-3, <1 ULP) + times ms."""
     stock_forward = NemotronHRMSNormGated.forward.__wrapped__
-    for dtype, fwd_tol, bwd_tol in ((torch.float32, 1e-6, 1e-5), (torch.bfloat16, 1e-3, 5e-3)):
+    for dtype, fwd_max_tol, fwd_fro_tol, bwd_tol in (
+        (torch.float32, 1e-6, 1e-6, 1e-5),
+        (torch.bfloat16, 5e-3, 1e-3, 5e-3),
+    ):
         for with_gate in (True, False):
             gen = torch.Generator(device="cpu").manual_seed(_SEED + int(with_gate))
             x_base = torch.randn(1, 1024, 4096, generator=gen, dtype=dtype).to(device)
@@ -481,14 +485,21 @@ def test_fused_nemotron_rms_norm_gated_cuda_parity_and_ms(device: torch.device) 
             y_tr.backward(dy)
 
             y_err = max_abs_rel_err(y_tr.float(), y_ref.float())
+            y_fro = fro_rel_err(y_tr.float(), y_ref.float())
             dx_err = fro_rel_err(x_tr.grad.float(), x_ref.grad.float())
             dw_err = fro_rel_err(w_tr.grad.float(), dw_ref.float())
             dg_err = fro_rel_err(g_tr.grad.float(), g_ref.grad.float()) if with_gate else 0.0
             log(
                 f"  rms_norm_gated ({dtype}, gate={with_gate}) "
-                f"y_err={y_err:.2e} dx={dx_err:.2e} dg={dg_err:.2e} dw={dw_err:.2e}"
+                f"y_max={y_err:.2e} y_fro={y_fro:.2e} dx={dx_err:.2e} dg={dg_err:.2e} dw={dw_err:.2e}"
             )
-            assert y_err <= fwd_tol and dx_err <= bwd_tol and dw_err <= bwd_tol and dg_err <= bwd_tol
+            assert (
+                y_err <= fwd_max_tol
+                and y_fro <= fwd_fro_tol
+                and dx_err <= bwd_tol
+                and dw_err <= bwd_tol
+                and dg_err <= bwd_tol
+            )
 
     # Per-layer timing at Nemotron-3.5-Lightning geometry (1x4096x4096, group_size=512, bf16)
     x_b = torch.randn(1, 4096, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
