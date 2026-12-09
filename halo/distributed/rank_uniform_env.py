@@ -25,6 +25,10 @@ from halo.env import (
     store_timeout,
     weight_sync_gather_ahead,
 )
+from halo.kernels.fp32_expert_prefetch import (
+    MISTRAL4_EXPERT_PREFETCH_ENV,
+    mistral4_expert_prefetch_enabled,
+)
 from halo.kernels.grad_norm import fused_grad_norm_enabled
 from halo.kernels.mistral4_fused_ops import (
     EP_SHARED_OVERLAP_BWD_ENV,
@@ -75,6 +79,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
         MISTRAL4_FUSED_OPS_ENV: mistral4_fused_ops_enabled(),
         MISTRAL4_FAST_FLCE_ENV: mistral4_fast_flce_enabled(),
+        MISTRAL4_EXPERT_PREFETCH_ENV: mistral4_expert_prefetch_enabled(),
         MISTRAL4_ADAPTIVE_GC_ENV: mistral4_adaptive_gc_enabled(),
         MISTRAL4_SAC_ENV: mistral4_sac_enabled(),
         MISTRAL4_GC_SAFETY_GIB_ENV: mistral4_gc_safety_gib(),

@@ -97,17 +97,22 @@ def plan_mistral4_gc_tiers(
     *,
     safety_gib: float = _DEFAULT_SAFETY_GIB,
     sac_enabled: bool = True,
+    extra_static_gib: float = 0.0,
+    moe_skew_factor: float = 1.0,
 ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """Deterministically partition ``range(num_layers)`` into ``(unckpt, sac, full)`` tiers.
 
-    Reserves steady-state ``4 * param_gib + 10`` GiB (weights + grads + AdamW m/v + DeepEP/NCCL overhead) plus
-    ``safety_gib`` so Step 1 never over-allocates before optimizer states materialize.
+    Reserves steady-state ``4 * param_gib + 10 + extra_static_gib`` GiB (weights + grads + AdamW m/v + DeepEP/NCCL
+    overhead + double-buffered expert prefetch slots) plus ``safety_gib`` so Step 1 never over-allocates before
+    optimizer states materialize. ``moe_skew_factor`` scales per-layer MoE activation estimates to cover worst-case
+    EP routing skew (e.g. ``1.25`` for +25% skew).
     """
     if num_layers <= 0:
         return frozenset(), frozenset(), frozenset()
 
     tokens_k = max(n_tokens, 1) / 1024.0
-    static_gib = 4.0 * max(param_gib, 0.0) + _STATIC_OVERHEAD_GIB
+    skew = max(float(moe_skew_factor), 1.0)
+    static_gib = 4.0 * max(param_gib, 0.0) + _STATIC_OVERHEAD_GIB + max(extra_static_gib, 0.0)
     base_full_gib = num_layers * _FULL_GC_GIB_PER_1K * tokens_k
     remaining = total_mem_gib - static_gib - safety_gib - base_full_gib
 
@@ -119,7 +124,7 @@ def plan_mistral4_gc_tiers(
     full: set[int] = set(range(num_layers))
 
     if sac_enabled:
-        sac_cost = _SAC_DELTA_GIB_PER_1K * tokens_k
+        sac_cost = _SAC_DELTA_GIB_PER_1K * skew * tokens_k
         # Pass 1: upgrade layers from full GC -> SAC (keeps MoE/DeepEP uncheckpointed, highest wall-time ROI).
         for idx in range(num_layers):
             if remaining >= sac_cost:
@@ -138,7 +143,7 @@ def plan_mistral4_gc_tiers(
             else:
                 break
     else:
-        full_upgrade_cost = (_SAC_DELTA_GIB_PER_1K + _ATTN_DELTA_GIB_PER_1K) * tokens_k
+        full_upgrade_cost = (_SAC_DELTA_GIB_PER_1K * skew + _ATTN_DELTA_GIB_PER_1K) * tokens_k
         for idx in range(num_layers):
             if remaining >= full_upgrade_cost:
                 full.remove(idx)

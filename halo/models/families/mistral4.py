@@ -19,6 +19,10 @@ from liger_kernel.transformers.functional import liger_fused_linear_cross_entrop
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from halo.env import env_flag
+from halo.kernels.fp32_expert_prefetch import (
+    FP32ExpertPrefetcher,
+    mistral4_expert_prefetch_enabled,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.mistral4_fused_ops import (
     fused_mistral4_mla_k_rope_expand,
@@ -357,6 +361,50 @@ def _cached_rank_uniform_param_gib(model: mistral4_modeling.Mistral4Model, devic
     return local_gib
 
 
+def _ensure_mistral4_expert_prefetcher(
+    model: mistral4_modeling.Mistral4Model,
+    layers: nn.ModuleList | list[nn.Module],
+) -> FP32ExpertPrefetcher | None:
+    """Attach a shared 2-slot double-buffered ``fp32 -> bf16`` prefetcher across Mistral-4's FP32 EP layers."""
+    if not mistral4_expert_prefetch_enabled():
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None and hasattr(mlp, "_expert_prefetcher"):
+                mlp._expert_prefetcher = None
+                mlp._expert_prefetch_layer_idx = -1
+        return None
+    cached: FP32ExpertPrefetcher | None = getattr(model, "_halo_expert_prefetcher", None)
+    if cached is not None:
+        return cached
+    ep_layers = [getattr(layer, "mlp", None) for layer in layers]
+    if not ep_layers or not all(
+        mlp is not None
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "_lowp", None) is None
+        and hasattr(mlp, "gate_up_proj")
+        and hasattr(mlp, "down_proj")
+        and mlp.gate_up_proj.dtype == torch.float32
+        and mlp.down_proj.dtype == torch.float32
+        for mlp in ep_layers
+    ):
+        return None
+    ref_gu = ep_layers[0].gate_up_proj.shape
+    ref_dn = ep_layers[0].down_proj.shape
+    if not all(mlp.gate_up_proj.shape == ref_gu and mlp.down_proj.shape == ref_dn for mlp in ep_layers):
+        return None
+    prefetcher = FP32ExpertPrefetcher(ep_layers, ("gate_up_proj", "down_proj"))
+    for idx, mlp in enumerate(ep_layers):
+        mlp._expert_prefetcher = prefetcher
+        mlp._expert_prefetch_layer_idx = idx
+    model._halo_expert_prefetcher = prefetcher
+    if is_global_main_process():
+        logger.info(
+            f"Mistral4 FP32 expert double-buffered prefetch active across {len(ep_layers)} layers "
+            f"({prefetcher.buffer_bytes() / (1024.0**3):.2f} GiB reusable 2-slot BF16 ring, 0 saved BF16 copies)."
+        )
+    return prefetcher
+
+
 def _adaptive_gc_mistral4_model_forward(
     self: mistral4_modeling.Mistral4Model,
     input_ids: torch.LongTensor | None = None,
@@ -367,10 +415,17 @@ def _adaptive_gc_mistral4_model_forward(
     use_cache: bool | None = None,
     **kwargs: Any,
 ):
-    """VRAM-aware 3-tier adaptive GC/SAC over ``Mistral4Model.layers`` during CUDA training."""
+    """VRAM-aware 3-tier adaptive GC/SAC + side-stream FP32 expert prefetch over ``Mistral4Model.layers``."""
     layers = self.layers[: self.config.num_hidden_layers]
     gc_active = any(getattr(layer, "gradient_checkpointing", False) for layer in layers)
     ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+
+    prefetcher = None
+    if self.training and cache is None and not use_cache and ref_tensor is not None and ref_tensor.is_cuda:
+        prefetcher = _ensure_mistral4_expert_prefetcher(self, layers)
+        if prefetcher is not None:
+            prefetcher.begin_forward()
+
     if (
         not self.training
         or not gc_active
@@ -395,6 +450,7 @@ def _adaptive_gc_mistral4_model_forward(
     plan_tokens = current_mistral4_gc_plan_tokens(local_tokens)
     total_mem_gib = torch.cuda.get_device_properties(ref_tensor.device).total_memory / (1024.0**3)
     param_gib = _cached_rank_uniform_param_gib(self, ref_tensor.device)
+    prefetch_gib = prefetcher.buffer_bytes() / (1024.0**3) if prefetcher is not None else 0.0
     unckpt, sac, _full = plan_mistral4_gc_tiers(
         len(layers),
         plan_tokens,
@@ -402,6 +458,8 @@ def _adaptive_gc_mistral4_model_forward(
         param_gib,
         safety_gib=mistral4_gc_safety_gib(),
         sac_enabled=mistral4_sac_enabled(),
+        extra_static_gib=prefetch_gib,
+        moe_skew_factor=1.25 if prefetcher is not None else 1.0,
     )
 
     if not unckpt and not sac:

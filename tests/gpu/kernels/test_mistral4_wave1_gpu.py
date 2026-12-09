@@ -21,7 +21,15 @@ import transformers.models.mistral4.modeling_mistral4 as m4
 from transformers import Mistral3Config, Mistral3ForConditionalGeneration, Mistral4Config, Mistral4ForCausalLM
 
 from halo.env import offline_grpo_packed_enabled
+from halo.kernels.fp32_expert_prefetch import (
+    FP32ExpertPrefetcher,
+    cast_bf16_to_fp32_stream,
+    cast_fp32_to_bf16_into,
+    mistral4_expert_prefetch_enabled,
+    prefetched_fp32_grouped_mm,
+)
 from halo.kernels.grad_norm import fused_grad_norm_enabled, sum_of_squares
+from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.mistral4_fused_ops import (
     ep_shared_overlap_bwd_enabled,
     fused_mistral4_mla_k_rope_expand,
@@ -37,6 +45,8 @@ from halo.models.families.mistral4_sac import (
     mistral4_gc_safety_gib,
     mistral4_sac_enabled,
 )
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.param_groups import decay_groups
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.harness import gpu_test_main, record_check
@@ -53,6 +63,7 @@ def test_clean_zero_env_defaults() -> None:
     assert mistral4_fast_flce_enabled() is True
     assert mistral4_adaptive_gc_enabled() is True
     assert mistral4_sac_enabled() is True
+    assert mistral4_expert_prefetch_enabled() is True
     assert mistral4_gc_safety_gib() == 14.0
     assert ep_shared_overlap_bwd_enabled() is True
     assert offline_grpo_packed_enabled() is True
@@ -315,6 +326,93 @@ def test_adaptive_gc_sac_cuda_parity(device: torch.device) -> None:
     assert loss_err <= 5e-3 and max_g_err <= 2e-2
 
 
+def test_fp32_expert_prefetch_cuda_parity_and_invalidation(device: torch.device) -> None:
+    """Wave-3 double-buffered side-stream fp32->bf16 expert prefetch matches eager grouped_mm bit-for-bit
+    across uncheckpointed + full-GC layers and invalidates cached slots after AdamWBF16.step()."""
+    # 1. Bit-exact 128-bit streaming Triton casts vs ATen .to()
+    src_f32 = torch.randn(4099, device=device, dtype=torch.float32) * 13.0
+    dst_bf16 = torch.empty_like(src_f32, dtype=torch.bfloat16)
+    cast_fp32_to_bf16_into(src_f32, dst_bf16)
+    assert torch.equal(dst_bf16.view(torch.uint16), src_f32.to(torch.bfloat16).view(torch.uint16))
+    dst_f32 = cast_bf16_to_fp32_stream(dst_bf16)
+    assert torch.equal(dst_f32.view(torch.uint32), dst_bf16.to(torch.float32).view(torch.uint32))
+
+    # 2. 4-layer CUDA F.grouped_mm stack (2 uncheckpointed + 2 full-GC recompute) across 2 AdamWBF16 steps
+    class _CudaMoELayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(4, 128, 256, device=device, dtype=torch.float32) * 0.1)
+            self.down_proj = torch.nn.Parameter(torch.randn(4, 128, 128, device=device, dtype=torch.float32) * 0.1)
+
+        def run_eager(self, x: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+            h = grouped_mm(x, self.gate_up_proj.to(torch.bfloat16), offs=offs)
+            g, u = h.chunk(2, dim=-1)
+            return grouped_mm(torch.nn.functional.silu(g) * u, self.down_proj.to(torch.bfloat16), offs=offs)
+
+        def run_prefetch(
+            self, x: torch.Tensor, offs: torch.Tensor, pf: FP32ExpertPrefetcher, idx: int
+        ) -> torch.Tensor:
+            h = prefetched_fp32_grouped_mm(
+                x, self.gate_up_proj, offs, prefetcher=pf, layer_idx=idx, weight_attr="gate_up_proj"
+            )
+            g, u = h.chunk(2, dim=-1)
+            return prefetched_fp32_grouped_mm(
+                torch.nn.functional.silu(g) * u,
+                self.down_proj,
+                offs,
+                prefetcher=pf,
+                layer_idx=idx,
+                weight_attr="down_proj",
+            )
+
+    torch.manual_seed(_SEED)
+    ref_layers = torch.nn.ModuleList([_CudaMoELayer() for _ in range(4)])
+    pf_layers = torch.nn.ModuleList([_CudaMoELayer() for _ in range(4)])
+    pf_layers.load_state_dict(ref_layers.state_dict())
+    prefetcher = FP32ExpertPrefetcher(list(pf_layers), ("gate_up_proj", "down_proj"))
+    opt_ref = AdamWBF16(decay_groups(ref_layers.named_parameters(), set(), 0.0), lr=5e-3)
+    opt_pf = AdamWBF16(decay_groups(pf_layers.named_parameters(), set(), 0.0), lr=5e-3)
+    offs = torch.tensor([16, 32, 48, 64], device=device, dtype=torch.int32)
+
+    for step in range(2):
+        x0 = torch.randn(64, 128, device=device, dtype=torch.bfloat16)
+        dout = torch.randn(64, 128, device=device, dtype=torch.bfloat16)
+        opt_ref.zero_grad(set_to_none=True)
+        opt_pf.zero_grad(set_to_none=True)
+
+        xr = x0.clone().requires_grad_(True)
+        hr = xr
+        for i, layer in enumerate(ref_layers):
+            hr = hr + (
+                torch.utils.checkpoint.checkpoint(layer.run_eager, hr, offs, use_reentrant=False)
+                if i >= 2
+                else layer.run_eager(hr, offs)
+            )
+        hr.backward(dout)
+
+        xp = x0.clone().requires_grad_(True)
+        prefetcher.begin_forward()
+        hp = xp
+        for i, layer in enumerate(pf_layers):
+            hp = hp + (
+                torch.utils.checkpoint.checkpoint(layer.run_prefetch, hp, offs, prefetcher, i, use_reentrant=False)
+                if i >= 2
+                else layer.run_prefetch(hp, offs, prefetcher, i)
+            )
+        hp.backward(dout)
+
+        assert torch.equal(hp.detach(), hr.detach()), f"step={step} CUDA prefetch forward diverged"
+        assert torch.equal(xp.grad, xr.grad), f"step={step} CUDA prefetch dx diverged"
+        for (nr, pr), (_, pp) in zip(ref_layers.named_parameters(), pf_layers.named_parameters(), strict=True):
+            assert torch.equal(pp.grad, pr.grad), f"step={step} CUDA prefetch dw diverged on {nr}"
+
+        opt_ref.step()
+        opt_pf.step()
+        for (nr, pr), (_, pp) in zip(ref_layers.named_parameters(), pf_layers.named_parameters(), strict=True):
+            assert torch.equal(pp.detach(), pr.detach()), f"step={step} post-AdamWBF16 weight diverged on {nr}"
+    log("  mistral4_fp32_expert_prefetch_cuda (4L unckpt+GC, 2 AdamWBF16 steps): 0.0 max diff (bit-exact)")
+
+
 @gpu_test_main(exact_world_size=1, prefix="mistral4_wave1_gpu")
 def run(ctx):
     apply_mistral4_patches()
@@ -338,6 +436,11 @@ def run(ctx):
         checks, "fused_grad_norm_v4_cuda_parity", functools.partial(test_fused_grad_norm_v4_cuda_parity, device)
     )
     record_check(checks, "adaptive_gc_sac_cuda_parity", functools.partial(test_adaptive_gc_sac_cuda_parity, device))
+    record_check(
+        checks,
+        "fp32_expert_prefetch_cuda_parity_and_invalidation",
+        functools.partial(test_fp32_expert_prefetch_cuda_parity_and_invalidation, device),
+    )
     record_check(
         checks,
         "offline_grpo_packed_vs_per_row_cuda_parity",

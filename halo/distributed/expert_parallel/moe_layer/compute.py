@@ -11,6 +11,7 @@ from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
+from halo.kernels.fp32_expert_prefetch import FP32ExpertPrefetcher, prefetched_fp32_grouped_mm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
@@ -51,6 +52,9 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # Optional double-buffered side-stream fp32 -> bf16 expert prefetcher (attached by family forward).
+    _expert_prefetcher: FP32ExpertPrefetcher | None = None
+    _expert_prefetch_layer_idx: int = -1
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -311,7 +315,25 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        prefetcher = self._expert_prefetcher
+        if (
+            prefetcher is not None
+            and self._expert_prefetch_layer_idx >= 0
+            and self._lowp is None
+            and weight.dtype == torch.float32
+            and out_dtype == torch.bfloat16
+            and weight.shape == prefetcher.expected_shape(weight_attr)
+        ):
+            return prefetched_fp32_grouped_mm(
+                x,
+                weight,
+                offs,
+                prefetcher=prefetcher,
+                layer_idx=self._expert_prefetch_layer_idx,
+                weight_attr=weight_attr,
+            )
+        return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,
