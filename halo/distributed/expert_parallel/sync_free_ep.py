@@ -75,13 +75,20 @@ def estimated_sync_free_peak_gib(
     ep_size: int = 8,
     hidden_dim: int = 2688,
     num_moe_layers: int = _NEMOTRON_MOE_LAYERS,
+    extra_static_gib: float = 0.0,
 ) -> float:
     """Conservative full-step HBM peak (GiB) for Nemotron-3.5-Lightning with 52/52 uncheckpointed ``sync_free_ep``."""
     k_tok = max(float(n_tokens), 1.0) / 1000.0
     moe_saved = num_moe_layers * sync_free_moe_unckpt_gib_per_1k(cap_factor) * k_tok
     # Transient all_x + y_partial buffers alive for one MoE layer at a time.
     ag_transient = (2 * ep_size * max(n_tokens, 1) * hidden_dim * 2) / (1024.0**3)
-    return _NEMOTRON_STATIC_GIB + _NEMOTRON_NON_MOE_GIB_PER_1K * k_tok + moe_saved + ag_transient
+    return (
+        _NEMOTRON_STATIC_GIB
+        + float(extra_static_gib)
+        + _NEMOTRON_NON_MOE_GIB_PER_1K * k_tok
+        + moe_saved
+        + ag_transient
+    )
 
 
 def sync_free_ep_fits_hbm(
@@ -92,9 +99,16 @@ def sync_free_ep_fits_hbm(
     ep_size: int = 8,
     hidden_dim: int = 2688,
     min_free_gib: float = _SYNC_FREE_MIN_FREE_GIB,
+    extra_static_gib: float = 0.0,
 ) -> bool:
     """Whether ``sync_free_ep`` stays safely below ``total_mem_gib - min_free_gib`` (``<= 125 GiB`` on 141 GiB H200)."""
-    peak = estimated_sync_free_peak_gib(n_tokens, cap_factor=cap_factor, ep_size=ep_size, hidden_dim=hidden_dim)
+    peak = estimated_sync_free_peak_gib(
+        n_tokens,
+        cap_factor=cap_factor,
+        ep_size=ep_size,
+        hidden_dim=hidden_dim,
+        extra_static_gib=extra_static_gib,
+    )
     return peak <= float(total_mem_gib) - float(min_free_gib)
 
 
@@ -118,6 +132,7 @@ def can_use_sync_free_ep(
     plan_tokens: int,
     *,
     total_mem_gib: float | None = None,
+    extra_static_gib: float = 0.0,
 ) -> bool:
     """Pure, rank-uniform eligibility predicate for zero-sync NVLink EP transport."""
     if not nemotron_sync_free_ep_enabled():
@@ -137,29 +152,90 @@ def can_use_sync_free_ep(
         total_mem_gib,
         ep_size=layer.ep_size,
         hidden_dim=layer.hidden_dim,
+        extra_static_gib=extra_static_gib,
     )
 
 
-class _SyncFreeAllGather(torch.autograd.Function):
-    """Differentiable ``all_gather_into_tensor`` whose backward is ``reduce_scatter_tensor(SUM)``."""
+class _SyncFreePackedAllGather(torch.autograd.Function):
+    """Single-collective packed ``uint8`` ``all_gather_into_tensor`` for ``(flat_pad, weights_pad, experts_pad)``.
+
+    Collapses 3 serial NCCL forward collectives per MoE layer (69 -> 23/step on Nemotron-3.5-Lightning) and
+    transports global expert ids as ``int16`` (4x smaller than ``int64``). Backward launches both exact-dtype
+    ``reduce_scatter_tensor(SUM)`` collectives concurrently with ``async_op=True`` so ``grad_weights`` hides
+    completely behind ``grad_x``.
+    """
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, ep_group: dist.ProcessGroup, ep_size: int) -> torch.Tensor:
+    def forward(
+        ctx,
+        flat_pad: torch.Tensor,
+        weights_pad: torch.Tensor,
+        experts_pad: torch.Tensor,
+        ep_group: dist.ProcessGroup,
+        ep_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.ep_group = ep_group
         ctx.ep_size = ep_size
-        x_contig = x.contiguous()
-        out_shape = (ep_size * x_contig.shape[0], *x_contig.shape[1:])
-        out = torch.empty(out_shape, dtype=x_contig.dtype, device=x_contig.device)
-        dist.all_gather_into_tensor(out, x_contig, group=ep_group)
-        return out
+        ctx.x_dtype = flat_pad.dtype
+        ctx.w_dtype = weights_pad.dtype
+
+        t_rows = flat_pad.shape[0]
+        x_u8 = flat_pad.contiguous().view(torch.uint8).view(t_rows, -1)
+        w_u8 = weights_pad.contiguous().view(torch.uint8).view(t_rows, -1)
+        e_i16 = experts_pad.to(torch.int16).contiguous()
+        e_u8 = e_i16.view(torch.uint8).view(t_rows, -1)
+
+        x_bytes = x_u8.shape[1]
+        w_bytes = w_u8.shape[1]
+        send_buf = torch.cat((x_u8, w_u8, e_u8), dim=1).contiguous()
+        recv_buf = torch.empty((ep_size * t_rows, send_buf.shape[1]), dtype=torch.uint8, device=send_buf.device)
+        dist.all_gather_into_tensor(recv_buf, send_buf, group=ep_group)
+        del send_buf
+
+        all_rows = ep_size * t_rows
+        all_x = recv_buf[:, :x_bytes].contiguous().view(flat_pad.dtype).view(all_rows, *flat_pad.shape[1:])
+        all_weights = (
+            recv_buf[:, x_bytes : x_bytes + w_bytes]
+            .contiguous()
+            .view(weights_pad.dtype)
+            .view(all_rows, *weights_pad.shape[1:])
+        )
+        all_experts = (
+            recv_buf[:, x_bytes + w_bytes :]
+            .contiguous()
+            .view(torch.int16)
+            .view(all_rows, *experts_pad.shape[1:])
+            .to(experts_pad.dtype)
+        )
+        ctx.mark_non_differentiable(all_experts)
+        return all_x, all_weights, all_experts
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        grad_contig = grad_out.contiguous()
-        local_rows = grad_contig.shape[0] // ctx.ep_size
-        grad_in = torch.empty((local_rows, *grad_contig.shape[1:]), dtype=grad_contig.dtype, device=grad_contig.device)
-        dist.reduce_scatter_tensor(grad_in, grad_contig, op=dist.ReduceOp.SUM, group=ctx.ep_group)
-        return grad_in, None, None
+    def backward(ctx, grad_all_x: torch.Tensor | None, grad_all_weights: torch.Tensor | None, _grad_all_experts):
+        grad_x_in = None
+        grad_w_in = None
+        works = []
+        if grad_all_x is not None:
+            gx_contig = grad_all_x.contiguous()
+            local_rows = gx_contig.shape[0] // ctx.ep_size
+            grad_x_in = torch.empty((local_rows, *gx_contig.shape[1:]), dtype=gx_contig.dtype, device=gx_contig.device)
+            work_x = dist.reduce_scatter_tensor(
+                grad_x_in, gx_contig, op=dist.ReduceOp.SUM, group=ctx.ep_group, async_op=True
+            )
+            if work_x is not None:
+                works.append(work_x)
+        if grad_all_weights is not None:
+            gw_contig = grad_all_weights.contiguous()
+            local_rows = gw_contig.shape[0] // ctx.ep_size
+            grad_w_in = torch.empty((local_rows, *gw_contig.shape[1:]), dtype=gw_contig.dtype, device=gw_contig.device)
+            work_w = dist.reduce_scatter_tensor(
+                grad_w_in, gw_contig, op=dist.ReduceOp.SUM, group=ctx.ep_group, async_op=True
+            )
+            if work_w is not None:
+                works.append(work_w)
+        for work in works:
+            work.wait()
+        return grad_x_in, grad_w_in, None, None, None
 
 
 class _SyncFreeReduceScatter(torch.autograd.Function):
@@ -213,16 +289,10 @@ def sync_free_all_gather(
     ep_group: dist.ProcessGroup,
     ep_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather padded tokens, global expert ids, and router weights across ``ep_group`` with zero host syncs."""
-    all_x = _SyncFreeAllGather.apply(flat_pad, ep_group, ep_size)
-    all_weights = _SyncFreeAllGather.apply(weights_pad, ep_group, ep_size)
-    experts_contig = experts_pad.contiguous()
-    all_experts = torch.empty(
-        (ep_size * experts_contig.shape[0], *experts_contig.shape[1:]),
-        dtype=experts_contig.dtype,
-        device=experts_contig.device,
+    """Gather padded tokens, global expert ids, and router weights across ``ep_group`` in 1 collective."""
+    all_x, all_weights, all_experts = _SyncFreePackedAllGather.apply(
+        flat_pad, weights_pad, experts_pad, ep_group, ep_size
     )
-    dist.all_gather_into_tensor(all_experts, experts_contig, group=ep_group)
     return all_x, all_experts, all_weights
 
 

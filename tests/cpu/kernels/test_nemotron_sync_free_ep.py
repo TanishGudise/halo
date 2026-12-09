@@ -9,6 +9,7 @@ import textwrap
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
@@ -23,6 +24,7 @@ from halo.distributed.expert_parallel.sync_free_ep import (
     nemotron_sync_free_ep_enabled,
     nemotron_sync_free_ep_max_tokens,
     pad_rank_tokens,
+    sync_free_all_gather,
     sync_free_capacity,
     sync_free_ep_fits_hbm,
 )
@@ -305,3 +307,54 @@ def test_sync_free_ep_zero_host_syncs_ast():
                     raise AssertionError(f"Host-sync call .{node.func.attr}() found in {label}:{node.lineno}")
                 if isinstance(node.func, ast.Name) and node.func.id in forbidden_attrs:
                     raise AssertionError(f"Host-sync call {node.func.id}() found in {label}:{node.lineno}")
+
+
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch, x_dtype):
+    """Wave 6: sync_free_all_gather issues ONE packed uint8 all_gather_into_tensor (int16 experts, bit-exact unpack)
+    and concurrent async_op=True reduce_scatter_tensor calls in backward."""
+    ep_size = 4
+    ag_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+    rs_calls: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
+    waited: list[int] = []
+
+    class _FakeWork:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def wait(self) -> None:
+            waited.append(self.idx)
+
+    def fake_all_gather(out, inp, group=None):
+        ag_calls.append((tuple(inp.shape), inp.dtype))
+        out.copy_(inp.repeat(ep_size, 1))
+
+    def fake_reduce_scatter(out, inp, op=None, group=None, async_op=False):
+        rs_calls.append((tuple(inp.shape), inp.dtype, bool(async_op)))
+        chunks = inp.view(ep_size, out.shape[0], *out.shape[1:])
+        out.copy_(chunks.sum(dim=0))
+        return _FakeWork(len(rs_calls)) if async_op else None
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", fake_all_gather)
+    monkeypatch.setattr(dist, "reduce_scatter_tensor", fake_reduce_scatter)
+
+    x = torch.randn(7, 33, dtype=x_dtype, requires_grad=True)
+    w = torch.randn(7, 6, dtype=torch.float32, requires_grad=True)
+    e = torch.tensor([[0, 1, 127, 42, -1, 63]] * 7, dtype=torch.int64)
+
+    all_x, all_e, all_w = sync_free_all_gather(x, e, w, ep_group=object(), ep_size=ep_size)
+    assert len(ag_calls) == 1, f"Expected 1 packed all_gather, got {ag_calls}"
+    assert ag_calls[0][1] == torch.uint8
+    assert torch.equal(all_x, x.detach().repeat(ep_size, 1))
+    assert torch.equal(all_w, w.detach().repeat(ep_size, 1))
+    assert torch.equal(all_e, e.repeat(ep_size, 1))
+    assert all_e.dtype == torch.int64
+
+    gx = torch.randn_like(all_x)
+    gw = torch.randn_like(all_w)
+    ((all_x * gx).sum() + (all_w * gw).sum()).backward()
+    assert len(rs_calls) == 2
+    assert all(async_flag for _, _, async_flag in rs_calls)
+    assert waited == [1, 2]
+    assert torch.allclose(x.grad, gx.view(ep_size, 7, 33).sum(dim=0))
+    assert torch.allclose(w.grad, gw.view(ep_size, 7, 6).sum(dim=0))
