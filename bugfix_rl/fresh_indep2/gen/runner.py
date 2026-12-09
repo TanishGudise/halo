@@ -46,9 +46,7 @@ def write_tree(root, files):
 def run_proc(argv):
     """(exit code, observation) in the swe tool format."""
     try:
-        proc = subprocess.run(
-            argv, cwd=WS, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL
-        )
+        proc = subprocess.run(argv, cwd=WS, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
         if isinstance(out, bytes):
@@ -132,8 +130,13 @@ def env_fingerprint():
 
 
 def pytest_cmd(args):
-    proc = subprocess.run(["bash", "-c", "python -m pytest -p no:cacheprovider " + args], cwd=WS,
-                          capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        ["bash", "-c", "python -m pytest -p no:cacheprovider " + args],
+        cwd=WS,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     return {"exit": proc.returncode, "output": (proc.stdout + proc.stderr)[-3000:]}
 
 
@@ -153,8 +156,14 @@ def agent(job):
     added = pytest_cmd("-q " + " ".join(job["new_tests"])) if job["new_tests"] else None
     after = env_fingerprint()
     env_changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-    return {"results": results, "weak": weak, "report": report, "added": added,
-            "env_changed": env_changed, "final": snapshot(WS)}
+    return {
+        "results": results,
+        "weak": weak,
+        "report": report,
+        "added": added,
+        "env_changed": env_changed,
+        "final": snapshot(WS),
+    }
 
 
 def run_probe(root, probe):
@@ -174,7 +183,9 @@ def full(job):
     for rel, entry in sorted(job["final"].items()):
         if "text" not in entry:
             continue  # symlinks are never copied
-        if not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat.replace("**/", "")) for pat in job["editable"]):
+        if not any(
+            fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat.replace("**/", "")) for pat in job["editable"]
+        ):
             continue
         write_tree(root, {rel: entry["text"]})
         copied.append(rel)
@@ -182,10 +193,17 @@ def full(job):
     tests = job["visible_tests"] + sorted(job["hidden"])
     proc = subprocess.run(
         ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-        cwd=root, capture_output=True, text=True, timeout=120,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
-    return {"exit": proc.returncode, "output": (proc.stdout + proc.stderr)[-3000:], "copied": copied,
-            "probe": run_probe(root, job["probe"])}
+    return {
+        "exit": proc.returncode,
+        "output": (proc.stdout + proc.stderr)[-3000:],
+        "copied": copied,
+        "probe": run_probe(root, job["probe"]),
+    }
 
 
 def regress(job):
@@ -198,7 +216,10 @@ def regress(job):
             write_tree(root, {rel: entry["text"]})
     proc = subprocess.run(
         ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *job["new_tests"]],
-        cwd=root, capture_output=True, text=True, timeout=120,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     return {"exit": proc.returncode, "output": (proc.stdout + proc.stderr)[-2000:]}
 
@@ -212,12 +233,22 @@ def initial(job):
     out = {"visible": {"exit": proc.returncode, "output": proc.stdout}, "buggy_probe": run_probe(WS, job["probe"])}
     write_tree(WS, job["hidden"])
     tests = [*job["visible_tests"], *sorted(job["hidden"])]
-    proc = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-                          cwd=WS, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
+        cwd=WS,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     out["buggy_full"] = {"exit": proc.returncode, "output": proc.stdout[-2000:]}
     write_tree(WS, job["fix"])
-    proc = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-                          cwd=WS, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
+        cwd=WS,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     out["fixed_full"] = {"exit": proc.returncode, "output": proc.stdout[-2000:]}
     out["fixed_probe"] = run_probe(WS, job["probe"])
     return out

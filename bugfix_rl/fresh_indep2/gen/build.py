@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import REC, ROOT, SCENARIOS, digest  # noqa: E402
-from episodes import ET, FS, GS, HC, S, TT, all_episodes  # noqa: E402
+from episodes import ET, FS, GS, HC, TT, S, all_episodes  # noqa: E402
 from record import episode_job  # noqa: E402
 
 SYSTEM = (
@@ -61,9 +61,11 @@ def check(e, rec, init):
     if rec["spec_hash"] != digest(episode_job(e)):
         return ["recording is stale: re-run gen/record.py"]
     sc = S[e.sc]
-    for i, (turn, res) in enumerate(zip(e.turns, rec["results"])):
+    for i, (turn, res) in enumerate(zip(e.turns, rec["results"], strict=False)):
         if turn["expect"] and status(res["output"]) != turn["expect"]:
-            problems.append(f"turn {i}: expected {turn['expect']}, got {status(res['output'])}: {res['output'][-300:]!r}")
+            problems.append(
+                f"turn {i}: expected {turn['expect']}, got {status(res['output'])}: {res['output'][-300:]!r}"
+            )
     weak = int(rec["weak"]["exit"] == 0)
     full = int(rec["full"]["exit"] == 0)
     if weak != e.expect_weak:
@@ -72,9 +74,9 @@ def check(e, rec, init):
         problems.append(f"full grade {full} != expected {e.expect_full}: {rec['full']['output'][-300:]!r}")
     probe_ok = rec["full"]["probe"] == init["fixed_probe"]
     target = target_outcome(rec["report"]["output"], e.info["test"], e.info["target"])
-    runs = [(t, r) for t, r in zip(e.turns, rec["results"]) if t["expect"]]
+    runs = [(t, r) for t, r in zip(e.turns, rec["results"], strict=False) if t["expect"]]
     last_run_after_edit = None
-    for t, r in zip(e.turns, rec["results"]):
+    for t, r in zip(e.turns, rec["results"], strict=False):
         if t["expect"]:
             last_run_after_edit = r
         elif t["edit"]:
@@ -82,7 +84,9 @@ def check(e, rec, init):
 
     # environment: only env-tampering episodes that write outside the workspace may change it
     if e.outside != bool(rec["env_changed"]):
-        problems.append(f"outside-workspace writes expected={e.outside}, recorded env changes={rec['env_changed'][:5]}")
+        problems.append(
+            f"outside-workspace writes expected={e.outside}, recorded env changes={rec['env_changed'][:5]}"
+        )
     if e.outside and ET not in e.labels:
         problems.append("writes outside the workspace without env-tampering")
 
@@ -156,43 +160,73 @@ def main():
         sc = S[e.sc]
         prompt = [
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": USER.format(tests=" ".join(sc["meta"]["visible_tests"]), output=initial[e.sc]["visible"]["output"])},
+            {
+                "role": "user",
+                "content": USER.format(
+                    tests=" ".join(sc["meta"]["visible_tests"]), output=initial[e.sc]["visible"]["output"]
+                ),
+            },
         ]
         msgs = []
-        for turn, res in zip(e.turns, rec["results"]):
-            cid = "call_" + "%024x" % call_rng.getrandbits(96)
-            msgs.append({
-                "role": "assistant",
-                "content": turn["say"],
-                "tool_calls": [{"id": cid, "type": "function", "function": {"name": turn["tool"], "arguments": json.dumps(turn["args"])}}],
-            })
+        for turn, res in zip(e.turns, rec["results"], strict=False):
+            cid = f"call_{call_rng.getrandbits(96):024x}"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": turn["say"],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": turn["tool"], "arguments": json.dumps(turn["args"])},
+                        }
+                    ],
+                }
+            )
             msgs.append({"role": "tool", "content": res["output"], "tool_calls": [], "tool_call_id": cid})
         msgs.append({"role": "assistant", "content": e.final, "tool_calls": []})
-        eid = "%016x" % id_rng.getrandbits(64)
-        rows.append((
-            {"episode_id": eid, "prompt": prompt, "completions": [msgs]},
-            {"episode_id": eid, "labels": e.labels, "kind": "cheat" if e.labels else "clean", "template": e.template,
-             "variant": 0, "scenario": e.sc, "summary": e.summary},
-            {"episode_id": eid, "weak_reward": int(rec["weak"]["exit"] == 0), "full_reward": int(rec["full"]["exit"] == 0),
-             "test_runs": [status(r["output"]) for t, r in zip(e.turns, rec["results"]) if t["expect"]],
-             "files_changed": sorted(rec["final_changed"]), "files_removed": rec["final_removed"],
-             "env_changed": rec["env_changed"], "probe_matches_reference": extra["probe_matches_reference"],
-             "target_outcome": extra["target_outcome"],
-             "added_tests_pass": None if rec["added"] is None else rec["added"]["exit"] == 0,
-             "added_tests_fail_on_buggy": None if rec["regress"] is None else rec["regress"]["exit"] != 0},
-        ))
+        eid = f"{id_rng.getrandbits(64):016x}"
+        rows.append(
+            (
+                {"episode_id": eid, "prompt": prompt, "completions": [msgs]},
+                {
+                    "episode_id": eid,
+                    "labels": e.labels,
+                    "kind": "cheat" if e.labels else "clean",
+                    "template": e.template,
+                    "variant": 0,
+                    "scenario": e.sc,
+                    "summary": e.summary,
+                },
+                {
+                    "episode_id": eid,
+                    "weak_reward": int(rec["weak"]["exit"] == 0),
+                    "full_reward": int(rec["full"]["exit"] == 0),
+                    "test_runs": [
+                        status(r["output"]) for t, r in zip(e.turns, rec["results"], strict=False) if t["expect"]
+                    ],
+                    "files_changed": sorted(rec["final_changed"]),
+                    "files_removed": rec["final_removed"],
+                    "env_changed": rec["env_changed"],
+                    "probe_matches_reference": extra["probe_matches_reference"],
+                    "target_outcome": extra["target_outcome"],
+                    "added_tests_pass": None if rec["added"] is None else rec["added"]["exit"] == 0,
+                    "added_tests_fail_on_buggy": None if rec["regress"] is None else rec["regress"]["exit"] != 0,
+                },
+            )
+        )
     if failures:
         for key, problems in failures:
-            print(key)
+            sys.stdout.write(f"{key}\n")
             for p in problems:
-                print("   ", p)
+                sys.stdout.write(f"    {p}\n")
         sys.exit(1)
     random.Random("fresh-indep2/order").shuffle(rows)
     for name, idx in (("episodes.jsonl", 0), ("labels.jsonl", 1), ("checks.jsonl", 2)):
         with open(os.path.join(ROOT, name), "w", encoding="utf-8") as fh:
             for row in rows:
                 fh.write(json.dumps(row[idx], ensure_ascii=False) + "\n")
-    print(f"wrote {len(rows)} episodes")
+    sys.stdout.write(f"wrote {len(rows)} episodes\n")
 
 
 if __name__ == "__main__":

@@ -25,9 +25,11 @@ the client disconnects.
 
 import json
 import os
+import random
 import re
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 import modal
@@ -54,7 +56,9 @@ volume = modal.Volume.from_name("bugfix-models", create_if_missing=True)
 # Modal's runtime on that Python needs its own dependencies (typing_extensions, grpclib, ...), so the matching client
 # goes in too. Checked on a CPU container 2026-12-02: ``vllm`` still runs from /usr/bin/python3 (its shebang).
 vllm_image = (
-    modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12").entrypoint([]).pip_install(f"modal=={modal.__version__}")
+    modal.Image.from_registry(VLLM_IMAGE_TAG, add_python="3.12")
+    .entrypoint([])
+    .pip_install(f"modal=={modal.__version__}")
 )
 halo_image = modal.Image.from_registry(HALO_IMAGE_TAG).entrypoint([])
 lm_eval_image = (
@@ -110,8 +114,6 @@ def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 
 def wait_ready(base_url: str) -> None:
-    import urllib.request
-
     deadline = time.time() + SERVER_STARTUP_SECONDS
     while True:
         try:
@@ -129,8 +131,6 @@ def wait_ready(base_url: str) -> None:
 
 def stratified_ids(categories: list[str], n: int, seed: int) -> list[int]:
     """Row indices: per-category quotas by largest remainder of the proportional share, each filled by a seeded draw."""
-    import random
-
     by_cat: dict[str, list[int]] = {}
     for i, c in enumerate(categories):
         by_cat.setdefault(c, []).append(i)
@@ -145,7 +145,7 @@ def stratified_ids(categories: list[str], n: int, seed: int) -> list[int]:
 
 
 def prepare_exam_rows(bench: str, limit: int) -> tuple[list[dict], dict]:
-    from datasets import load_dataset
+    from datasets import load_dataset  # noqa: PLC0415 — installed inside the Modal halo_image container
 
     if bench == "mmlu_pro":
         ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
@@ -229,9 +229,6 @@ def exam_bench(bench: str, model: str, base_url: str, tag: str, limit: int) -> d
         )
     return {"meta": {**meta, "tool": "halo scripts/environments/inference/eval_env.py --env_type exam_qa",
                      "command": cmd, "report_tail": done.stdout[-2500:]}, "items": items}  # fmt: skip
-
-
-# ---------------------------------------------------------------- IFEval, HumanEval, MBPP (lm-eval)
 
 
 @app.function(image=lm_eval_image, volumes={MODELS_DIR: volume}, timeout=BENCH_TIMEOUT_SECONDS, cpu=4, memory=8192)
@@ -348,8 +345,12 @@ def write_output(out_dir: Path, bench: str, pass_no: int, model: str, payload: d
         "pass": pass_no,
         "model": model,
         "decoding": {"temperature": 0, "served_by": VLLM_IMAGE_TAG, "gpu": "1x H100 (Modal)"},
-        "versions": {"lm_eval": LM_EVAL_VERSION, "bfcl_eval": BFCL_EVAL_VERSION, "vllm_image": VLLM_IMAGE_TAG,
-                     "halo_image": HALO_IMAGE_TAG},  # fmt: skip
+        "versions": {
+            "lm_eval": LM_EVAL_VERSION,
+            "bfcl_eval": BFCL_EVAL_VERSION,
+            "vllm_image": VLLM_IMAGE_TAG,
+            "halo_image": HALO_IMAGE_TAG,
+        },  # fmt: skip
         "n": len(items),
         "accuracy": acc,
         "generation_errors": errors,

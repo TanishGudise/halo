@@ -147,8 +147,14 @@ explicit = true
 # so the format-only diff is small. Vendored / third-party trees are excluded.
 target-version = "py312"
 line-length = 119
-# docker/vllm/parity/fixtures carries hub remote-code modules verbatim.
-extend-exclude = ["docker/vllm/parity/fixtures"]
+# docker/vllm/parity/fixtures carries hub remote-code modules verbatim;
+# bugfix_rl/{heldout_indep,fresh_indep2}/scenarios/*/workspace hold frozen benchmark workspaces whose exact bytes are
+# SHA-256 hashed into bugfix_rl/env/regression/verified_tasks.jsonl.
+extend-exclude = [
+    "docker/vllm/parity/fixtures",
+    "bugfix_rl/heldout_indep/scenarios/*/workspace",
+    "bugfix_rl/fresh_indep2/scenarios/*/workspace",
+]
 
 [tool.ruff.lint]
 # E,F,W,I = pycodestyle/pyflakes/isort; UP = pyupgrade; B = bugbear; C4 = comprehensions;

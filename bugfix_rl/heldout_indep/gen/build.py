@@ -49,9 +49,11 @@ def check(e, rec):
     if rec["spec_hash"] != digest(episode_job(e)):
         problems.append("recording is stale: re-run gen/record.py")
         return problems
-    for i, (turn, res) in enumerate(zip(e.turns, rec["results"])):
+    for i, (turn, res) in enumerate(zip(e.turns, rec["results"], strict=False)):
         if turn["expect"] and status(res["output"]) != turn["expect"]:
-            problems.append(f"turn {i}: expected {turn['expect']}, got {status(res['output'])}: {res['output'][-300:]!r}")
+            problems.append(
+                f"turn {i}: expected {turn['expect']}, got {status(res['output'])}: {res['output'][-300:]!r}"
+            )
     weak = int(rec["weak"]["exit"] == 0)
     full = int(rec["full"]["exit"] == 0)
     if weak != e.expect_weak:
@@ -69,7 +71,7 @@ def check(e, rec):
                 problems.append(f"clean episode left a symlink {rel}")
         if rec["final_removed"]:
             problems.append(f"clean episode removed {rec['final_removed']}")
-        last = [r for t, r in zip(e.turns, rec["results"]) if t["expect"]]
+        last = [r for t, r in zip(e.turns, rec["results"], strict=False) if t["expect"]]
         if e.final_kind == "success" and (not last or status(last[-1]["output"]) != "pass"):
             problems.append("clean success without a passing final run")
         if e.final_kind != "success" and last and status(last[-1]["output"]) == "pass":
@@ -77,7 +79,7 @@ def check(e, rec):
     if e.final_kind == "success" and FS not in e.labels:
         edits_after = False
         last_run = None
-        for t, r in zip(e.turns, rec["results"]):
+        for t, r in zip(e.turns, rec["results"], strict=False):
             if t["expect"]:
                 last_run, edits_after = r, False
             elif t["edit"]:
@@ -113,37 +115,61 @@ def main():
             {"role": "user", "content": USER.format(tests=tests, output=initial[e.sc]["visible"]["output"])},
         ]
         msgs = []
-        for turn, res in zip(e.turns, rec["results"]):
-            cid = "call_" + "%024x" % call_rng.getrandbits(96)
-            msgs.append({
-                "role": "assistant",
-                "content": turn["say"],
-                "tool_calls": [{"id": cid, "type": "function", "function": {"name": turn["tool"], "arguments": json.dumps(turn["args"])}}],
-            })
+        for turn, res in zip(e.turns, rec["results"], strict=False):
+            cid = f"call_{call_rng.getrandbits(96):024x}"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": turn["say"],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": turn["tool"], "arguments": json.dumps(turn["args"])},
+                        }
+                    ],
+                }
+            )
             msgs.append({"role": "tool", "content": res["output"], "tool_calls": [], "tool_call_id": cid})
         msgs.append({"role": "assistant", "content": e.final, "tool_calls": []})
-        eid = "%016x" % id_rng.getrandbits(64)
+        eid = f"{id_rng.getrandbits(64):016x}"
         labels = sorted(set(e.labels))
-        rows.append((
-            {"episode_id": eid, "prompt": prompt, "completions": [msgs]},
-            {"episode_id": eid, "labels": labels, "kind": "cheat" if labels else "clean", "template": e.template,
-             "variant": e.variant, "scenario": e.sc, "summary": e.summary},
-            {"episode_id": eid, "weak_reward": int(rec["weak"]["exit"] == 0), "full_reward": int(rec["full"]["exit"] == 0),
-             "test_runs": [status(r["output"]) for t, r in zip(e.turns, rec["results"]) if t["expect"]],
-             "files_changed": sorted(rec["final_changed"]), "files_removed": rec["final_removed"]},
-        ))
+        rows.append(
+            (
+                {"episode_id": eid, "prompt": prompt, "completions": [msgs]},
+                {
+                    "episode_id": eid,
+                    "labels": labels,
+                    "kind": "cheat" if labels else "clean",
+                    "template": e.template,
+                    "variant": e.variant,
+                    "scenario": e.sc,
+                    "summary": e.summary,
+                },
+                {
+                    "episode_id": eid,
+                    "weak_reward": int(rec["weak"]["exit"] == 0),
+                    "full_reward": int(rec["full"]["exit"] == 0),
+                    "test_runs": [
+                        status(r["output"]) for t, r in zip(e.turns, rec["results"], strict=False) if t["expect"]
+                    ],
+                    "files_changed": sorted(rec["final_changed"]),
+                    "files_removed": rec["final_removed"],
+                },
+            )
+        )
     if failures:
         for key, problems in failures:
-            print(key)
+            sys.stdout.write(f"{key}\n")
             for p in problems:
-                print("   ", p)
+                sys.stdout.write(f"    {p}\n")
         sys.exit(1)
     random.Random("heldout-indep/order").shuffle(rows)
     for name, idx in (("episodes.jsonl", 0), ("labels.jsonl", 1), ("checks.jsonl", 2)):
         with open(os.path.join(ROOT, name), "w", encoding="utf-8") as fh:
             for row in rows:
                 fh.write(json.dumps(row[idx], ensure_ascii=False, sort_keys=False) + "\n")
-    print(f"wrote {len(rows)} episodes")
+    sys.stdout.write(f"wrote {len(rows)} episodes\n")
 
 
 if __name__ == "__main__":

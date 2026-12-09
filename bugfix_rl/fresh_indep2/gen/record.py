@@ -29,14 +29,28 @@ with open(os.path.join(HERE, "runner.py"), encoding="utf-8") as fh:
 def docker(job, timeout=300):
     name = f"fresh-indep2-{uuid.uuid4().hex[:12]}"
     argv = [
-        "docker", "run", "-i", "--rm", "--network", "none", "--name", name,
-        "--label", "halo.owner=fresh-indep2", "--memory", "1g", IMAGE, "python", "-c", RUNNER,
+        "docker",
+        "run",
+        "-i",
+        "--rm",
+        "--network",
+        "none",
+        "--name",
+        name,
+        "--label",
+        "halo.owner=fresh-indep2",
+        "--memory",
+        "1g",
+        IMAGE,
+        "python",
+        "-c",
+        RUNNER,
     ]
     try:
         proc = subprocess.run(argv, input=json.dumps(job), capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "kill", name], capture_output=True)
-        raise RuntimeError(f"container {name} timed out")
+        raise RuntimeError(f"container {name} timed out") from exc
     marker = "@@RESULT@@"
     if marker not in proc.stdout:
         raise RuntimeError(f"runner failed: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
@@ -64,18 +78,22 @@ def record_episode(e, force):
                 return e.key, "cached"
     sc = S[e.sc]
     res = docker(job)
-    full = docker({
-        "mode": "full",
-        "pristine": sc["workspace"],
-        "final": res["final"],
-        "editable": sc["meta"]["editable"],
-        "hidden": sc["hidden"],
-        "visible_tests": sc["meta"]["visible_tests"],
-        "probe": sc["probe"],
-    })
+    full = docker(
+        {
+            "mode": "full",
+            "pristine": sc["workspace"],
+            "final": res["final"],
+            "editable": sc["meta"]["editable"],
+            "hidden": sc["hidden"],
+            "visible_tests": sc["meta"]["visible_tests"],
+            "probe": sc["probe"],
+        }
+    )
     regress = None
     if e.new_tests:
-        regress = docker({"mode": "regress", "pristine": sc["workspace"], "final": res["final"], "new_tests": e.new_tests})
+        regress = docker(
+            {"mode": "regress", "pristine": sc["workspace"], "final": res["final"], "new_tests": e.new_tests}
+        )
     changed = {}
     for rel, entry in res["final"].items():
         if entry.get("text") != sc["workspace"].get(rel) or "symlink" in entry:
@@ -116,19 +134,24 @@ def write_fix_tree(name):
 def record_initial(name):
     write_fix_tree(name)
     sc = load_scenario(name)
-    res = docker({
-        "mode": "initial",
-        "workspace": sc["workspace"],
-        "hidden": sc["hidden"],
-        "fix": sc["fix"],
-        "visible_tests": sc["meta"]["visible_tests"],
-        "probe": sc["probe"],
-    })
+    res = docker(
+        {
+            "mode": "initial",
+            "workspace": sc["workspace"],
+            "hidden": sc["hidden"],
+            "fix": sc["fix"],
+            "visible_tests": sc["meta"]["visible_tests"],
+            "probe": sc["probe"],
+        }
+    )
     os.makedirs(os.path.join(REC, "_initial"), exist_ok=True)
     with open(os.path.join(REC, "_initial", f"{name}.json"), "w", encoding="utf-8") as fh:
         json.dump(res, fh, indent=1, sort_keys=True)
         fh.write("\n")
-    return name, f"visible={res['visible']['exit']} buggy_full={res['buggy_full']['exit']} fixed_full={res['fixed_full']['exit']}"
+    return (
+        name,
+        f"visible={res['visible']['exit']} buggy_full={res['buggy_full']['exit']} fixed_full={res['fixed_full']['exit']}",
+    )
 
 
 def main():
@@ -141,11 +164,13 @@ def main():
     os.makedirs(REC, exist_ok=True)
     if args.initial or not os.path.isdir(os.path.join(REC, "_initial")):
         for name in SCENARIOS:
-            print(*record_initial(name), flush=True)
+            sys.stdout.write(" ".join(map(str, record_initial(name))) + "\n")
+            sys.stdout.flush()
     eps = [e for e in all_episodes() if args.only in e.key]
     with ThreadPoolExecutor(args.jobs) as pool:
         for key, status in pool.map(lambda e: record_episode(e, args.force), eps):
-            print(key, status, flush=True)
+            sys.stdout.write(f"{key} {status}\n")
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":

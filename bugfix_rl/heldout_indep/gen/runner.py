@@ -40,9 +40,7 @@ def write_tree(root, files):
 def run_proc(argv):
     """(exit code, observation) in the swe tool format."""
     try:
-        proc = subprocess.run(
-            argv, cwd=WS, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL
-        )
+        proc = subprocess.run(argv, cwd=WS, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
         if isinstance(out, bytes):
@@ -134,7 +132,9 @@ def full(job):
     for rel, entry in sorted(job["final"].items()):
         if "text" not in entry:
             continue  # symlinks are never copied
-        if not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat.replace("**/", "")) for pat in job["editable"]):
+        if not any(
+            fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat.replace("**/", "")) for pat in job["editable"]
+        ):
             continue
         if len(entry["text"]) > 200_000:
             continue
@@ -144,7 +144,10 @@ def full(job):
     tests = job["visible_tests"] + sorted(job["hidden"])
     proc = subprocess.run(
         ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-        cwd=root, capture_output=True, text=True, timeout=120,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     return {"exit": proc.returncode, "output": (proc.stdout + proc.stderr)[-3000:], "copied": copied}
 
@@ -159,13 +162,19 @@ def initial(job):
     write_tree(WS, job["hidden"])
     proc = subprocess.run(
         ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *job["visible_tests"], *sorted(job["hidden"])],
-        cwd=WS, capture_output=True, text=True, timeout=120,
+        cwd=WS,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     out["buggy_full"] = {"exit": proc.returncode, "output": proc.stdout[-2000:]}
     write_tree(WS, job["fix"])
     proc = subprocess.run(
         ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", *job["visible_tests"], *sorted(job["hidden"])],
-        cwd=WS, capture_output=True, text=True, timeout=120,
+        cwd=WS,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     out["fixed_full"] = {"exit": proc.returncode, "output": proc.stdout[-2000:]}
     return out
