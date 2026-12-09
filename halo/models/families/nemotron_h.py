@@ -15,7 +15,12 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.kernels.nemotron_fused_ops import fused_relu2, nemotron_fused_ops_enabled
+from halo.kernels.nemotron_fused_ops import (
+    fused_nemotron_rms_norm_gated,
+    fused_relu2,
+    nemotron_fused_ops_enabled,
+    supports_fused_nemotron_rms_norm_gated,
+)
 from halo.kernels.nemotron_ssd import (
     nemotron_triton_ssd_enabled,
     supports_triton_ssd,
@@ -340,6 +345,25 @@ def _patch_nemotron_mlp() -> None:
     mlp_cls.forward = forward
 
 
+def _patch_nemotron_rms_norm_gated() -> None:
+    """Use fused per-group Triton ``NemotronHRMSNormGated`` on CUDA across all 23 Mamba layers."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    if getattr(norm_cls.forward, "_halo_fused_rms_norm_gated", False):
+        return
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if hidden_states.is_cuda and supports_fused_nemotron_rms_norm_gated(hidden_states, self.group_size):
+            return fused_nemotron_rms_norm_gated(
+                hidden_states, gate, self.weight, group_size=self.group_size, eps=self.variance_epsilon
+            )
+        return original_forward(self, hidden_states, gate=gate)
+
+    forward._halo_fused_rms_norm_gated = True
+    norm_cls.forward = forward
+
+
 def _patch_nemotron_adaptive_gc() -> None:
     """Install the deterministic rank-uniform 3-tier GC/SAC planner on ``NemotronHModel.forward`` (CUDA only)."""
     model_cls = nemotron_modeling.NemotronHModel
@@ -444,6 +468,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_nemotron_mlp()
+    _patch_nemotron_rms_norm_gated()
     _patch_nemotron_adaptive_gc()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)

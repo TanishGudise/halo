@@ -32,22 +32,33 @@ def nemotron_triton_ssd_enabled() -> bool:
 
 
 def nemotron_ssd_precision() -> str:
-    """Matmul precision mode for Nemotron-H's Triton SSD scan: ``auto`` (``tf32`` for bf16/fp16, ``ieee`` for fp32),
-    ``tf32``, ``ieee``, or ``bf16``."""
+    """Matmul precision mode for Nemotron-H's Triton SSD scan: ``auto`` (strict IEEE-754 ``ieee`` for all 10
+    FP32-operand contractions, lossless ``tf32`` for the 2 pure-BF16 contractions ``C@B^T`` and ``dout@x^T``),
+    ``ieee``, ``tf32``, or ``bf16``."""
     raw = env_str(NEMOTRON_SSD_PRECISION_ENV, "auto").strip().lower()
     if raw not in _VALID_SSD_PRECISIONS:
         raise ValueError(f"{NEMOTRON_SSD_PRECISION_ENV} must be one of {sorted(_VALID_SSD_PRECISIONS)}, got {raw!r}.")
     return raw
 
 
-def _resolve_dot_mode(input_dtype: torch.dtype, precision: str | None = None) -> tuple[str, bool]:
-    """Return ``(input_precision, use_bf16_dot)`` for ``tl.dot``."""
+def _resolve_dot_mode(input_dtype: torch.dtype, precision: str | None = None) -> tuple[str, str, bool]:
+    """Return ``(bf16_dot_prec, fp32_dot_prec, use_bf16_dot)`` for ``tl.dot``.
+
+    Under ``auto``, pure-BF16 contractions (7-bit mantissa) use ``tf32`` (10-bit mantissa, zero input truncation),
+    while all FP32-intermediate contractions use strict IEEE-754 ``ieee`` (23-bit mantissa, zero precision lowering
+    relative to Halo's ``HALO_FP32_MATMUL_PRECISION=highest`` baseline)."""
     mode = nemotron_ssd_precision() if precision is None else precision
     if mode == "auto":
-        mode = "ieee" if input_dtype == torch.float32 else "tf32"
+        bf16_prec = "ieee" if input_dtype == torch.float32 else "tf32"
+        return bf16_prec, "ieee", False
     if mode == "bf16":
-        return "tf32", True
-    return mode, False
+        return "tf32", "tf32", True
+    return mode, mode, False
+
+
+def _ensure_inner_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """Avoid copying strided ``torch.split(..., dim=-1)`` slices when their innermost stride is already 1."""
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
 def _is_power_of_two(n: int) -> bool:
@@ -1458,15 +1469,15 @@ def _run_ssd_forward(
     n_chunks = triton.cdiv(seq_len, chunk_size)
     device = x.device
 
-    input_precision, use_bf16_dot = _resolve_dot_mode(x.dtype, precision)
+    bf16_dot_prec, fp32_dot_prec, use_bf16_dot = _resolve_dot_mode(x.dtype, precision)
     dt_min = float(dt_limit[0])
     dt_max = 3.4e38 if math.isinf(dt_limit[1]) else float(dt_limit[1])
 
-    x_c = x.contiguous()
-    dt_c = dt.contiguous()
+    x_c = _ensure_inner_contiguous(x)
+    dt_c = _ensure_inner_contiguous(dt)
     A_c = A.contiguous()
-    B_c = B.contiguous()
-    C_c = C.contiguous()
+    B_c = _ensure_inner_contiguous(B)
+    C_c = _ensure_inner_contiguous(C)
     D_c = D.contiguous()
     dt_bias_c = dt_bias.contiguous() if dt_bias is not None else A_c
     init_c = initial_states.contiguous() if initial_states is not None else x_c
@@ -1535,7 +1546,7 @@ def _run_ssd_forward(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         BLOCK_N=inner_n,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=bf16_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
@@ -1577,7 +1588,7 @@ def _run_ssd_forward(
         BLOCK_P=block_p,
         BLOCK_N=block_n,
         BLOCK_K=inner_k,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
@@ -1622,9 +1633,11 @@ def _run_ssd_forward(
     )
     del chunk_states
 
-    # 5. Fused off-chunk + intra-chunk diagonal + residual output
+    # 5. Fused off-chunk + intra-chunk diagonal + residual output (64x32 under ieee -> 0 spills on sm_90a/100a/103a)
+    scan_bp = _block_size(head_dim, 32 if fp32_dot_prec == "ieee" else 64)
+    scan_num_p = triton.cdiv(head_dim, scan_bp)
     out = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
-    _ssd_chunk_scan_fwd_kernel[(batch * n_chunks, n_heads, num_m * num_p)](
+    _ssd_chunk_scan_fwd_kernel[(batch * n_chunks, n_heads, num_m * scan_num_p)](
         x_c,
         cb,
         C_c,
@@ -1666,13 +1679,13 @@ def _run_ssd_forward(
         CHUNK_SIZE=chunk_size,
         HAS_SEQ_IDX=has_seq,
         BLOCK_M=block_m,
-        BLOCK_P=block_p,
+        BLOCK_P=scan_bp,
         BLOCK_K=inner_k,
         BLOCK_N=inner_n,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if fp32_dot_prec == "ieee" else 2,
     )
     del cb
 
@@ -1715,18 +1728,19 @@ def _run_ssd_backward(
     n_chunks = triton.cdiv(seq_len, chunk_size)
     device = x.device
 
-    input_precision, use_bf16_dot = _resolve_dot_mode(x.dtype, precision)
+    bf16_dot_prec, fp32_dot_prec, use_bf16_dot = _resolve_dot_mode(x.dtype, precision)
+    dcb_dot_prec = bf16_dot_prec if dout.dtype in (torch.bfloat16, torch.float16) else fp32_dot_prec
     dt_min = float(dt_limit[0])
     dt_max = 3.4e38 if math.isinf(dt_limit[1]) else float(dt_limit[1])
 
-    dout_c = dout.contiguous()
-    x_c = x.contiguous()
-    dt_c = dt.contiguous()
+    dout_c = _ensure_inner_contiguous(dout)
+    x_c = _ensure_inner_contiguous(x)
+    dt_c = _ensure_inner_contiguous(dt)
     A_c = A.contiguous()
-    B_c = B.contiguous()
-    C_c = C.contiguous()
+    B_c = _ensure_inner_contiguous(B)
+    C_c = _ensure_inner_contiguous(C)
     D_c = D.contiguous()
-    out_c = out.contiguous()
+    out_c = _ensure_inner_contiguous(out)
     dt_bias_c = dt_bias.contiguous() if dt_bias is not None else A_c
     seq_c = seq_idx.contiguous() if seq_idx is not None else x_c
     dfinal_c = dfinal_states.contiguous() if dfinal_states is not None else prev_states
@@ -1775,7 +1789,7 @@ def _run_ssd_backward(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         BLOCK_N=inner_n,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=bf16_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
@@ -1814,7 +1828,7 @@ def _run_ssd_backward(
         BLOCK_P=block_p,
         BLOCK_N=block_n,
         BLOCK_M=inner_m,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
@@ -1904,23 +1918,25 @@ def _run_ssd_backward(
         BLOCK_M=dcb_bm,
         BLOCK_K=dcb_bk,
         BLOCK_P=inner_p,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=dcb_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
     )
 
-    # 5. dx + per-p-tile partials for ddt_direct, dda_pos, dD, dda_state_end (32x64x32 -> 0 spills)
+    # 5. dx + per-p-tile partials for ddt_direct, dda_pos, dD, dda_state_end (32x32x32 under ieee -> 0 spills)
     dx_bk = _block_size(chunk_size, 32)
     dx_bm = _block_size(chunk_size, 32)
+    dx_bp = _block_size(head_dim, 32 if fp32_dot_prec == "ieee" else 64)
     dx_num_k = triton.cdiv(chunk_size, dx_bk)
+    dx_num_p = triton.cdiv(head_dim, dx_bp)
     dx = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
-    ddt_dir_part = torch.empty((batch, n_heads, n_chunks, num_p, chunk_size), device=device, dtype=torch.float32)
-    dda_pos_part = torch.empty((batch, n_heads, n_chunks, num_p, chunk_size), device=device, dtype=torch.float32)
-    dd_part = torch.empty((batch, n_chunks, n_heads, dx_num_k, num_p), device=device, dtype=torch.float32)
-    dda_st_part = torch.empty((batch, n_chunks, n_heads, dx_num_k, num_p), device=device, dtype=torch.float32)
+    ddt_dir_part = torch.empty((batch, n_heads, n_chunks, dx_num_p, chunk_size), device=device, dtype=torch.float32)
+    dda_pos_part = torch.empty((batch, n_heads, n_chunks, dx_num_p, chunk_size), device=device, dtype=torch.float32)
+    dd_part = torch.empty((batch, n_chunks, n_heads, dx_num_k, dx_num_p), device=device, dtype=torch.float32)
+    dda_st_part = torch.empty((batch, n_chunks, n_heads, dx_num_k, dx_num_p), device=device, dtype=torch.float32)
 
-    _ssd_bwd_dx_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * num_p)](
+    _ssd_bwd_dx_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * dx_num_p)](
         x_c,
         dout_c,
         out_c,
@@ -1973,23 +1989,23 @@ def _run_ssd_backward(
         n_heads,
         head_dim,
         state_size,
-        num_p,
+        dx_num_p,
         HEADS_PER_GROUP=heads_per_group,
         CHUNK_SIZE=chunk_size,
         HAS_SEQ_IDX=has_seq,
         BLOCK_K=dx_bk,
         BLOCK_M=dx_bm,
-        BLOCK_P=block_p,
+        BLOCK_P=dx_bp,
         BLOCK_N=inner_n,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if fp32_dot_prec == "ieee" else 2,
     )
     del cb
 
-    ddt_direct = ddt_dir_part.sum(dim=3).contiguous() if num_p > 1 else ddt_dir_part.squeeze(3)
-    dda_pos = dda_pos_part.sum(dim=3).contiguous() if num_p > 1 else dda_pos_part.squeeze(3)
+    ddt_direct = ddt_dir_part.sum(dim=3).contiguous() if dx_num_p > 1 else ddt_dir_part.squeeze(3)
+    dda_pos = dda_pos_part.sum(dim=3).contiguous() if dx_num_p > 1 else dda_pos_part.squeeze(3)
     dD = dd_part.sum(dim=(0, 1, 3, 4))
     dda_end_total = (dda_end_pass + dda_st_part.sum(dim=(3, 4))).contiguous()
     del ddt_dir_part, dda_pos_part, dd_part, dda_st_part, dda_end_pass
@@ -2082,7 +2098,7 @@ def _run_ssd_backward(
         BLOCK_N=block_n,
         BLOCK_K=bc_bk,
         BLOCK_P=inner_p,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,
@@ -2133,7 +2149,7 @@ def _run_ssd_backward(
         BLOCK_N=block_n,
         BLOCK_K=bc_bk,
         BLOCK_P=inner_p,
-        INPUT_PRECISION=input_precision,
+        INPUT_PRECISION=fp32_dot_prec,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
         num_stages=2,

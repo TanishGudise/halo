@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.distributed.fsdp import FSDP2_LAYERS_PER_UNIT_ENV, fsdp2_layers_per_unit_override
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import (
     OFFLINE_GRPO_PACKED_ENV,
@@ -69,6 +70,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
         "HALO_GRAD_BUCKET_MB": GRAD_BUCKET_MB,
+        FSDP2_LAYERS_PER_UNIT_ENV: fsdp2_layers_per_unit_override(),
         "HALO_CHECKPOINT_WRITE_THREADS": resolve_checkpoint_write_threads(),
         "HALO_CHECKPOINT_WRITERS_PER_NODE": resolve_checkpoint_writers_per_node(),
         "DIST_NCCL_TIMEOUT_MINUTES": nccl_timeout() // timedelta(minutes=1),

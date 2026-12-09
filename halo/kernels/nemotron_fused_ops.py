@@ -351,3 +351,275 @@ def run_shared_overlap_bidirectional(
     if ep_shared_overlap_bwd_enabled() and torch.is_grad_enabled() and (routed.requires_grad or shared.requires_grad):
         return _SharedOverlapBwdSplit.apply(routed, shared, side_stream)
     return routed + shared
+
+
+# ---------------------------------------------------------------------------
+# 4. Fused per-group gated RMSNorm for NemotronHRMSNormGated (23 Mamba layers)
+# ---------------------------------------------------------------------------
+
+_RMS_BWD_CHUNK_T = 64
+
+
+@triton.jit
+def _nemotron_rms_norm_gated_fwd_kernel(
+    x_ptr,
+    gate_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    stride_x_t,
+    stride_g_t,
+    stride_y_t,
+    n_tokens,
+    n_groups,
+    group_size,
+    eps,
+    HAS_GATE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    """Per ``(token, group)``: ``z = x * silu(gate)``, ``rstd = rsqrt(mean(z^2) + eps)``, ``y = (z * rstd).to(dtype) * w``."""
+    pid_t = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    if pid_t >= n_tokens:
+        return
+
+    offs = tl.arange(0, BLOCK_G)
+    mask = offs < group_size
+    col = pid_g * group_size + offs
+
+    x_raw = tl.load(x_ptr + pid_t * stride_x_t + col, mask=mask, other=0.0)
+    x_f = x_raw.to(tl.float32)
+    if HAS_GATE:
+        g_f = tl.load(gate_ptr + pid_t * stride_g_t + col, mask=mask, other=0.0).to(tl.float32)
+        z = x_f * (g_f * tl.sigmoid(g_f))
+    else:
+        z = x_f
+
+    mean_sq = tl.sum(tl.where(mask, z * z, 0.0), axis=0) / group_size
+    rstd = tl.rsqrt(mean_sq + eps)
+    tl.store(rstd_ptr + pid_t * n_groups + pid_g, rstd)
+
+    w = tl.load(w_ptr + col, mask=mask, other=0.0)
+    normed_cast = (z * rstd).to(x_raw.dtype)
+    y = normed_cast * w.to(x_raw.dtype)
+    tl.store(y_ptr + pid_t * stride_y_t + col, y, mask=mask)
+
+
+@triton.jit
+def _nemotron_rms_norm_gated_bwd_dx_kernel(
+    x_ptr,
+    gate_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dx_ptr,
+    dgate_ptr,
+    dw_partial_ptr,
+    stride_x_t,
+    stride_g_t,
+    stride_dy_t,
+    stride_dx_t,
+    stride_dg_t,
+    n_tokens,
+    n_groups,
+    group_size,
+    total_dim,
+    HAS_GATE: tl.constexpr,
+    CHUNK_T: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    """Chunked over ``CHUNK_T`` tokens per CTA: exact ``dx`` + ``dgate`` + zero-atomic ``dw_partial``."""
+    pid_c = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    t_start = pid_c * CHUNK_T
+    t_end = tl.minimum(t_start + CHUNK_T, n_tokens)
+
+    offs = tl.arange(0, BLOCK_G)
+    mask = offs < group_size
+    col = pid_g * group_size + offs
+
+    w_f = tl.load(w_ptr + col, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros([BLOCK_G], dtype=tl.float32)
+
+    for t in range(t_start, t_end):
+        x_raw = tl.load(x_ptr + t * stride_x_t + col, mask=mask, other=0.0)
+        x_f = x_raw.to(tl.float32)
+        dy_f = tl.load(dy_ptr + t * stride_dy_t + col, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + t * n_groups + pid_g)
+
+        if HAS_GATE:
+            g_f = tl.load(gate_ptr + t * stride_g_t + col, mask=mask, other=0.0).to(tl.float32)
+            sig_g = tl.sigmoid(g_f)
+            silu_g = g_f * sig_g
+            z = x_f * silu_g
+        else:
+            silu_g = 1.0
+            z = x_f
+
+        normed = z * rstd
+        dw_acc += dy_f * normed
+
+        dnormed = dy_f * w_f
+        c = tl.sum(tl.where(mask, dnormed * normed, 0.0), axis=0) / group_size
+        dz = rstd * (dnormed - normed * c)
+
+        if HAS_GATE:
+            dx = dz * silu_g
+            dsilu = sig_g * (1.0 + g_f * (1.0 - sig_g))
+            dgate = dz * x_f * dsilu
+            tl.store(dgate_ptr + t * stride_dg_t + col, dgate.to(x_raw.dtype), mask=mask)
+        else:
+            dx = dz
+        tl.store(dx_ptr + t * stride_dx_t + col, dx.to(x_raw.dtype), mask=mask)
+
+    tl.store(dw_partial_ptr + pid_c * total_dim + col, dw_acc, mask=mask)
+
+
+@triton.jit
+def _nemotron_rms_norm_gated_bwd_dw_kernel(
+    dw_partial_ptr,
+    dw_ptr,
+    n_chunks,
+    total_dim,
+    BLOCK_D: tl.constexpr,
+):
+    """Deterministic zero-atomic reduction of ``dw_partial[n_chunks, total_dim]`` -> ``dw[total_dim]``."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs < total_dim
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+    for c in range(n_chunks):
+        acc += tl.load(dw_partial_ptr + c * total_dim + offs, mask=mask, other=0.0)
+    tl.store(dw_ptr + offs, acc, mask=mask)
+
+
+class _FusedNemotronRMSNormGated(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate: torch.Tensor | None,
+        weight: torch.Tensor,
+        group_size: int,
+        eps: float,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        total_dim = orig_shape[-1]
+        x_2d = hidden_states.reshape(-1, total_dim)
+        x_c = x_2d if x_2d.stride(-1) == 1 else x_2d.contiguous()
+        n_tokens = x_c.shape[0]
+        n_groups = total_dim // group_size
+        has_gate = gate is not None
+        if has_gate:
+            g_2d = gate.reshape(-1, total_dim)
+            g_c = g_2d if g_2d.stride(-1) == 1 else g_2d.contiguous()
+        else:
+            g_c = x_c
+        w_c = weight.contiguous()
+
+        y = torch.empty((n_tokens, total_dim), device=x_c.device, dtype=x_c.dtype)
+        rstd = torch.empty((n_tokens, n_groups), device=x_c.device, dtype=torch.float32)
+        block_g = triton.next_power_of_2(max(group_size, 16))
+        if n_tokens > 0:
+            _nemotron_rms_norm_gated_fwd_kernel[(n_tokens, n_groups)](
+                x_c,
+                g_c,
+                w_c,
+                y,
+                rstd,
+                x_c.stride(0),
+                g_c.stride(0) if has_gate else 0,
+                y.stride(0),
+                n_tokens,
+                n_groups,
+                group_size,
+                float(eps),
+                HAS_GATE=has_gate,
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+
+        ctx.has_gate = has_gate
+        ctx.group_size = group_size
+        ctx.orig_shape = orig_shape
+        ctx.weight_dtype = weight.dtype
+        ctx.save_for_backward(x_c, g_c if has_gate else None, w_c, rstd)
+        return y.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x_c, g_c, w_c, rstd = ctx.saved_tensors
+        total_dim = x_c.shape[-1]
+        n_tokens = x_c.shape[0]
+        group_size = ctx.group_size
+        n_groups = total_dim // group_size
+        has_gate = ctx.has_gate
+
+        dy_2d = grad_output.reshape(-1, total_dim)
+        dy_c = dy_2d if dy_2d.stride(-1) == 1 else dy_2d.contiguous()
+        dx = torch.empty((n_tokens, total_dim), device=x_c.device, dtype=x_c.dtype)
+        dgate = torch.empty((n_tokens, total_dim), device=x_c.device, dtype=g_c.dtype) if has_gate else dx
+        dw = torch.zeros((total_dim,), device=x_c.device, dtype=torch.float32)
+
+        if n_tokens > 0:
+            n_chunks = triton.cdiv(n_tokens, _RMS_BWD_CHUNK_T)
+            dw_partial = torch.empty((n_chunks, total_dim), device=x_c.device, dtype=torch.float32)
+            block_g = triton.next_power_of_2(max(group_size, 16))
+            _nemotron_rms_norm_gated_bwd_dx_kernel[(n_chunks, n_groups)](
+                x_c,
+                g_c if has_gate else x_c,
+                w_c,
+                rstd,
+                dy_c,
+                dx,
+                dgate,
+                dw_partial,
+                x_c.stride(0),
+                g_c.stride(0) if has_gate else 0,
+                dy_c.stride(0),
+                dx.stride(0),
+                dgate.stride(0) if has_gate else 0,
+                n_tokens,
+                n_groups,
+                group_size,
+                total_dim,
+                HAS_GATE=has_gate,
+                CHUNK_T=_RMS_BWD_CHUNK_T,
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+            block_d = 256
+            _nemotron_rms_norm_gated_bwd_dw_kernel[(triton.cdiv(total_dim, block_d),)](
+                dw_partial,
+                dw,
+                n_chunks,
+                total_dim,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+
+        return (
+            dx.view(ctx.orig_shape),
+            dgate.view(ctx.orig_shape) if has_gate else None,
+            dw.to(ctx.weight_dtype),
+            None,
+            None,
+        )
+
+
+def supports_fused_nemotron_rms_norm_gated(hidden_states: torch.Tensor, group_size: int) -> bool:
+    """Eligible when ``group_size`` divides ``hidden_states.shape[-1]`` and fits in ``<= 2048`` register tiles."""
+    last_dim = hidden_states.shape[-1]
+    return nemotron_fused_ops_enabled() and 1 <= group_size <= 2048 and last_dim % group_size == 0
+
+
+def fused_nemotron_rms_norm_gated(
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor | None,
+    weight: torch.Tensor,
+    *,
+    group_size: int,
+    eps: float,
+) -> torch.Tensor:
+    """Fused per-group SiLU-gated RMSNorm matching ``NemotronHRMSNormGated`` with zero atomics and 0 spills."""
+    return _FusedNemotronRMSNormGated.apply(hidden_states, gate, weight, int(group_size), float(eps))

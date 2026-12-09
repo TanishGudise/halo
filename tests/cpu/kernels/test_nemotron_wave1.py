@@ -11,8 +11,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from transformers import NemotronHConfig, NemotronHForCausalLM
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHRMSNormGated
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
+from halo.distributed.fsdp import FSDP2_LAYERS_PER_UNIT_ENV, layers_per_shard_group
 from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.env import OFFLINE_GRPO_PACKED_ENV, offline_grpo_packed_enabled
 from halo.kernels import nemotron_fused_ops as fops
@@ -22,8 +24,10 @@ from halo.kernels.nemotron_fused_ops import (
     EP_SHARED_OVERLAP_BWD_ENV,
     NEMOTRON_FUSED_OPS_ENV,
     ep_shared_overlap_bwd_enabled,
+    fused_nemotron_rms_norm_gated,
     fused_relu2,
     nemotron_fused_ops_enabled,
+    supports_fused_nemotron_rms_norm_gated,
     supports_fused_nemotron_router,
 )
 from halo.kernels.nemotron_ssd import (
@@ -45,6 +49,7 @@ from halo.models.families.nemotron_h_sac import (
     nemotron_sac_enabled,
     plan_nemotron_gc_tiers,
 )
+from halo.optimizers.adamw_bf16 import _MULTI_TENSOR_LAUNCH_CAPABILITIES
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 
 try:
@@ -106,6 +111,65 @@ def test_clean_checkout_zero_env_defaults_all_wave1_on(monkeypatch):
     assert offline_grpo_packed_enabled() is True
     assert fused_grad_norm_enabled() is True
     assert EPNemotronHMoELayer._DEFAULT_SHARED_OVERLAP is True
+    assert FSDP2_LAYERS_PER_UNIT_ENV in rank_uniform_settings()
+
+
+def test_wave2_strict_ieee_ssd_precision_sm90_adamw_and_52l_fsdp2(monkeypatch):
+    """Wave 2: strict IEEE on all 10 FP32-operand SSD dots, SM90 multi-tensor AdamWBF16, and 52L ZeRO-2 grouping."""
+    monkeypatch.delenv(NEMOTRON_SSD_PRECISION_ENV, raising=False)
+    monkeypatch.delenv(FSDP2_LAYERS_PER_UNIT_ENV, raising=False)
+
+    # Under auto: pure-BF16 dots use lossless TF32, ALL FP32-intermediate dots use strict IEEE-754!
+    assert ssd._resolve_dot_mode(torch.bfloat16) == ("tf32", "ieee", False)
+    assert ssd._resolve_dot_mode(torch.float32) == ("ieee", "ieee", False)
+    assert ssd._resolve_dot_mode(torch.bfloat16, "ieee") == ("ieee", "ieee", False)
+    assert ssd._resolve_dot_mode(torch.bfloat16, "tf32") == ("tf32", "tf32", False)
+
+    # H200 (SM90) enabled in multi-tensor AdamWBF16
+    assert (9, 0) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+
+    # Deep 52L ZeRO-2 models group 4 layers/unit; smaller models stay 2; ZeRO-3 stays 1.
+    assert layers_per_shard_group(False, num_layers=52) == 4
+    assert layers_per_shard_group(False, num_layers=24) == 2
+    assert layers_per_shard_group(True, num_layers=52) == 1
+
+    # Guard for fused per-group RMSNormGated
+    assert supports_fused_nemotron_rms_norm_gated(torch.randn(8, 4096), group_size=512)
+    assert not supports_fused_nemotron_rms_norm_gated(torch.randn(8, 4096), group_size=500)
+
+
+@pytest.mark.parametrize("with_gate", [True, False])
+def test_triton_interpret_nemotron_rms_norm_gated_parity(with_gate):
+    if triton is None or os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Run with TRITON_INTERPRET=1 in a Triton-enabled image")
+
+    gen = torch.Generator().manual_seed(303 + int(with_gate))
+    x_base = torch.randn(2, 7, 256, generator=gen, dtype=torch.float32)
+    g_base = torch.randn(2, 7, 256, generator=gen, dtype=torch.float32) if with_gate else None
+    w_base = torch.randn(256, generator=gen, dtype=torch.float32)
+    dy = torch.randn(2, 7, 256, generator=gen, dtype=torch.float32)
+
+    mod = NemotronHRMSNormGated(256, eps=1e-5, group_size=64)
+    with torch.no_grad():
+        mod.weight.copy_(w_base)
+
+    x_ref = x_base.clone().requires_grad_(True)
+    g_ref = g_base.clone().requires_grad_(True) if with_gate else None
+    y_ref = mod(x_ref, g_ref)
+    y_ref.backward(dy)
+    dw_ref = mod.weight.grad.detach().clone()
+
+    x_tr = x_base.clone().requires_grad_(True)
+    g_tr = g_base.clone().requires_grad_(True) if with_gate else None
+    w_tr = w_base.clone().requires_grad_(True)
+    y_tr = fused_nemotron_rms_norm_gated(x_tr, g_tr, w_tr, group_size=64, eps=1e-5)
+    y_tr.backward(dy)
+
+    assert torch.allclose(y_tr, y_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x_tr.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_tr.grad, dw_ref, atol=1e-5, rtol=1e-5)
+    if with_gate:
+        assert torch.allclose(g_tr.grad, g_ref.grad, atol=1e-5, rtol=1e-5)
 
 
 def test_nemotron_ssd_precision_rejects_invalid_value(monkeypatch):
@@ -402,10 +466,10 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 "CHUNK_SIZE": 128,
                 "HAS_SEQ_IDX": True,
                 "BLOCK_M": 64,
-                "BLOCK_P": 64,
+                "BLOCK_P": 32,
                 "BLOCK_K": 32,
                 "BLOCK_N": 32,
-                "INPUT_PRECISION": "tf32",
+                "INPUT_PRECISION": "ieee",
                 "USE_BF16_DOT": False,
             },
             4,
@@ -475,11 +539,71 @@ def test_nemotron_wave1_triton_kernels_ptx_zero_spills():
                 "HAS_SEQ_IDX": True,
                 "BLOCK_K": 32,
                 "BLOCK_M": 32,
-                "BLOCK_P": 64,
+                "BLOCK_P": 32,
                 "BLOCK_N": 32,
-                "INPUT_PRECISION": "tf32",
+                "INPUT_PRECISION": "ieee",
                 "USE_BF16_DOT": False,
             },
+            4,
+            1,
+        ),
+        (
+            "nemotron_rms_norm_gated_fwd",
+            fops._nemotron_rms_norm_gated_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "gate_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "y_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "stride_x_t": "i32",
+                "stride_g_t": "i32",
+                "stride_y_t": "i32",
+                "n_tokens": "i32",
+                "n_groups": "i32",
+                "group_size": "i32",
+                "eps": "fp32",
+            },
+            {"HAS_GATE": True, "BLOCK_G": 512},
+            4,
+            2,
+        ),
+        (
+            "nemotron_rms_norm_gated_bwd_dx",
+            fops._nemotron_rms_norm_gated_bwd_dx_kernel,
+            {
+                "x_ptr": "*bf16",
+                "gate_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "dy_ptr": "*bf16",
+                "dx_ptr": "*bf16",
+                "dgate_ptr": "*bf16",
+                "dw_partial_ptr": "*fp32",
+                "stride_x_t": "i32",
+                "stride_g_t": "i32",
+                "stride_dy_t": "i32",
+                "stride_dx_t": "i32",
+                "stride_dg_t": "i32",
+                "n_tokens": "i32",
+                "n_groups": "i32",
+                "group_size": "i32",
+                "total_dim": "i32",
+            },
+            {"HAS_GATE": True, "CHUNK_T": 64, "BLOCK_G": 512},
+            4,
+            2,
+        ),
+        (
+            "nemotron_rms_norm_gated_bwd_dw",
+            fops._nemotron_rms_norm_gated_bwd_dw_kernel,
+            {
+                "dw_partial_ptr": "*fp32",
+                "dw_ptr": "*fp32",
+                "n_chunks": "i32",
+                "total_dim": "i32",
+            },
+            {"BLOCK_D": 256},
             4,
             2,
         ),

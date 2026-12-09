@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_str
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -45,6 +46,20 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+DEEP_MODEL_LAYERS_PER_UNIT = 4
+DEEP_MODEL_MIN_LAYERS = 40
+FSDP2_LAYERS_PER_UNIT_ENV = "HALO_FSDP2_LAYERS_PER_UNIT"
+
+
+def fsdp2_layers_per_unit_override() -> int | None:
+    """Optional rank-uniform override for ZeRO-2 decoder layers per FSDP2 shard group."""
+    raw = env_str(FSDP2_LAYERS_PER_UNIT_ENV, "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    if val < 1:
+        raise ValueError(f"{FSDP2_LAYERS_PER_UNIT_ENV} must be >= 1, got {val}")
+    return val
 
 
 class IdentityParamSet:
@@ -218,8 +233,15 @@ def _layer_units(
     return units
 
 
-def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+def layers_per_shard_group(reshard_after_forward: bool, num_layers: int | None = None) -> int:
+    if reshard_after_forward:
+        return 1
+    override = fsdp2_layers_per_unit_override()
+    if override is not None:
+        return override
+    if num_layers is not None and num_layers >= DEEP_MODEL_MIN_LAYERS:
+        return DEEP_MODEL_LAYERS_PER_UNIT
+    return LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -374,7 +396,11 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        per_unit = (
+            layers_per_shard_group(reshard_after_forward, num_layers=len(trunk))
+            if layers_per_unit is None
+            else layers_per_unit
+        )
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
