@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import subprocess
@@ -11,8 +12,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from transformers import NemotronHConfig, NemotronHForCausalLM
-from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHRMSNormGated
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE, NemotronHRMSNormGated
 
+from halo.distributed.expert_parallel.families import nemotron_h as ep_nemotron_mod
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.fsdp import FSDP2_LAYERS_PER_UNIT_ENV, layers_per_shard_group
 from halo.distributed.rank_uniform_env import rank_uniform_settings
@@ -51,6 +53,7 @@ from halo.models.families.nemotron_h_sac import (
 )
 from halo.optimizers.adamw_bf16 import _MULTI_TENSOR_LAUNCH_CAPABILITIES
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
+from tests.common.parallelism import single_process_ep_config
 
 try:
     import triton
@@ -888,6 +891,106 @@ def test_nemotron_gc_planner_matches_transformers_linear_attention_spelling():
     assert 2 in unckpt  # moe highest priority
     assert 1 in unckpt  # linear_attention before full_attention
     assert 0 not in unckpt
+
+
+def test_ep_nemotron_h_moe_layer_route_unwraps_native_balancing_target(monkeypatch):
+    """Regression for 8x H200 lock crash on 63fb745a: ``_native_balancing_target()`` returns ``(owner, attr)``,
+    so ``EPNemotronHMoELayer.route_tokens_to_experts`` MUST unwrap ``getattr(*target)`` before passing
+    ``selection_bias`` to ``fused_nemotron_router`` (and preserve exact fwd+bwd parity with ``NemotronHMoE``)."""
+    torch.manual_seed(0)
+    cfg = NemotronHConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        layers_block_type=["mamba", "moe"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        mamba_num_heads=4,
+        mamba_head_dim=8,
+        ssm_state_size=8,
+        n_groups=1,
+        chunk_size=16,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        moe_intermediate_size=16,
+        moe_shared_expert_intermediate_size=16,
+        moe_latent_size=16,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+    )
+    ref_block = NemotronHMoE(cfg, layer_idx=1).float()
+    for p in ref_block.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    ref_block.gate.e_score_correction_bias.copy_(torch.linspace(-0.2, 0.2, cfg.n_routed_experts))
+
+    ep_layer = EPNemotronHMoELayer(copy.deepcopy(ref_block), single_process_ep_config(cfg.n_routed_experts)).cpu()
+    target = ep_layer._native_balancing_target()
+    assert isinstance(target, tuple) and target == (ep_layer.gate, "e_score_correction_bias")
+
+    seen_calls: list[dict[str, object]] = []
+
+    def eager_fused_router_spy(
+        router_logits: torch.Tensor,
+        selection_bias: torch.Tensor | None,
+        *,
+        top_k: int,
+        norm_topk_prob: bool,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert isinstance(selection_bias, torch.Tensor), f"Expected Tensor selection_bias, got {type(selection_bias)}"
+        # Calling .contiguous() reproduces the exact call site in _FusedNemotronRouter.forward that crashed on tuple.
+        bias_c = selection_bias.contiguous()
+        seen_calls.append(
+            {
+                "bias_is_native": selection_bias is ep_layer.gate.e_score_correction_bias,
+                "top_k": top_k,
+                "norm_topk_prob": norm_topk_prob,
+                "routed_scaling_factor": routed_scaling_factor,
+            }
+        )
+        scores = router_logits.sigmoid()
+        topk_idx = torch.topk(scores + bias_c, k=top_k, dim=-1, sorted=False)[1]
+        topk_w = scores.gather(1, topk_idx)
+        if norm_topk_prob:
+            topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
+        return topk_idx, topk_w * routed_scaling_factor
+
+    monkeypatch.setattr(ep_nemotron_mod, "fused_nemotron_router", eager_fused_router_spy)
+
+    # Subclass Tensor locally so router_logits.is_cuda is True without requiring a physical GPU on CPU CI.
+    class _CudaFlagTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    x = torch.randn(2, 16, cfg.hidden_size, requires_grad=True)
+    logits = ep_layer._router_logits(x.view(-1, cfg.hidden_size))
+    cuda_flag_logits = logits.as_subclass(_CudaFlagTensor)
+    idx_fused, w_fused = ep_layer.route_tokens_to_experts(cuda_flag_logits)
+
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["bias_is_native"] is True
+    assert seen_calls[0]["top_k"] == cfg.num_experts_per_tok
+
+    # Verify exact forward + backward parity against EPNemotronHMoELayer's eager super() router AND NemotronHMoE.
+    idx_ref, w_ref = super(EPNemotronHMoELayer, ep_layer).route_tokens_to_experts(logits)
+    assert torch.equal(idx_fused.sort(dim=-1).values, idx_ref.sort(dim=-1).values)
+    assert torch.allclose(w_fused.sort(dim=-1).values, w_ref.sort(dim=-1).values, atol=1e-6, rtol=1e-6)
+
+    # Backward gradient through router weights via fused route matches reference.
+    (w_fused.sum()).backward()
+    grad_gate_fused = ep_layer.gate.weight.grad.clone()
+    ep_layer.zero_grad()
+    x_ref = x.detach().clone().requires_grad_(True)
+    _, w_ref_bwd = super(EPNemotronHMoELayer, ep_layer).route_tokens_to_experts(
+        ep_layer._router_logits(x_ref.view(-1, cfg.hidden_size))
+    )
+    (w_ref_bwd.sum()).backward()
+    assert torch.allclose(grad_gate_fused, ep_layer.gate.weight.grad, atol=1e-6, rtol=1e-6)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.distributed.expert_parallel.sync_free_ep import (
@@ -76,13 +77,21 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             if transient is None and (
                 target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal()
             ):
-                return fused_nemotron_router(
-                    router_logits,
-                    target,
-                    top_k=self.top_k,
-                    norm_topk_prob=self.norm_topk_prob,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                )
+                selection_bias = getattr(*target) if target is not None else None
+                if selection_bias is None or (
+                    isinstance(selection_bias, torch.Tensor)
+                    and not isinstance(selection_bias, DTensor)
+                    and selection_bias.ndim == 1
+                    and selection_bias.shape[0] == router_logits.shape[1]
+                    and selection_bias.device == router_logits.device
+                ):
+                    return fused_nemotron_router(
+                        router_logits,
+                        selection_bias,
+                        top_k=self.top_k,
+                        norm_topk_prob=self.norm_topk_prob,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                    )
         return super().route_tokens_to_experts(router_logits)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
