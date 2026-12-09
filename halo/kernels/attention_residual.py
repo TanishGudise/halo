@@ -199,11 +199,15 @@ def _residual_bwd_kernel(
             mask=block_rows,
         )
         partial_rows = (rows == n_finished)[:, None] & in_col[None, :]
-        tl.store(dpartial_ptr + token * hidden + cols[None, :] + 0 * rows[:, None], dx, mask=partial_rows)
+        tl.store(
+            dpartial_ptr + token * hidden + cols[None, :] + 0 * rows[:, None],
+            dx.to(dpartial_ptr.dtype.element_ty),
+            mask=partial_rows,
+        )
 
 
 def _normalized_stack(blocks: torch.Tensor, partial: torch.Tensor, eps: float) -> torch.Tensor:
-    stack = torch.cat([blocks.float(), partial.unsqueeze(-2)], dim=-2)
+    stack = torch.cat([blocks.float(), partial.float().unsqueeze(-2)], dim=-2)
     return stack * torch.rsqrt(stack.square().mean(-1, keepdim=True) + eps)
 
 
@@ -273,26 +277,29 @@ def attention_residual(
     # Explicit counts, as a -1 cannot be resolved for a stack with no finished block (the first block of a forward).
     tokens = math.prod(lead)
     blocks = _aligned(block_states.reshape(tokens, block_states.shape[-2], hidden))
-    # fp32, the stack's precision in the eager form; the cast's backward rounds the gradient back as the eager one does.
-    flat_partial = _aligned(partial.reshape(tokens, hidden).float())
+    # Keep ``partial`` in its native dtype (bf16 or fp32): ``_stack_tile`` upcasts to fp32 in registers and the
+    # backward rounds ``dpartial`` back to ``partial.dtype`` in-kernel, saving eager bf16<->fp32 casts and activation HBM.
+    flat_partial = _aligned(partial.reshape(tokens, hidden))
     out = _AttentionResidual.apply(blocks, flat_partial, _aligned(queries.float()), eps, scale)
     return out.view(*lead, queries.shape[0], hidden)
 
 
 def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hidden: int, max_finished: int) -> None:
-    """Compile the forward and both backwards (with and without a query gradient) for blocks of ``dtype``, at every
-    stack padding up to ``max_finished`` finished blocks and both query paddings, and run a stack with none.
-    Rank-local."""
+    """Compile the forward and both backwards (with and without a query gradient) for blocks of ``dtype`` with native
+    and fp32 ``partial`` dtypes, at every stack padding up to ``max_finished`` finished blocks and both query paddings,
+    and run a stack with none. Rank-local."""
     widths = sorted({_stack_pad(rows) for rows in range(1, max_finished + 2)})
     # The widest stack of each padding, and no finished block at all (the first block of a forward), which takes the
     # stand-in blocks pointer: the same binaries, run once so load exercises that path.
     stacks = [0] + [stack_pad - 1 for stack_pad in widths]
+    partial_dtypes = (dtype,) if dtype == torch.float32 else (dtype, torch.float32)
     for finished in stacks:
-        blocks = torch.zeros(1, finished, hidden, device=device, dtype=dtype, requires_grad=True)
-        partial = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
-        # One query, and the four lanes three and four queries share.
-        for n_queries, trained in itertools.product((1, _MAX_QUERIES), (False, True)):
-            queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32, requires_grad=trained)
-            out = attention_residual(blocks, partial, queries, 1e-6, hidden**-0.5)
-            inputs = (blocks, partial, queries) if trained else (blocks, partial)
-            torch.autograd.grad(out, inputs, torch.ones_like(out))
+        for partial_dtype in partial_dtypes:
+            blocks = torch.zeros(1, finished, hidden, device=device, dtype=dtype, requires_grad=True)
+            partial = torch.zeros(1, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+            # One query, and the four lanes three and four queries share.
+            for n_queries, trained in itertools.product((1, _MAX_QUERIES), (False, True)):
+                queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32, requires_grad=trained)
+                out = attention_residual(blocks, partial, queries, 1e-6, hidden**-0.5)
+                inputs = (blocks, partial, queries) if trained else (blocks, partial)
+                torch.autograd.grad(out, inputs, torch.ones_like(out))
