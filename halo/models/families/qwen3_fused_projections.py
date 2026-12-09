@@ -18,6 +18,11 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, eager
 from halo.env import env_flag
 from halo.kernels.fused_gate_up_silu import fused_gate_up_silu
 from halo.kernels.fused_qk_norm_rope import fused_qkv_qk_norm_rope
+from halo.kernels.fused_residual_rms_norm import (
+    extract_rms_norm_params,
+    fused_residual_rms_norm,
+    fused_residual_rms_norm_enabled,
+)
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -234,6 +239,42 @@ def _gate_up_load_from_state_dict(
     )
 
 
+def _fused_qwen3_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    use_cache: bool = False,
+    cache_position: torch.LongTensor | None = None,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=hidden_states,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        use_cache=use_cache,
+        cache_position=cache_position,
+        position_embeddings=position_embeddings,
+        **kwargs,
+    )
+    norm_params = extract_rms_norm_params(self.post_attention_layernorm)
+    if norm_params is not None and fused_residual_rms_norm_enabled() and hidden_states.is_cuda:
+        w, eps, offset = norm_params
+        hidden_states, residual = fused_residual_rms_norm(residual, hidden_states, w, eps, offset)
+    else:
+        hidden_states = residual + hidden_states
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = self.mlp(hidden_states)
+    hidden_states = residual + hidden_states
+    return hidden_states
+
+
 def apply_qwen3_fused_projections(model: nn.Module, model_config) -> int:
     """Fuse ``q/k/v`` and ``gate/up`` projections on single-process dense Qwen3 layers; returns layers fused."""
     if getattr(model_config, "model_type", None) != "qwen3":
@@ -254,6 +295,17 @@ def apply_qwen3_fused_projections(model: nn.Module, model_config) -> int:
         if did_mlp:
             mlp._register_state_dict_hook(_gate_up_state_dict_hook)
         if did_attn or did_mlp:
+            if (
+                not (
+                    module._forward_hooks
+                    or module._forward_pre_hooks
+                    or module._backward_hooks
+                    or module._backward_pre_hooks
+                )
+                and hasattr(module, "post_attention_layernorm")
+                and extract_rms_norm_params(module.post_attention_layernorm) is not None
+            ):
+                module.forward = types.MethodType(_fused_qwen3_decoder_layer_forward, module)
             fused_layers += 1
 
     if fused_layers:

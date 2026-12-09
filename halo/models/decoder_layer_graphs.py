@@ -19,6 +19,11 @@ from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.env import env_flag
+from halo.kernels.fused_residual_rms_norm import (
+    extract_rms_norm_params,
+    fused_residual_rms_norm,
+    fused_residual_rms_norm_enabled,
+)
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -428,6 +433,32 @@ class _UnifiedDecoderState:
         self.pool = None
 
 
+def _can_fuse_stack_residuals(layers: tuple[nn.Module, ...], norm: nn.Module) -> bool:
+    if not layers or not fused_residual_rms_norm_enabled():
+        return False
+    if extract_rms_norm_params(norm) is None:
+        return False
+    for layer in layers:
+        if type(layer).__name__ != "Qwen3DecoderLayer":
+            return False
+        if not (
+            hasattr(layer, "input_layernorm")
+            and hasattr(layer, "self_attn")
+            and hasattr(layer, "post_attention_layernorm")
+            and hasattr(layer, "mlp")
+        ):
+            return False
+        if extract_rms_norm_params(layer.input_layernorm) is None:
+            return False
+        if extract_rms_norm_params(layer.post_attention_layernorm) is None:
+            return False
+    return True
+
+
+def _use_fused_stack_residuals(hidden_states: torch.Tensor) -> bool:
+    return hidden_states.is_cuda
+
+
 class _UnifiedDecoderStack(nn.Module):
     """All decoder layers (invoking each layer class's eager forward directly) plus final norm over flat tensors."""
 
@@ -437,6 +468,7 @@ class _UnifiedDecoderStack(nn.Module):
         object.__setattr__(self, "_layers", tuple(backbone.layers))
         object.__setattr__(self, "_norm", backbone.norm)
         object.__setattr__(self, "_spec", spec)
+        object.__setattr__(self, "_fuse_residuals", _can_fuse_stack_residuals(self._layers, self._norm))
 
     def parameters(self, recurse: bool = True):
         for layer in self._layers:
@@ -448,6 +480,21 @@ class _UnifiedDecoderStack(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
         kw = _unflatten(self._spec, tensors)
+        if self._fuse_residuals and _use_fused_stack_residuals(hidden_states):
+            residual = hidden_states
+            normed = self._layers[0].input_layernorm(hidden_states)
+            for idx, layer in enumerate(self._layers):
+                attn_out, _ = layer.self_attn(hidden_states=normed, **kw)
+                w_post, eps_post, off_post = extract_rms_norm_params(layer.post_attention_layernorm)
+                mlp_in, residual = fused_residual_rms_norm(residual, attn_out, w_post, eps_post, off_post)
+                mlp_out = layer.mlp(mlp_in)
+                if idx + 1 < len(self._layers):
+                    w_in, eps_in, off_in = extract_rms_norm_params(self._layers[idx + 1].input_layernorm)
+                    normed, residual = fused_residual_rms_norm(residual, mlp_out, w_in, eps_in, off_in)
+                else:
+                    w_fin, eps_fin, off_fin = extract_rms_norm_params(self._norm)
+                    hidden_states, _ = fused_residual_rms_norm(residual, mlp_out, w_fin, eps_fin, off_fin)
+            return hidden_states
         for layer in self._layers:
             hidden_states = type(layer).forward(layer, hidden_states, **kw)
         return self._norm(hidden_states)

@@ -92,6 +92,7 @@ the default.
   - `HALO_QWEN3_FUSED_QK_NORM_ROPE=0`: fused QK-RMSNorm + RoPE kernel on dense Qwen3.
   - `HALO_UNIFIED_DECODER_GRAPH=0`: unified whole-decoder CUDA graph on dense Qwen3 (reverts to per-layer graphs).
   - `HALO_MULTI_ROW_GRAPHS=0`: multi-row packed CUDA graph bucketing (2–8 rows) on offline GRPO.
+  - `HALO_FUSED_RESIDUAL_RMS_NORM=0`: fused residual-add + RMSNorm Triton kernels across decoder boundaries.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
