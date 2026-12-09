@@ -866,3 +866,199 @@ def sink_scaled_backward(
         HEAD_DIM=head_dim, ROWS=_SINK_ROWS, num_warps=4,
     )  # fmt: skip
     return d_out, d_share
+
+
+# ---------------------------------------------------------------------------
+# Wave 5: Fused fp32-RMSNorm + bf16 output cast (and bf16->fp32 fused backward)
+# ---------------------------------------------------------------------------
+
+_RMS_NORM_CAST_MAX_COLS = 8192
+
+
+def _rms_norm_cast_warps(block_size: int) -> int:
+    if block_size <= 1024:
+        return 4
+    if block_size <= 4096:
+        return 8
+    return 16
+
+
+@triton.jit
+def _rms_norm_cast_fwd_kernel(
+    x_ptr,
+    x_row_stride,
+    w_ptr,
+    y_ptr,
+    y_row_stride,
+    rstd_ptr,
+    n_cols,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+
+    x_f32 = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / n_cols + eps)
+    tl.store(rstd_ptr + row, rstd)
+
+    w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (x_f32 * rstd * w_f32).to(y_ptr.dtype.element_ty)
+    tl.store(y_ptr + row * y_row_stride + cols, y, mask=mask)
+
+
+@triton.jit
+def _rms_norm_cast_bwd_dx_kernel(
+    dy_ptr,
+    dy_row_stride,
+    x_ptr,
+    x_row_stride,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dx_row_stride,
+    n_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Single-pass dX for frozen weighted RMSNorm: reads bf16 dY directly and writes fp32 dX (zero dW overhead)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+
+    dy_f32 = tl.load(dy_ptr + row * dy_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    x_f32 = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+
+    m = dy_f32 * w_f32
+    dot = tl.sum(m * x_f32, axis=0)
+    dx = rstd * (m - x_f32 * (dot * rstd * rstd / n_cols))
+    tl.store(dx_ptr + row * dx_row_stride + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _rms_norm_cast_bwd_dx_dw_kernel(
+    dy_ptr,
+    dy_row_stride,
+    x_ptr,
+    x_row_stride,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dx_row_stride,
+    dw_partials_ptr,
+    dw_row_stride,
+    n_rows,
+    n_cols,
+    rows_per_prog,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Persistent dX + dW for trainable weighted RMSNorm reading bf16 dY directly."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+
+    w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    row_start = pid * rows_per_prog
+    row_end = tl.minimum(row_start + rows_per_prog, n_rows)
+    inv_n_cols = 1.0 / n_cols
+
+    for row in range(row_start, row_end):
+        dy_f32 = tl.load(dy_ptr + row * dy_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        x_f32 = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row)
+
+        m = dy_f32 * w_f32
+        dot = tl.sum(m * x_f32, axis=0)
+        dx = rstd * (m - x_f32 * (dot * rstd * rstd * inv_n_cols))
+        tl.store(dx_ptr + row * dx_row_stride + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        dw_acc += dy_f32 * (x_f32 * rstd)
+
+    tl.store(dw_partials_ptr + pid * dw_row_stride + cols, dw_acc, mask=mask)
+
+
+class _FusedRMSNormCast(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = _strided_rows(x)
+        n_rows, n_cols = x_2d.shape
+        block_size = triton.next_power_of_2(n_cols)
+        num_warps = _rms_norm_cast_warps(block_size)
+
+        y = torch.empty((n_rows, n_cols), device=x_2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=x_2d.device, dtype=torch.float32)
+        if n_rows > 0 and n_cols > 0:
+            _rms_norm_cast_fwd_kernel[(n_rows,)](
+                x_2d,
+                x_2d.stride(0),
+                weight.contiguous(),
+                y,
+                y.stride(0),
+                rstd,
+                n_cols,
+                float(eps),
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(x_2d, weight, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.block_size = block_size
+        ctx.num_warps = num_warps
+        return y.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, weight, rstd = ctx.saved_tensors
+        n_rows, n_cols = x_2d.shape
+        dy_2d = grad_out.contiguous().view(n_rows, n_cols)
+        dx = torch.empty((n_rows, n_cols), device=x_2d.device, dtype=x_2d.dtype)
+        dw = None
+        if n_rows > 0 and n_cols > 0:
+            if not ctx.needs_input_grad[1]:
+                _rms_norm_cast_bwd_dx_kernel[(n_rows,)](
+                    dy_2d,
+                    dy_2d.stride(0),
+                    x_2d,
+                    x_2d.stride(0),
+                    weight.contiguous(),
+                    rstd,
+                    dx,
+                    dx.stride(0),
+                    n_cols,
+                    BLOCK_SIZE=ctx.block_size,
+                    num_warps=ctx.num_warps,
+                )
+            else:
+                programs = (
+                    torch.cuda.get_device_properties(x_2d.device).multi_processor_count * 2 if x_2d.is_cuda else 4
+                )
+                active = max(1, min(n_rows, programs))
+                rows_per_prog = (n_rows + active - 1) // active
+                dw_partials = torch.empty((active, n_cols), device=weight.device, dtype=torch.float32)
+                _rms_norm_cast_bwd_dx_dw_kernel[(active,)](
+                    dy_2d,
+                    dy_2d.stride(0),
+                    x_2d,
+                    x_2d.stride(0),
+                    weight.contiguous(),
+                    rstd,
+                    dx,
+                    dx.stride(0),
+                    dw_partials,
+                    dw_partials.stride(0),
+                    n_rows,
+                    n_cols,
+                    rows_per_prog,
+                    BLOCK_SIZE=ctx.block_size,
+                    num_warps=ctx.num_warps,
+                )
+                dw = dw_partials.sum(dim=0).to(weight.dtype)
+        return dx.view(ctx.orig_shape), dw, None, None
+
+
+def fused_rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+    """Weighted fp32 RMSNorm fused with cast to ``out_dtype`` (bf16), with single-pass frozen-weight backward."""
+    return _FusedRMSNormCast.apply(x, weight, float(eps), out_dtype)

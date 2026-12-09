@@ -13,12 +13,14 @@ import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv
+from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv, fused_short_conv_add
 from halo.kernels.inkling2_ops import (
+    _RMS_NORM_CAST_MAX_COLS,
     fused_dual_rms_norm_cat,
     fused_l2_clip,
     fused_lora_scaled_addmm,
     fused_message_gate_mix,
+    fused_rms_norm_cast,
     fused_sigmoid_gate_mul,
     fused_sigmoid_topk_renorm,
 )
@@ -51,6 +53,10 @@ def fused_attn_enabled() -> bool:
 
 def fused_router_enabled() -> bool:
     return env_flag("HALO_INKLING2_FUSED_ROUTER", True)
+
+
+def fused_layer_ops_enabled() -> bool:
+    return env_flag("HALO_INKLING2_FUSED_LAYER_OPS", True)
 
 
 def _is_plain_tensor(tensor: torch.Tensor | None) -> bool:
@@ -576,3 +582,126 @@ def try_fused_router(
     weights = fused_sigmoid_topk_renorm(logits, indices, float(module.routed_scaling_factor))
     _log_once("fused_router", "[inkling2] fused sigmoid top-k router renorm active (top_k=%d)", module.top_k)
     return logits, weights, indices
+
+
+# ---------------------------------------------------------------------------
+# Wave 5: Fused decoder-layer ShortConv+Residual-Add & FP32-RMSNorm-to-BF16
+# ---------------------------------------------------------------------------
+
+
+def _extract_rms_norm_for_cast(norm: nn.Module) -> tuple[torch.Tensor, float] | None:
+    if _has_hooks(norm):
+        return None
+    weight = getattr(norm, "weight", None)
+    if not _is_plain_tensor(weight) or weight.ndim != 1 or weight.shape[0] > _RMS_NORM_CAST_MAX_COLS:
+        return None
+    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", None))
+    if eps is None or float(getattr(norm, "offset", 0.0)) != 0.0:
+        return None
+    if getattr(norm, "row_mode", None) is not None:
+        return None
+    return weight, float(eps)
+
+
+def _norm_to_dtype(norm: nn.Module, x: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    params = _extract_rms_norm_for_cast(norm)
+    if params is not None and x.is_cuda and x.dtype != target_dtype:
+        weight, eps = params
+        return fused_rms_norm_cast(x, weight, eps, target_dtype)
+    return norm(x).to(target_dtype)
+
+
+def _plain_short_conv_weight(conv: nn.Module) -> torch.Tensor | None:
+    if _has_hooks(conv):
+        return None
+    conv1d = getattr(conv, "conv1d", None)
+    if conv1d is None or conv1d.bias is not None or _has_hooks(conv1d) or not _is_plain_tensor(conv1d.weight):
+        return None
+    return conv1d.weight.squeeze(1)
+
+
+def try_fused_decoder_layer_forward(
+    layer: nn.Module,
+    args: tuple,
+    kwargs: dict,
+    *,
+    has_crossing_taps: bool,
+) -> torch.Tensor | None:
+    """Run an Inkling 2 / Inkling-2-Mini decoder layer with fused ``ShortConv+ResidualAdd`` and
+    ``RMSNorm(fp32)->bf16`` casts on CUDA when uncached/unmasked/unpacked, else return ``None``."""
+    if not fused_layer_ops_enabled() or has_crossing_taps:
+        return None
+    if not (2 <= len(args) <= 3):
+        return None
+    hidden_states, block_states = args[0], args[1]
+    messages = args[2] if len(args) == 3 else kwargs.get("messages")
+    if not (
+        isinstance(hidden_states, torch.Tensor) and hidden_states.is_cuda and isinstance(block_states, torch.Tensor)
+    ):
+        return None
+    if kwargs.get("cache") is not None or kwargs.get("conv_mask") is not None or kwargs.get("seq_idx") is not None:
+        return None
+
+    w_post_attn = _plain_short_conv_weight(layer.post_attention_convolution)
+    w_post_mlp = _plain_short_conv_weight(layer.post_mlp_convolution)
+    if w_post_attn is None or w_post_mlp is None:
+        return None
+
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    is_full = hasattr(layer, "q_input_layernorm")
+    is_loop = hasattr(layer, "q_message_gate")
+    attn_kwargs = {k: v for k, v in kwargs.items() if k != "messages"}
+    mlp_msg: torch.Tensor | None = None
+
+    if is_full:
+        if layer.attention_input is None:
+            q_in = k_in = v_in = hidden_states
+        else:
+            q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
+        if messages is not None:
+            q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+            q_in = layer.q_message_gate(q_in, q_msg)
+            k_in = layer.k_message_gate(k_in, k_msg)
+            v_in = layer.v_message_gate(v_in, v_msg)
+        attn_out, _ = layer.self_attn(
+            hidden_states=_norm_to_dtype(layer.q_input_layernorm, q_in, dtype),
+            key_hidden_states=_norm_to_dtype(layer.k_input_layernorm, k_in, dtype),
+            value_hidden_states=_norm_to_dtype(layer.v_input_layernorm, v_in, dtype),
+            **attn_kwargs,
+        )
+    else:
+        if layer.attention_input is not None:
+            hidden_states = layer.attention_input(block_states, hidden_states)[0]
+        if is_loop:
+            if messages is None:
+                q_norm = k_norm = v_norm = _norm_to_dtype(layer.input_layernorm, hidden_states, dtype)
+            else:
+                q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+                q_norm = _norm_to_dtype(layer.input_layernorm, layer.q_message_gate(hidden_states, q_msg), dtype)
+                k_norm = _norm_to_dtype(layer.input_layernorm, layer.k_message_gate(hidden_states, k_msg), dtype)
+                v_norm = _norm_to_dtype(layer.input_layernorm, layer.v_message_gate(hidden_states, v_msg), dtype)
+            attn_out, _ = layer.self_attn(
+                hidden_states=q_norm,
+                key_hidden_states=k_norm,
+                value_hidden_states=v_norm,
+                **attn_kwargs,
+            )
+        else:
+            attn_out, _ = layer.self_attn(
+                hidden_states=_norm_to_dtype(layer.input_layernorm, hidden_states, dtype),
+                **attn_kwargs,
+            )
+
+    if layer.is_block_boundary:
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        residual = fused_short_conv_add(attn_out, w_post_attn, residual=None, out_dtype=torch.float32)
+    else:
+        residual = fused_short_conv_add(attn_out, w_post_attn, residual=block_residual, out_dtype=torch.float32)
+
+    mlp_in = layer.mlp_input(block_states, residual)[0]
+    if mlp_msg is not None:
+        mlp_in = layer.mlp_message_gate(mlp_in, mlp_msg)
+    mlp_out = layer.mlp(_norm_to_dtype(layer.post_attention_layernorm, mlp_in, dtype))
+    _log_once("fused_layer_ops", "[inkling2] Wave 5 fused ShortConv+ResidualAdd and RMSNorm->bf16 layer ops active")
+    return fused_short_conv_add(mlp_out, w_post_mlp, residual=residual, out_dtype=dtype)

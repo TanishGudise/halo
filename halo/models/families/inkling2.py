@@ -24,6 +24,7 @@ from halo.models.families.inkling2_wave1 import (
     wrap_text_model_forward,
 )
 from halo.models.families.inkling2_wave2 import (
+    try_fused_decoder_layer_forward,
     try_fused_dynamic_short_conv,
     try_fused_message_gate,
     try_fused_router,
@@ -213,6 +214,15 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
+            has_taps = False
+            if args and isinstance(args[0], torch.Tensor) and kwargs.get("cache") is None:
+                has_taps = bool(
+                    _layer_crossing_taps(self.post_attention_convolution, args[0])
+                    or _layer_crossing_taps(self.post_mlp_convolution, args[0])
+                )
+            fused_out = try_fused_decoder_layer_forward(self, args, kwargs, has_crossing_taps=has_taps)
+            if fused_out is not None:
+                return fused_out
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
