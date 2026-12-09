@@ -223,7 +223,10 @@ def _exact_env_parts(repo_root: Path, arm_config: dict[str, Any]) -> tuple[list[
     }
 
     class _NoSandbox:
-        """Building the env's tool registry runs no code; any sandbox call here is a bug."""
+        """Building the env's tool registry runs no code; any sandbox call here is a bug. The constructor reads only
+        ``isolated`` (to decide whether to warn), so that one attribute is answered."""
+
+        isolated = True
 
         def __getattr__(self, name: str) -> Any:
             raise RuntimeError(f"stage0b touched the sandbox ({name}); the tool schema must not need one")
