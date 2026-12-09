@@ -9,12 +9,21 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.distributed.expert_parallel.sync_free_ep import (
+    can_use_sync_free_ep,
+    localize_expert_ids,
+    pad_rank_tokens,
+    sync_free_all_gather,
+    sync_free_capacity,
+    sync_free_reduce_scatter,
+)
 from halo.kernels.nemotron_fused_ops import (
     fused_nemotron_router,
     fused_relu2,
     nemotron_fused_ops_enabled,
     supports_fused_nemotron_router,
 )
+from halo.models.families.nemotron_h_sac import current_nemotron_gc_plan_tokens
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -90,10 +99,49 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def _dispatch_compute_combine_sync_free(
+        self,
+        latent: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        plan_tokens: int,
+    ) -> torch.Tensor:
+        """Zero-sync NVLink all_gather -> local grouped GEMM -> reduce_scatter(SUM) MoE transport."""
+        self._warm_expert_kernels(latent.device, input_dtype, latent.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        latent = self._rank_uniform_dispatch_input(latent, weights)
+
+        local_tokens = latent.shape[0]
+        latent_pad, experts_pad, weights_pad = pad_rank_tokens(latent, experts, weights, plan_tokens)
+        with self._perf("ep.sync_free_all_gather"):
+            all_x, all_experts, all_weights = sync_free_all_gather(
+                latent_pad, experts_pad, weights_pad, self.ep_config.ep_group, self.ep_size
+            )
+        local_experts = localize_expert_ids(all_experts, self.expert_start)
+        n_cap = sync_free_capacity(all_x.shape[0], experts.shape[1], self.ep_size)
+        with self._perf("ep.expert_compute"):
+            partial = self._compute_experts_grouped(
+                all_x, local_experts, all_weights, input_dtype, recv_counts=None, max_slots=n_cap
+            )
+        with self._perf("ep.sync_free_reduce_scatter"):
+            combined_pad = sync_free_reduce_scatter(partial, self.ep_config.ep_group, self.ep_size)
+        return combined_pad[:local_tokens] if local_tokens < plan_tokens else combined_pad
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
-        routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
+        latent = self.fc1_latent_proj(flat)
+        plan_tokens = current_nemotron_gc_plan_tokens(latent.shape[0])
+        total_mem_gib = (
+            torch.cuda.get_device_properties(latent.device).total_memory / (1024.0**3) if latent.is_cuda else None
+        )
+        if can_use_sync_free_ep(self, latent.shape[0], plan_tokens, total_mem_gib=total_mem_gib):
+            routed = self._dispatch_compute_combine_sync_free(latent, experts, weights, input_dtype, plan_tokens)
+            return self.fc2_latent_proj(routed)
+        routed = super()._dispatch_compute_combine(latent, experts, weights, input_dtype)
         return self.fc2_latent_proj(routed)
 
     def replicated_named_params(self) -> list:

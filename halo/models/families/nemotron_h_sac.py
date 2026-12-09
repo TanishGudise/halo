@@ -21,6 +21,7 @@ from collections.abc import Iterator, Sequence
 import torch
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
+from halo.distributed.expert_parallel.sync_free_ep import sync_free_moe_unckpt_gib_per_1k
 from halo.env import env_flag, env_float
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 
@@ -118,9 +119,9 @@ nemotron_sac_checkpoint = scoped_checkpoint_func(
 )
 
 
-def _layer_unckpt_gib(block_type: str, k_tok: float) -> float:
+def _layer_unckpt_gib(block_type: str, k_tok: float, *, moe_per_1k_gib: float = _MOE_UNCKPT_PER_1K_GIB) -> float:
     if block_type == "moe":
-        return _MOE_UNCKPT_PER_1K_GIB * k_tok
+        return moe_per_1k_gib * k_tok
     if block_type in ("mamba", "linear_attention"):
         return _MAMBA_UNCKPT_PER_1K_GIB * k_tok
     return _ATTN_UNCKPT_PER_1K_GIB * k_tok
@@ -144,6 +145,8 @@ def plan_nemotron_gc_tiers(
     safety_gib: float | None = None,
     sac_enabled: bool | None = None,
     static_gib: float = _NEMOTRON_STATIC_GIB,
+    sync_free_ep: bool = False,
+    sync_free_cap_factor: float | None = None,
 ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """Deterministic, rank-uniform 3-tier partition ``(uncheckpointed, selective_sac, full)`` of ``range(N)``.
 
@@ -156,6 +159,7 @@ def plan_nemotron_gc_tiers(
     safety = nemotron_gc_safety_gib() if safety_gib is None else max(0.0, float(safety_gib))
     use_sac = nemotron_sac_enabled() if sac_enabled is None else bool(sac_enabled)
     k_tok = max(float(n_tokens), 1.0) / 1000.0
+    moe_per_1k = sync_free_moe_unckpt_gib_per_1k(sync_free_cap_factor) if sync_free_ep else _MOE_UNCKPT_PER_1K_GIB
 
     budget = float(total_mem_gib) - safety - float(static_gib) - _NEMOTRON_BASE_PER_1K_TOK_GIB * k_tok
     if budget <= 0.0:
@@ -172,7 +176,7 @@ def plan_nemotron_gc_tiers(
     # First pass: assign uncheckpointed tier greedily by priority while staying inside budget.
     remaining: list[int] = []
     for idx in ordered:
-        cost = _layer_unckpt_gib(block_types[idx], k_tok)
+        cost = _layer_unckpt_gib(block_types[idx], k_tok, moe_per_1k_gib=moe_per_1k)
         if used + cost <= budget:
             unckpt.add(idx)
             used += cost

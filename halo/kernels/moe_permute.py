@@ -59,9 +59,14 @@ def _gather_permute_kernel(
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
     token = tl.load(token_idx_ptr + row).to(tl.int64)
-    row_base = (token * tokens_stride_units) * STRIDE_SCALE
-    vals = tl.load(tokens_ptr + row_base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
-    tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask, eviction_policy="evict_first")
+    # Uniform CTA-wide branch: sentinel -1 tail rows from sync_free_ep fixed-capacity sort emit zeros with zero loads.
+    if token >= 0:
+        row_base = (token * tokens_stride_units) * STRIDE_SCALE
+        vals = tl.load(tokens_ptr + row_base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
+        tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask, eviction_policy="evict_first")
+    else:
+        zeros = tl.zeros((BLOCK_H,), dtype=out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * hidden + cols, zeros, mask=col_mask, eviction_policy="evict_first")
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -82,31 +87,44 @@ def _weighted_unpermute_bwd_kernel(
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(token_idx_ptr + row).to(tl.int64)
-    grad_row_base = (token * grad_out_stride_units) * STRIDE_SCALE
-    weight = tl.load(weight_ptr + row).to(tl.float32)
-    dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H)
-        mask = cols < hidden
-        grad = tl.load(grad_out_ptr + grad_row_base + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(
-            tl.float32
-        )
-        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first")
-        if weight_grad:
-            y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+    # Uniform CTA-wide branch: sentinel -1 tail rows skip reads (avoiding OOB or NaN from uninitialized tail outputs).
+    if token >= 0:
+        grad_row_base = (token * grad_out_stride_units) * STRIDE_SCALE
+        weight = tl.load(weight_ptr + row).to(tl.float32)
+        dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            grad = tl.load(grad_out_ptr + grad_row_base + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(
                 tl.float32
             )
-            dot += grad * y
-    if weight_grad:
-        tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+            tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first")
+            if weight_grad:
+                y = tl.load(
+                    expert_out_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                dot += grad * y
+        if weight_grad:
+            tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+    else:
+        zeros = tl.zeros((BLOCK_H,), dtype=grad_expert_ptr.dtype.element_ty)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            tl.store(grad_expert_ptr + row * hidden + cols, zeros, mask=mask, eviction_policy="evict_first")
+        if weight_grad:
+            tl.store(grad_weight_ptr + row, 0.0)
 
 
-def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
+def build_inv_map(
+    sorted_token_idx: torch.Tensor, recv_N: int, width: int, *, sentinel: int | None = None
+) -> torch.Tensor:
     """``inv_map[r, j]`` = the j-th sorted position whose recv token is ``r``, padded to ``width`` cols with sentinel
-    ``N_sorted``. Sync-free (stable argsort + cumulative counts, no host round-trip)."""
+    ``sentinel`` (default ``N_sorted``). Sync-free (stable argsort + cumulative counts, no host round-trip)."""
     device = sorted_token_idx.device
     n_sorted = sorted_token_idx.shape[0]
-    inv_map = torch.full((recv_N, width), n_sorted, dtype=torch.long, device=device)
+    pad_val = n_sorted if sentinel is None else int(sentinel)
+    inv_map = torch.full((recv_N, width), pad_val, dtype=torch.long, device=device)
     if n_sorted == 0:
         return inv_map
     order = torch.argsort(sorted_token_idx, stable=True)
@@ -212,7 +230,11 @@ class MoEGatherPermute(torch.autograd.Function):
         ctx.save_for_backward(inv_map)
         if tokens.is_cuda:
             return _gather_permute(tokens, sorted_token_idx)
-        return tokens.index_select(0, sorted_token_idx)
+        valid = sorted_token_idx >= 0
+        if valid.all():
+            return tokens.index_select(0, sorted_token_idx)
+        safe_idx = sorted_token_idx.clamp(min=0)
+        return tokens.index_select(0, safe_idx) * valid.unsqueeze(-1).to(tokens.dtype)
 
     @staticmethod
     def backward(ctx, grad_sorted):
@@ -237,12 +259,18 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     def backward(ctx, grad_out):
         expert_out, weights, sorted_token_idx = ctx.saved_tensors
         if not grad_out.is_cuda:
-            gathered = grad_out.index_select(0, sorted_token_idx)
+            valid = sorted_token_idx >= 0
+            safe_idx = sorted_token_idx.clamp(min=0)
+            gathered = grad_out.index_select(0, safe_idx)
+            if not valid.all():
+                gathered = gathered * valid.unsqueeze(-1).to(gathered.dtype)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
                 return grad_expert, None, None, None
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
+            if not valid.all():
+                grad_weights = grad_weights * valid.to(accumulate)
             return grad_expert, grad_weights.to(weights.dtype), None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]

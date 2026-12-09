@@ -15,6 +15,11 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.distributed.expert_parallel.sync_free_ep import (
+    nemotron_sync_free_ep_enabled,
+    nemotron_sync_free_ep_max_tokens,
+    sync_free_ep_fits_hbm,
+)
 from halo.kernels.nemotron_fused_ops import (
     fused_nemotron_rms_norm_gated,
     fused_relu2,
@@ -391,12 +396,18 @@ def _patch_nemotron_adaptive_gc() -> None:
         plan_tokens = current_nemotron_gc_plan_tokens(raw_tokens)
         total_mem_gib = torch.cuda.get_device_properties(ref_tensor.device).total_memory / (1024**3)
         block_types = tuple(getattr(self.config, "layers_block_type", ("moe",) * len(self.layers)))
+        sync_free_active = (
+            nemotron_sync_free_ep_enabled()
+            and plan_tokens <= nemotron_sync_free_ep_max_tokens()
+            and sync_free_ep_fits_hbm(plan_tokens, total_mem_gib)
+        )
         unckpt, sac, full = plan_nemotron_gc_tiers(
             block_types[: len(self.layers)],
             plan_tokens,
             total_mem_gib,
             safety_gib=nemotron_gc_safety_gib(),
             sac_enabled=nemotron_sac_enabled(),
+            sync_free_ep=sync_free_active,
         )
 
         plan_key = (plan_tokens, len(unckpt), len(sac), len(full))

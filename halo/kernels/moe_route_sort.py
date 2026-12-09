@@ -17,6 +17,9 @@ _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
+SYNC_FREE_CAPACITY_EXCEEDED = (
+    "sync_free_ep local slot count exceeded fixed capacity; raise HALO_NEMOTRON_SYNC_FREE_EP_CAP_FACTOR"
+)
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
 NONLOCAL_EXPERT_ID_MESSAGE = (
     "An expert id outside the local experts at ep_size 1, where the routing hands over only local ids"
@@ -56,11 +59,20 @@ def _histogram_kernel(
 
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ALLOW_UNDERFILL: tl.constexpr = False,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
-    # ok = the local slots number n_valid, the host count that sized the outputs.
+    # ok = the local slots match n_valid (or <= n_valid in fixed-capacity sync_free_ep mode).
     e = tl.arange(0, E_PAD)
     totals = tl.zeros((E_PAD,), dtype=tl.int32)
     for b0 in range(0, n_blocks, CHUNK):
@@ -79,7 +91,9 @@ def _scan_kernel(
         first_in_block = tl.cumsum(h, axis=1) - h
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
-    tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+    total_local = tl.sum(totals, axis=0)
+    ok = (total_local <= n_valid) if ALLOW_UNDERFILL else (total_local == n_valid)
+    tl.store(ok_ptr, ok.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -130,7 +144,12 @@ class _CountingSort(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        max_slots: int | None = None,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -138,24 +157,46 @@ class _CountingSort(torch.autograd.Function):
         rows = _BLOCK_SLOTS // k_pad
         e_pad = triton.next_power_of_2(num_local_experts)
         n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
+        allow_underfill = max_slots is not None
+        n_valid = int(max_slots) if allow_underfill else (n_rows * top_k if counts is None else sum(counts))
         experts, weights = experts.contiguous(), weights.contiguous()
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
         offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
         ok = torch.empty(1, dtype=torch.int32, device=device)
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+        if allow_underfill:
+            # Unused tail slots [total_local, n_valid) carry sentinel -1 / 0.0 so permute/unpermute skip them safely.
+            sorted_token_idx = torch.full((n_valid,), -1, dtype=torch.long, device=device)
+            sorted_weights = torch.zeros(n_valid, dtype=weights.dtype, device=device)
+            sorted_expert_ids = torch.zeros(n_valid, dtype=experts.dtype, device=device)
+        else:
+            sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+            sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+            sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
         _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+            hist,
+            offs,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
+            ALLOW_UNDERFILL=allow_underfill,
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+        if allow_underfill:
+            err_msg = SYNC_FREE_CAPACITY_EXCEEDED
+        elif counts is None:
+            err_msg = NONLOCAL_EXPERT_ID_MESSAGE
+        else:
+            err_msg = RECEIVE_COUNTS_DISAGREE
+        torch._assert_async(ok, err_msg)
         _place_kernel[(n_blocks,)](
             experts,
             weights,
@@ -181,33 +222,49 @@ class _CountingSort(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return None, None, None, None, None
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return grad.view(ctx.weights_shape), None, None, None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
 @torch.compiler.disable
 def _counting_sort(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    max_slots: int | None = None,
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    return _CountingSort.apply(weights, experts, num_local_experts, counts, max_slots)
 
 
 def _argsort_routing(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    max_slots: int | None = None,
 ):
-    """``counts`` sizes the compaction, None when every id is local."""
+    """``counts`` sizes the compaction, ``max_slots`` sizes fixed-capacity sync-free compaction, else every id is local."""
     n_rows, top_k = experts.shape
     flat_experts = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
-    if counts is None:
+    if max_slots is not None:
+        valid_idx = torch.nonzero(valid, as_tuple=False).squeeze(1)
+        num_valid = int(valid_idx.numel())
+        if num_valid > max_slots:
+            raise RuntimeError(f"{SYNC_FREE_CAPACITY_EXCEEDED} (got {num_valid} > {max_slots})")
+        flat_experts = flat_experts[valid_idx]
+        flat_weights = flat_weights[valid_idx]
+        flat_token_idx = flat_token_idx[valid_idx]
+    elif counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
         torch._assert_async(valid.all(), NONLOCAL_EXPERT_ID_MESSAGE)
     else:
@@ -221,34 +278,54 @@ def _argsort_routing(
     order = torch.argsort(flat_experts, stable=True)
     sorted_expert_ids = flat_experts[order]
     sorted_token_idx = flat_token_idx[order]
+    sorted_weights = flat_weights[order]
     # unique_consecutive(return_counts=True) would size its output from the run count.
     offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
+    if max_slots is not None:
+        pad = max_slots - sorted_token_idx.shape[0]
+        inv_map = build_inv_map(sorted_token_idx, n_rows, top_k, sentinel=max_slots)
+        if pad > 0:
+            sorted_token_idx = F.pad(sorted_token_idx, (0, pad), value=-1)
+            sorted_weights = F.pad(sorted_weights, (0, pad), value=0.0)
+            sorted_expert_ids = F.pad(sorted_expert_ids, (0, pad), value=0)
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
 
 
 def sort_routing_by_expert(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    max_slots: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
-    ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
-    local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back and the kernels
-    take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
-    by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
-    paths return the same integers in the same order."""
+    ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, ``max_slots`` sizes
+    fixed-capacity zero-sync compaction (tail rows padded with ``token_idx=-1`` and ``weight=0``), or both ``None``
+    when every id is local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back
+    and the kernels take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort
+    picks kernels by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the
+    pinned pool. Both paths return the same integers in the same order."""
+    if counts is not None and max_slots is not None:
+        raise ValueError("counts and max_slots are mutually exclusive")
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
-        return _counting_sort(experts, weights, num_local_experts, counts)
-    return _argsort_routing(experts, weights, num_local_experts, counts)
+        return _counting_sort(experts, weights, num_local_experts, counts, max_slots)
+    return _argsort_routing(experts, weights, num_local_experts, counts, max_slots)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
     """Sort one synthetic receive forward and backward with grad enabled; one call covers every receive size, with
-    counts or without. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
-    ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
+    counts, fixed-capacity sync-free mode, or without. The ids and weights carry the dtypes the expert compute is
+    handed: int64 (DeepEP's ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts
+    to it)."""
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
+    sorted_weights_cap = sort_routing_by_expert(experts, weights, num_local_experts, None, max_slots=top_k)[1]
+    torch.autograd.grad(sorted_weights_cap.sum(), weights)
