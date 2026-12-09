@@ -229,6 +229,17 @@ Each wrapped layer logs the executed path at construction (`grouped_mm=True, glu
 `glu_combine=eager`, as every layer reads under `HALO_FUSED_GLU=0`); `tests/gpu/kernels/test_fused_glu.py`
 checks BF16 and FP32 forward/backward numerics.
 
+### Exact RMSNorm backward
+
+Dense Qwen3's norm calls over 2,048 tokens run Liger's in-place kernel (`native_rms_norm_max_tokens`). Its forward is fast, but its backward launches one program per SM (132 on an H200), each walking its share of the rows one tile at a time, so a call waits on memory latency rather than bandwidth. On `qwen3-4b-sft-1gpu` at 16,384 tokens the norm backward took 32.3 ms a step against about 9 ms of bandwidth: the per-head Q norm took 445 µs a call to move 403 MB, about 0.9 TB/s.
+
+`ExactRMSNormFunction` in `halo/kernels/rms_norm_backward.py` (`HALO_EXACT_RMS_NORM_BACKWARD`, on by default) keeps Liger's forward and replaces its backward in the llama casting mode, giving the same dX and dW bits:
+
+- **The 16-row block kernel** (the per-head norms, 128 columns, at 32,768 rows and up) is Liger's own `_block_rms_norm_backward_kernel`, launched with one program per block instead of one per SM. Each program writes its dX and, in its dW row, that block's sum. `_blocks_dw_chain_kernel` then adds the block sums of each of Liger's programs in the order its loop would (blocks `p, p + SMs, ...`), and the final `sum(dim=0)` over the SM rows is Liger's.
+- **The per-row kernel** (the hidden norms, 2,560 columns) splits into `_rows_dw_chain_kernel`, which adds each of Liger's programs' rows into its dW row in order, tiled over columns, and `_rows_dx_kernel`, Liger's dX expressions with one program per row. The chains read dY first, since the in-place dX overwrites it.
+
+The expressions, casts and tile shapes are Liger's, so the build keeps its `div.full` for `1 / n_cols` rather than an IEEE division, which would change the bits. It takes only the calls where it beat Liger in both gates on one H200 (42924b3c and c2d01c69; `beats_ligers`): wide rows (Liger's per-row kernel) over `WIDE_MIN_ROWS` (4,096) rows, the hidden norm at 16,384 tokens at 216 against 252 µs and 211 against 270 µs, and narrow rows (Liger's 16-row block kernel) over `NARROW_MIN_ROWS` (131,072) rows, the Q norm at 16,384 tokens at 407 against 486 µs and 411 against 491 µs. Everything smaller keeps Liger's: the hidden norm at 4,096 tokens tied (209 against 208 µs), and at 131,072 rows and fewer the two gates disagreed (the Q norm at 4,096 tokens 195 against 232 µs, then 205 against 205; the K norm 192 against 203, then 193 against 183), where Liger's backward timed against itself differed by 5%. Narrow rows under Liger's block floor, which it serves one row at a time, were never measured. The gemma and none casting modes, a norm without a weight, `row_mode` and a DTensor keep Liger's backward, and so does `HALO_EXACT_RMS_NORM_BACKWARD=0`. The checks are `tests/cpu/kernels/test_rms_norm_backward.py` (bit for bit against Liger's kernels under Triton's interpreter, in fp32 since the interpreter multiplies bf16 wrongly, and the sm_90a build) and `tests/gpu/kernels/test_exact_rms_norm_backward.py` (bf16 bits and time at Qwen3-4B's norms).
+
 ## Configuration
 
 Override individual kernels via `liger_kernel_config`:

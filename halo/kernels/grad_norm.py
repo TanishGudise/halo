@@ -1,11 +1,7 @@
 """The sum of squares of many gradient shards, fp32-accumulated, in one Triton launch per dtype for up to
-:data:`_MAX_TENSORS_PER_LAUNCH` shards, for the clip's global L2 norm. ``torch._foreach_norm`` launches about a kernel
-per shard (604 a step on Gemma 4 26B-A4B under EP2) and reads them at well under the bandwidth one launch over all of
-them reaches.
-
-Not bit for bit ``_foreach_norm``: the squares sum in another order, and without its per-shard root and re-square, so
-the norm (and the clip coefficient) can move in its last bits. The partition is fixed by the shapes, so the result is
-the same from run to run."""
+:data:`_MAX_TENSORS_PER_LAUNCH` shards, for the clip's global L2 norm, where ``torch._foreach_norm`` launches about a
+kernel per shard. Not bit for bit ``_foreach_norm`` (another summation order, no per-shard root), so the norm can move
+in its last bits; the partition follows the shapes, so it repeats run to run."""
 
 from __future__ import annotations
 
@@ -60,10 +56,20 @@ def _sum_squares_kernel(
         BLOCKS_PER_PROGRAM * BLOCK_SIZE
     )
     acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    for block in tl.static_range(BLOCKS_PER_PROGRAM):
-        idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(base_ptr + offset + idx, mask=idx < n_elements, other=0.0).to(tl.float32)
-        acc += x * x
+    # A shard 16-byte aligned to the launch's base whose blocks all lie in it (every program but a shard's last) reads
+    # unmasked 128-bit vectors; otherwise the masked loads. Either way each element's square adds to the same lane.
+    vector: tl.constexpr = 16 // (base_ptr.dtype.element_ty.primitive_bitwidth // 8)
+    if (offset % vector == 0) and (first + BLOCKS_PER_PROGRAM * BLOCK_SIZE <= n_elements):
+        aligned = (offset // vector) * vector
+        for block in tl.static_range(BLOCKS_PER_PROGRAM):
+            idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(base_ptr + aligned + idx, eviction_policy="evict_first").to(tl.float32)
+            acc += x * x
+    else:
+        for block in tl.static_range(BLOCKS_PER_PROGRAM):
+            idx = first + block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(base_ptr + offset + idx, mask=idx < n_elements, other=0.0).to(tl.float32)
+            acc += x * x
     tl.store(partials_ptr + pid, tl.sum(acc, axis=0))
 
 

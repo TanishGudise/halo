@@ -46,8 +46,41 @@ def _rel(got: float, want: float) -> float:
     return abs(got - want) / abs(want)
 
 
-def sum_of_squares_findings(device: str) -> list[str]:
+def _program_partials(shards: list[torch.Tensor]) -> torch.Tensor:
+    """Every program's partial for one launch over ``shards``."""
+    index, programs = grad_norm._index_table(shards)
+    partials = torch.empty(programs, dtype=torch.float32, device=shards[0].device)
+    grad_norm._sum_squares_kernel[(programs,)](
+        shards[0],
+        index.to(shards[0].device),
+        len(shards),
+        partials,
+        TABLE_SIZE=grad_norm._table_size(len(shards)),
+        BLOCKS_PER_PROGRAM=grad_norm._BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=grad_norm._BLOCK_SIZE,
+    )
+    return partials
+
+
+def vector_path_findings(device: str) -> list[str]:
+    """The same values read through the 128-bit path (the shard 16-byte aligned to the launch's base) and through the
+    masked path (one element off it) give every program the same partial, bit for bit."""
     findings = []
+    span = grad_norm._BLOCKS_PER_PROGRAM * grad_norm._BLOCK_SIZE
+    generator = torch.Generator().manual_seed(1)
+    for dtype in (torch.bfloat16, torch.float32):
+        values = (torch.randn(2 * span + 777, generator=generator) * 3).to(dtype).to(device)
+        aligned = _program_partials([values])
+        buffer = torch.empty(values.numel() + 1, dtype=dtype, device=device)
+        buffer[1:].copy_(values)
+        shifted = _program_partials([buffer.narrow(0, 0, 1), buffer.narrow(0, 1, values.numel())])[1:]
+        if not torch.equal(aligned, shifted):
+            findings.append(f"{dtype}: the 128-bit and masked paths differ: {aligned.tolist()} vs {shifted.tolist()}")
+    return findings
+
+
+def sum_of_squares_findings(device: str) -> list[str]:
+    findings = vector_path_findings(device)
     shards = _shards(device)
     got = sum_of_squares(shards)
     if got is None or got.dtype != torch.float32 or got.dim() != 0:

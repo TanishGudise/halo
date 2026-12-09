@@ -3,6 +3,8 @@
 roundoff of float64 and of the ``torch._foreach_norm`` path, repeatable, non-finite on a non-finite gradient, under
 Triton's interpreter in a fresh process; its dispatch and fallbacks; its build for every GPU target."""
 
+import re
+
 import pytest
 import torch
 import triton
@@ -83,6 +85,28 @@ def test_the_kernel_compiles_for_every_target(target, dtype, table_size):
     signature = {name: "constexpr" if name in constexprs else types[name] for name in kernel.arg_names}
     asm = triton.compile(ASTSource(fn=kernel, signature=signature, constexprs=constexprs), target=target).asm
     assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"]
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
+@pytest.mark.parametrize("dtype", ["bf16", "fp32"])
+def test_an_aligned_shard_reads_128_bit_vectors(target, dtype):
+    """With the pointers 16-byte aligned, as the launcher marks a CUDA allocation, the full-span path loads 16 bytes a
+    lane and spills nothing."""
+    kernel = grad_norm._sum_squares_kernel
+    constexprs = {
+        "TABLE_SIZE": 8,
+        "BLOCKS_PER_PROGRAM": grad_norm._BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": grad_norm._BLOCK_SIZE,
+    }
+    types = {"base_ptr": f"*{dtype}", "index_table": "*i64", "num_tensors": "i32", "partials_ptr": "*fp32"}
+    signature = {name: "constexpr" if name in constexprs else types[name] for name in kernel.arg_names}
+    aligned = {(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in ("base_ptr", "partials_ptr")}
+    source = ASTSource(fn=kernel, signature=signature, constexprs=constexprs, attrs=aligned)
+    ptx = triton.compile(source, target=target).asm["ptx"]
+    lanes = 32 * 4  # Triton's default four warps
+    vectors = grad_norm._BLOCKS_PER_PROGRAM * grad_norm._BLOCK_SIZE // lanes // (8 if dtype == "bf16" else 4)
+    assert len(re.findall(r"ld\.global\S*\.v4\.b32", ptx)) == vectors
+    assert "ld.local" not in ptx and "st.local" not in ptx
 
 
 if __name__ == "__main__":

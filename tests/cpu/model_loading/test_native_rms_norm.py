@@ -19,6 +19,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
+from halo.kernels.rms_norm_backward import ExactRMSNormFunction
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.fused_modules import (
     _configure_liger_rms_norm,
@@ -234,12 +235,13 @@ if __name__ == "__main__":
 
 
 def test_dense_qwen3_hands_calls_past_its_token_limit_to_liger(monkeypatch):
-    """The spec's limit reaches both the class swap and the instance binding; a call over it runs Liger's forward,
-    with the attributes Liger reads in place, and one at or under it the native kernel, which matches eager."""
+    """The spec's limit reaches both the class swap and the instance binding; a call over it runs Liger's forward
+    (through ``ExactRMSNormFunction``, whose backward gives Liger's bits), with the attributes Liger reads in place, and
+    one at or under it the native kernel, which matches eager."""
     (spec,) = [s for s in LIGER_FAMILY_SPECS if s.model_types == ("qwen3",)]
     assert spec.rms_norm_kernel == "native" and spec.native_rms_norm_max_tokens == 2048
     calls = []
-    monkeypatch.setattr(LigerRMSNorm, "forward", lambda self, x: calls.append(tuple(x.shape)) or x)
+    monkeypatch.setattr(ExactRMSNormFunction, "apply", lambda x, *args: calls.append(tuple(x.shape)) or x)
 
     swapped = _native_rms_norm_class(Qwen3RMSNorm, casting_mode="llama", max_tokens=8)(96, eps=1e-6)
     eager = Qwen3RMSNorm(96, eps=1e-6)
@@ -275,3 +277,7 @@ def test_a_token_limit_needs_the_native_kernel():
         LigerFamilySpec(model_types=("x",), **norms, native_rms_norm_max_tokens=16)
     with pytest.raises(ValueError, match="native_rms_norm_max_tokens"):
         LigerFamilySpec(model_types=("x",), **norms, rms_norm_kernel="native", native_rms_norm_max_tokens=-1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

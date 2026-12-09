@@ -13,6 +13,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm_backward import ExactRMSNormFunction
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -90,7 +91,16 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     GPU-bound Liger's fused kernel is the faster one. The shape is known on the host, so the choice syncs nothing."""
     limit = getattr(self, "native_rms_max_tokens", 0)
     if limit and _norm_tokens(hidden_states) > limit:
-        return LigerRMSNorm.forward(self, hidden_states)
+        # Liger's forward; its backward with every row in flight, to the same bits (halo/kernels/rms_norm_backward.py).
+        return ExactRMSNormFunction.apply(
+            hidden_states,
+            self.weight,
+            self.variance_epsilon,
+            self.offset,
+            self.casting_mode,
+            self.in_place,
+            self.row_mode,
+        )
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
