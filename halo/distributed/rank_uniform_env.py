@@ -64,8 +64,12 @@ from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
 from halo.models.families.gemma4_dense_graphs import (
     DENSE_GRAPHS_ENV,
+    UNIFIED_GRAPH_CHUNKS_ENV,
+    UNIFIED_GRAPH_ENV,
     UNIT_GRAPHS_ENV,
     dense_graphs_enabled,
+    unified_graph_chunks,
+    unified_graph_enabled,
     unit_graphs_enabled,
 )
 from halo.models.families.gemma4_full_step_graph import (
@@ -122,6 +126,8 @@ def rank_uniform_settings() -> dict[str, object]:
         EP2_SYNC_FREE_TOKENS_ENV: ep2_sync_free_tokens(),
         DENSE_GRAPHS_ENV: dense_graphs_enabled(),
         UNIT_GRAPHS_ENV: unit_graphs_enabled(),
+        UNIFIED_GRAPH_ENV: unified_graph_enabled(),
+        UNIFIED_GRAPH_CHUNKS_ENV: unified_graph_chunks(),
         FULL_STEP_GRAPH_ENV: full_step_graph_enabled(),
         FULL_STEP_GRAPH_MAX_TOKENS_ENV: full_step_graph_max_tokens(),
         GEMMA4_SLIDING_BACKEND_ENV: gemma4_sliding_backend(),

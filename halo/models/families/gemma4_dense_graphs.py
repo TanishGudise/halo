@@ -25,13 +25,19 @@ logger = logging.getLogger(__name__)
 DENSE_GRAPHS_ENV = "HALO_GEMMA4_DENSE_GRAPHS"
 MAX_TOKENS_ENV = "HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS"
 UNIT_GRAPHS_ENV = "HALO_GEMMA4_UNIT_GRAPHS"
+UNIFIED_GRAPH_ENV = "HALO_GEMMA4_UNIFIED_GRAPH"
+UNIFIED_GRAPH_CHUNKS_ENV = "HALO_GEMMA4_UNIFIED_GRAPH_CHUNKS"
 # Tokens per rank above which per-layer dense graphs stay eager: 4,096 keeps 30 private graph pools cleanly under
-# 185 GiB reserved even without expandable_segments (8,192 would reserve ~277 GiB > 268.6 GiB B300 HBM). On >=200 GiB
-# GPUs, FSDP2 LPU=10 scales to 8,192 tokens and sync-free EP2 scales independently to 16,384 tokens (compacted >8,192).
+# 185 GiB reserved even without expandable_segments (8,192 would reserve ~277 GiB > 268.6 GiB B300 HBM). Under
+# Replicated Non-Expert DDP (M1), the unified shared-pool decoder graph (M2) replaces 30 private pools with 1 shared
+# graph_pool_handle(), safely unlocking 8,192 tokens (~189-196 GiB rsvd = +72 GiB free on B300; 16,384 stays eager
+# because uncompacted MoE activations inside CUDA graphs would add +56.8 GiB -> ~268+ GiB OOM).
 MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
 HIGH_VRAM_MIN_BYTES = 200 * (1 << 30)
 HIGH_VRAM_LPU10_MAX_TOKENS = 8192
+HIGH_VRAM_UNIFIED_GRAPH_MAX_TOKENS = 8192
 HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 16384
+DEFAULT_UNIFIED_GRAPH_CHUNKS = 3
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.
 WARMUP_CALLS = 2
@@ -43,6 +49,7 @@ _EXPERT_PREFIX = "experts."
 _TAG_PREFIX = "_halo"
 _STATE_ATTR = "_halo_dense_graphs"
 _UNIT_STATE_ATTR = "_halo_unit_graphs"
+_UNIFIED_STATE_ATTR = "_halo_unified_graphs"
 _SCALARS = (bool, int, float, str, type(None))
 _logged: set[str] = set()
 # The first failed capture, after which no layer captures: a cause outside one layer (a thread, a kernel every layer
@@ -50,6 +57,8 @@ _logged: set[str] = set()
 _capture_failed: str | None = None
 # Separate failure latch for unit-level graphs: a unit capture failure cleanly falls back to per-layer graphs.
 _unit_capture_failed: str | None = None
+# Separate failure latch for unified shared-pool decoder graphs under Replicated Non-Expert DDP.
+_unified_capture_failed: str | None = None
 
 
 def dense_graphs_enabled() -> bool:
@@ -94,6 +103,55 @@ def unit_graphs_enabled() -> bool:
 
 def unit_capture_failed() -> bool:
     return _unit_capture_failed is not None
+
+
+def unified_graph_enabled() -> bool:
+    """Capture all 30 Gemma 4 decoder layers + final norm inside a single shared-pool ``make_graphed_callables``
+    tuple when Replicated Non-Expert DDP (M1) is active (default on; zero FSDP2 forward prefetch to serialize)."""
+    return env_flag(UNIFIED_GRAPH_ENV, True)
+
+
+def unified_graph_chunks() -> int:
+    """How many contiguous decoder chunks share the single unified ``graph_pool_handle()`` (default 3 = 3 x 10
+    layers so backward DDP ``all_reduce`` and streaming expert ``grad_norm`` overlap 67% with backward compute; set
+    ``1`` for a single 1 x 30 graph)."""
+    return env_positive_int(UNIFIED_GRAPH_CHUNKS_ENV, DEFAULT_UNIFIED_GRAPH_CHUNKS)
+
+
+def unified_graph_max_tokens(device: torch.device | int | None = None) -> int:
+    """Per-rank token cap for the unified shared-pool decoder graph: 8,192 on >=200 GiB GPUs (1 shared pool fits
+    8192x1 at ~189-196 GiB rsvd with +72 GiB free, whereas 16,384 uncompacted MoE activations would add +56.8 GiB
+    and OOM against 268.6 GiB B300 HBM), else 4,096; explicit ``HALO_GEMMA4_DENSE_GRAPHS_MAX_TOKENS`` overrides."""
+    if env_str(MAX_TOKENS_ENV, "") != "":
+        return env_positive_int(MAX_TOKENS_ENV, MAX_TOKENS)
+    if is_high_vram_device(device):
+        return max(MAX_TOKENS, HIGH_VRAM_UNIFIED_GRAPH_MAX_TOKENS)
+    return MAX_TOKENS
+
+
+def unified_capture_failed() -> bool:
+    return _unified_capture_failed is not None
+
+
+def log_unified_declined(reason: str) -> None:
+    """Log once on rank 0 why the unified shared-pool decoder graph declined."""
+    _log_once_rank0(f"unified_declined:{reason}", f"Gemma 4 unified graph: declined ({reason})")
+
+
+def log_unified_active(chunk_sizes: Sequence[int], *, max_tokens: int, with_norm: bool) -> None:
+    """Log once on rank 0 when the unified shared-pool decoder graph engages."""
+    sizes = tuple(int(s) for s in chunk_sizes if s > 0)
+    if not sizes:
+        return
+    if len(set(sizes)) == 1:
+        summary = f"{len(sizes)} chunks x {sizes[0]} layers"
+    else:
+        summary = f"{len(sizes)} chunks ({', '.join(str(s) for s in sizes)} layers)"
+    norm_str = " + final norm" if with_norm else ""
+    _log_once_rank0(
+        f"unified_active:{sizes}:{max_tokens}:{with_norm}",
+        f"Gemma 4 unified graph: active ({summary}{norm_str}, 1 shared pool, max_tokens={max_tokens})",
+    )
 
 
 def _log_once(key: str, message: str) -> None:
@@ -465,12 +523,13 @@ def run_segment(
 
 
 def release_dense_graphs(model: nn.Module) -> int:
-    """Drop every captured graph of ``model``'s layers and units and return their pools to the device; returns how
-    many. Called before the process group and the EP dispatchers are torn down: whole-layer and unit graphs capture
-    the sync-free exchange's NCCL collectives, and Gate A3's launches hung while those graphs outlived the group."""
+    """Drop every captured graph of ``model``'s layers, units and unified decoder and return their pools to the
+    device; returns how many. Called before the process group and the EP dispatchers are torn down: whole-layer,
+    unit and unified graphs capture the sync-free exchange's NCCL collectives, and Gate A3's launches hung while
+    those graphs outlived the group."""
     released = release_full_step_graph(model)
     for module in model.modules():
-        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR):
+        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR, _UNIFIED_STATE_ATTR):
             state = module.__dict__.get(attr)
             if state is not None and state.graphed:
                 released += len(state.graphed)
@@ -485,14 +544,23 @@ def release_dense_graphs(model: nn.Module) -> int:
 
 
 def captured_segments(model: nn.Module) -> int:
-    """How many per-layer and unit segment graphs the model's layers hold."""
+    """How many per-layer, unit and unified segment graphs the model holds."""
     total = 0
     for module in model.modules():
-        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR):
+        for attr in (_STATE_ATTR, _UNIT_STATE_ATTR, _UNIFIED_STATE_ATTR):
             state = module.__dict__.get(attr)
             if state is not None:
                 total += len(state.graphed)
     return total
+
+
+def captured_unified_graphs(model: nn.Module) -> int:
+    """How many unified shared-pool decoder graph entries the model holds."""
+    return sum(
+        len(module.__dict__[_UNIFIED_STATE_ATTR].graphed)
+        for module in model.modules()
+        if _UNIFIED_STATE_ATTR in module.__dict__
+    )
 
 
 def captured_unit_graphs(model: nn.Module) -> int:
@@ -693,3 +761,232 @@ def run_unit_segment(
         f"Gemma 4 unit graphs: capturing {len(layers_t)}-layer FSDP2 unit graph at {tuple(inputs[0].shape)}",
     )
     return graphed(*(t for t in inputs if t is not None)), False
+
+
+def _unified_state(text_model: nn.Module) -> _LayerGraphs:
+    state = text_model.__dict__.get(_UNIFIED_STATE_ATTR)
+    if state is None:
+        state = _LayerGraphs()
+        object.__setattr__(text_model, _UNIFIED_STATE_ATTR, state)
+    return state
+
+
+def unified_chunk_spans(num_layers: int, num_chunks: int | None = None) -> list[tuple[int, int]]:
+    """Split ``num_layers`` into ``num_chunks`` balanced contiguous ``(start, end)`` spans (e.g. ``30`` layers with
+    ``3`` chunks -> ``[(0, 10), (10, 20), (20, 30)]``)."""
+    if num_layers <= 0:
+        return []
+    k = max(1, min(num_layers, unified_graph_chunks() if num_chunks is None else int(num_chunks)))
+    base, rem = divmod(num_layers, k)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for idx in range(k):
+        size = base + (1 if idx < rem else 0)
+        spans.append((start, start + size))
+        start += size
+    return spans
+
+
+def unified_decoder_refusal(
+    layers: Sequence[nn.Module],
+    hidden_states: torch.Tensor,
+    cache,
+    kwargs: dict,
+    *,
+    final_norm: nn.Module | None = None,
+) -> str | None:
+    """Why the entire decoder stack cannot run as one shared-pool unified CUDA graph under Replicated Non-Expert
+    DDP, else ``None``."""
+    if not (dense_graphs_enabled() and unified_graph_enabled()):
+        return "disabled"
+    if _unified_capture_failed is not None:
+        return "an earlier unified capture that failed"
+    if not layers:
+        return "no decoder layers"
+    if not (hidden_states.is_cuda and layers[0].training and torch.is_grad_enabled()):
+        return "not a CUDA training call"
+    n_tokens = hidden_states.shape[:-1].numel()
+    max_tok = unified_graph_max_tokens(hidden_states.device)
+    if n_tokens <= 0 or n_tokens > max_tok:
+        return f"tokens={n_tokens} > max_tokens={max_tok}"
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return "already capturing"
+    if full_step_graph_active_for_tokens(n_tokens):
+        return "full-step graph active"
+    if cache is not None:
+        return "a cache"
+    if flatten_kwargs(kwargs) is None:
+        return f"keyword arguments a graph cannot take ({sorted(kwargs)})"
+    if _global_hooks():
+        return "a global module hook"
+    if final_norm is not None and _has_hooks(final_norm):
+        return "hooks on final norm"
+    for idx, layer in enumerate(layers):
+        if _has_hooks(layer):
+            return f"hooks on decoder layer {idx}"
+        state = _state(layer)
+        if not hasattr(state, "static_refusal"):
+            state.static_refusal = _static_refusal(layer)
+        if state.static_refusal is not None:
+            return f"layer {idx}: {state.static_refusal}"
+        if not whole_layer_graphable(layer, n_tokens):
+            return f"layer {idx} without sync-free EP2"
+    return None
+
+
+def _side_stream_warmup_many(segments: Sequence[nn.Module], samples_tuple: Sequence[tuple[torch.Tensor, ...]]) -> None:
+    """Run ``CAPTURE_WARMUP_ITERS`` side-stream fwd+bwd warmups across every chunk callable and drop all autograd
+    graphs before ``make_graphed_callables`` capture starts (zero stale ``AccumulateGrad`` stream-mismatch)."""
+    on_cuda = any(t.is_cuda for samples in samples_tuple for t in samples)
+    if on_cuda:
+        torch.cuda.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream()) if on_cuda else contextlib.nullcontext():
+        for _ in range(CAPTURE_WARMUP_ITERS):
+            for segment, samples in zip(segments, samples_tuple, strict=True):
+                outputs = [
+                    o for o in torch.utils._pytree.tree_leaves(segment(*samples)) if isinstance(o, torch.Tensor)
+                ]
+                needs_grad = [o for o in outputs if o.requires_grad]
+                if needs_grad:
+                    surface = [t for t in (*samples, *segment.parameters()) if t.requires_grad]
+                    grads = torch.autograd.grad(
+                        needs_grad, surface, [torch.empty_like(o) for o in needs_grad], allow_unused=True
+                    )
+                    del grads
+                del outputs, needs_grad
+    gc.collect()
+    if on_cuda:
+        torch.cuda.synchronize()
+
+
+def _chunk_parameters(layers: Sequence[nn.Module], final_norm: nn.Module | None) -> tuple[nn.Parameter, ...]:
+    params: list[nn.Parameter] = list(unit_parameters(layers))
+    if final_norm is not None:
+        seen = {id(p) for p in params}
+        for p in final_norm.parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                params.append(p)
+    return tuple(params)
+
+
+def run_unified_decoder_graph(
+    text_model: nn.Module,
+    layers: Sequence[nn.Module],
+    chunk_fns: Sequence[Callable],
+    chunk_spans: Sequence[tuple[int, int]],
+    hidden_states: torch.Tensor,
+    aux_inputs: Sequence[torch.Tensor | None],
+    *,
+    final_norm: nn.Module | None = None,
+    key_extra: tuple = (),
+) -> tuple[torch.Tensor | None, bool]:
+    """Run all ``layers`` (+ optional ``final_norm``) through a single shared-pool ``make_graphed_callables``
+    tuple under Replicated Non-Expert DDP.
+
+    Capturing all chunks in one ``make_graphed_callables((c0, c1, ...), (s0, s1, ...))`` call shares a single
+    ``graph_pool_handle()`` (saving ~25-50 GiB of reserved HBM vs 30 private pools and safely unlocking ``8192x1``)
+    while keeping zero activation aliasing across chunks and allowing backward DDP ``all_reduce`` + streaming
+    expert ``grad_norm`` to overlap between chunks. Returns ``(output, fell_back)``.
+    """
+    global _unified_capture_failed
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        log_unified_declined("already capturing on current CUDA stream")
+        return None, True
+    all_inputs = (hidden_states, *aux_inputs)
+    if any(t is not None and not isinstance(t, torch.Tensor) for t in all_inputs):
+        log_unified_declined("non-tensor input to unified decoder graph")
+        return None, True
+    state = _unified_state(text_model)
+    if state.refused is not None or _unified_capture_failed is not None:
+        log_unified_declined(state.refused or _unified_capture_failed or "unified capture refused")
+        return None, True
+
+    spans_t = tuple(chunk_spans)
+    chunk_layers = tuple(tuple(layers[s:e]) for s, e in spans_t)
+    last_idx = len(chunk_layers) - 1
+    chunk_params = tuple(
+        _chunk_parameters(cl, final_norm if idx == last_idx else None) for idx, cl in enumerate(chunk_layers)
+    )
+    flat_params = tuple(p for cp in chunk_params for p in cp)
+    present = tuple(t is not None for t in all_inputs)
+    aux_tensors = tuple(t for t in aux_inputs if t is not None)
+    key = _key(f"unified_{len(spans_t)}x{len(layers)}", all_inputs, (spans_t, final_norm is not None, key_extra))
+
+    entry = state.graphed.get(key)
+    if entry is not None:
+        graphed_chunks, identity = entry
+        if identity != _identity(flat_params):
+            state.refused = "parameters moved between steps"
+            state.graphed.clear()
+            _log_once_rank0(
+                "unified:moved", f"Gemma 4 unified graph: {state.refused}; falling back to eager/per-layer"
+            )
+            return None, True
+        h = hidden_states
+        for graphed_chunk in graphed_chunks:
+            h = graphed_chunk(h, *aux_tensors)
+        return h, False
+
+    calls = state.calls.get(key, 0) + 1
+    state.calls[key] = calls
+    if calls <= WARMUP_CALLS:
+        h = hidden_states
+        for fn, cl in zip(chunk_fns, chunk_layers, strict=True):
+            h = fn(cl, h, *aux_inputs)
+        return h, False
+
+    segments = tuple(
+        _UnitSegment(fn, cl, cp, present) for fn, cl, cp in zip(chunk_fns, chunk_layers, chunk_params, strict=True)
+    )
+    samples_list: list[tuple[torch.Tensor, ...]] = []
+    for idx in range(len(segments)):
+        h_sample = _sample(hidden_states)
+        if idx > 0 and not h_sample.requires_grad and any(p.requires_grad for p in flat_params):
+            h_sample.requires_grad_(True)
+        aux_samples = tuple(_sample(t) for t in aux_tensors)
+        samples_list.append((h_sample, *aux_samples))
+    samples_tuple = tuple(samples_list)
+
+    phases = _CapturePhases()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _side_stream_warmup_many(segments, samples_tuple)
+            with _thread_local_capture(phases):
+                graphed_chunks = torch.cuda.make_graphed_callables(
+                    segments, samples_tuple, num_warmup_iters=0, allow_unused_input=True
+                )
+        for warning in caught:
+            warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
+    except Exception as error:  # noqa: BLE001 - clean fallback to per-layer/eager on any capture failure
+        phase = phases.started[-1] if phases.started else "warm-up"
+        _unified_capture_failed = (
+            f"unified ({len(segments)} chunks / {len(layers)} layers) {phase} capture failed: "
+            f"{type(error).__name__}: {error}"
+        )
+        stale = [str(w.message) for w in caught if "AccumulateGrad node's stream" in str(w.message)]
+        if stale:
+            _unified_capture_failed += (
+                "; an AccumulateGrad node made before the capture was alive (a loss or autograd graph kept from an "
+                "earlier step): drop it before the next forward"
+            )
+        state.refused = _unified_capture_failed
+        del segments, samples_tuple, samples_list
+        _release_failed_capture()
+        threads = sorted(thread.name for thread in threading.enumerate())
+        logger.warning(
+            f"Gemma 4 unified graph: {_unified_capture_failed}; falling back to per-layer/eager (threads: {threads})"
+        )
+        return None, True
+
+    state.graphed[key] = (tuple(graphed_chunks), _identity(flat_params))
+    log_unified_active(
+        [e - s for s, e in spans_t],
+        max_tokens=unified_graph_max_tokens(hidden_states.device),
+        with_norm=final_norm is not None,
+    )
+    h = hidden_states
+    for graphed_chunk in graphed_chunks:
+        h = graphed_chunk(h, *aux_tensors)
+    return h, False

@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
+from halo.distributed.replicated_ddp import model_uses_replicated_non_expert_ddp
 from halo.env import env_flag
 from halo.kernels.gemma4_fused_ops import (
     can_fuse_qkv_rms_norm_rope,
@@ -52,11 +53,18 @@ from halo.models.families.gemma4_dense_graphs import (
     flatten_kwargs,
     layer_refusal,
     log_eager,
+    log_unified_declined,
     log_unit_active,
     log_unit_declined,
     run_segment,
+    run_unified_decoder_graph,
     run_unit_segment,
     unflatten_kwargs,
+    unified_capture_failed,
+    unified_chunk_spans,
+    unified_decoder_refusal,
+    unified_graph_enabled,
+    unified_graph_max_tokens,
     unit_capture_failed,
     unit_fsdp_groups,
     unit_graphs_enabled,
@@ -568,8 +576,10 @@ def _graphed_unit(
     layer_types=(),
     unique_types=(),
     spec=(),
+    final_norm: nn.Module | None = None,
 ):
-    """Run every decoder layer of one FSDP2 shard unit inside a single CUDA graph."""
+    """Run every decoder layer of one FSDP2 shard unit (or unified DDP chunk, plus optional ``final_norm``) inside a
+    single CUDA graph."""
     n_type_tensors = 3 * len(unique_types)
     type_slice = rest[:n_type_tensors]
     kwarg_tensors = rest[n_type_tensors:]
@@ -585,6 +595,8 @@ def _graphed_unit(
         )
         experts_out = layer.experts(h_moe_flat, top_k_index, top_k_weights)
         hidden_states = _segment_b(layer, mlp_out, experts_out, residual)
+    if final_norm is not None:
+        hidden_states = final_norm(hidden_states)
     return hidden_states
 
 
@@ -1365,6 +1377,43 @@ def _conditional_gen_forward(upstream):
     return forward
 
 
+def _text_model_unified_decline_reason(
+    model: nn.Module,
+    *,
+    input_ids,
+    inputs_embeds,
+    cache,
+    per_layer_inputs,
+    use_cache: bool | None,
+    kwargs: dict,
+) -> str | None:
+    """Explicit decline reason for every early-return gate of M2 unified shared-pool decoder graphs."""
+    if not unified_graph_enabled():
+        return "HALO_GEMMA4_UNIFIED_GRAPH=0"
+    if unified_capture_failed():
+        return "earlier unified capture failed"
+    if _MLP_OVERLAP_ENABLED or _MLP_OVERLAP_FWD_ENABLED:
+        return "MLP overlap enabled"
+    if cache is not None or kwargs.get("past_key_values") is not None:
+        return "KV cache passed"
+    effective_use_cache = getattr(model.config, "use_cache", False) if use_cache is None else use_cache
+    if effective_use_cache:
+        return "use_cache=True"
+    if getattr(model, "hidden_size_per_layer_input", 0) or per_layer_inputs is not None:
+        return "per_layer_inputs enabled"
+    if kwargs.get("output_hidden_states", getattr(model.config, "output_hidden_states", False)):
+        return "output_hidden_states=True"
+    if kwargs.get("output_attentions", getattr(model.config, "output_attentions", False)):
+        return "output_attentions=True"
+    if kwargs.get("output_router_logits", getattr(model.config, "output_router_logits", False)):
+        return "output_router_logits=True"
+    if kwargs.get("return_shared_kv_states"):
+        return "return_shared_kv_states=True"
+    if (input_ids is None) != (inputs_embeds is not None):
+        return "invalid input_ids/inputs_embeds combination"
+    return None
+
+
 def _text_model_unit_decline_reason(
     model: nn.Module,
     *,
@@ -1436,6 +1485,144 @@ def _text_model_forward(upstream):
 
         if not (self.training and torch.is_grad_enabled() and dense_graphs_enabled()):
             return _call_upstream()
+
+        # M2: Under Replicated Non-Expert DDP (zero FSDP2 forward prefetch), collapse all 30 decoder layers + final
+        # norm into a single shared-pool make_graphed_callables tuple (default 3 x 10 chunks, 1 shared pool, up to
+        # 8,192 tokens on B300 so backward DDP all_reduce + streaming expert grad_norm overlap between chunks).
+        if model_uses_replicated_non_expert_ddp(self):
+            unified_decline = _text_model_unified_decline_reason(
+                self,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                cache=cache,
+                per_layer_inputs=per_layer_inputs,
+                use_cache=use_cache,
+                kwargs=kwargs,
+            )
+            ref_tensor = input_ids if input_ids is not None else inputs_embeds
+            n_tokens = (
+                ref_tensor.shape[0] * ref_tensor.shape[1] if ref_tensor is not None and ref_tensor.ndim >= 2 else 0
+            )
+            if unified_decline is None and (ref_tensor is None or not ref_tensor.is_cuda):
+                unified_decline = "non-CUDA input"
+            if unified_decline is None and n_tokens <= 0:
+                unified_decline = "empty token batch"
+            if unified_decline is None:
+                max_unified = unified_graph_max_tokens(ref_tensor.device)
+                if n_tokens > max_unified:
+                    unified_decline = f"tokens={n_tokens} > max_tokens={max_unified}"
+            if unified_decline is None and full_step_graph_active_for_tokens(n_tokens):
+                unified_decline = "full-step graph active"
+
+            if unified_decline is not None:
+                log_unified_declined(unified_decline)
+                return _call_upstream()
+
+            layers = list(self.layers[: self.config.num_hidden_layers])
+            first_kv_shared = getattr(self, "first_kv_shared_layer_idx", len(layers))
+            if first_kv_shared < len(layers):
+                log_unified_declined(f"KV sharing active at layer {first_kv_shared}")
+                return _call_upstream()
+
+            if input_ids is not None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            if position_ids is None:
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            if not isinstance(causal_mask_mapping := attention_mask, dict):
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": None,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": gemma4_modeling.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": gemma4_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                }
+            hidden_states = inputs_embeds
+            position_embeddings = {
+                layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
+                for layer_type in self.unique_layer_types
+            }
+            shared_kv_states = kwargs.pop("shared_kv_states", None)
+            if not isinstance(shared_kv_states, gemma4_modeling.KVSharingDict):
+                shared_kv_states = gemma4_modeling.KVSharingDict(shared_kv_states)
+
+            flattened = flatten_kwargs(kwargs)
+            refusal = (
+                f"ungraphable kwargs ({sorted(kwargs)})"
+                if flattened is None
+                else unified_decoder_refusal(layers, hidden_states, None, kwargs, final_norm=self.norm)
+            )
+            if refusal is None:
+                bad_idx = next(
+                    (i for i, ly in enumerate(layers) if not _can_use_fused_moe_chain(ly, hidden_states)),
+                    None,
+                )
+                if bad_idx is not None:
+                    detail = _fused_moe_chain_refusal(layers[bad_idx], hidden_states) or "unavailable"
+                    refusal = f"fused MoE chain on layer {bad_idx}: {detail}"
+
+            layer_types = tuple(self.config.layer_types[: len(layers)])
+            if refusal is None:
+                spec, kwarg_tensors = flattened
+                unique_types = tuple(dict.fromkeys(layer_types))
+                type_tensors: list[torch.Tensor | None] = []
+                for ltype in unique_types:
+                    cos, sin = position_embeddings[ltype]
+                    type_tensors.extend((cos, sin, causal_mask_mapping[ltype]))
+                spans = unified_chunk_spans(len(layers))
+                last_chunk = len(spans) - 1
+                chunk_fns = tuple(
+                    functools.partial(
+                        _graphed_unit,
+                        layer_types=layer_types[s:e],
+                        unique_types=unique_types,
+                        spec=spec,
+                        final_norm=self.norm if idx == last_chunk else None,
+                    )
+                    for idx, (s, e) in enumerate(spans)
+                )
+                aux_inputs = (position_ids, *type_tensors, *kwarg_tensors)
+                out, fell_back = run_unified_decoder_graph(
+                    self,
+                    layers,
+                    chunk_fns,
+                    spans,
+                    hidden_states,
+                    aux_inputs,
+                    final_norm=self.norm,
+                    key_extra=(layer_types, unique_types, spec),
+                )
+                if not fell_back:
+                    return gemma4_modeling.Gemma4TextModelOutputWithPast(
+                        last_hidden_state=out,
+                        cache=None,
+                        shared_kv_states=None,
+                    )
+            else:
+                log_unified_declined(refusal)
+
+            # Seamless fallback reusing already-computed embeddings/masks/RoPE.
+            for idx, layer in enumerate(layers):
+                ltype = layer_types[idx]
+                hidden_states = layer(
+                    hidden_states,
+                    None,
+                    shared_kv_states=shared_kv_states,
+                    position_embeddings=position_embeddings[ltype],
+                    attention_mask=causal_mask_mapping[ltype],
+                    position_ids=position_ids,
+                    cache=None,
+                    **kwargs,
+                )
+            hidden_states = self.norm(hidden_states)
+            return gemma4_modeling.Gemma4TextModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                cache=None,
+                shared_kv_states=None,
+            )
 
         decline = _text_model_unit_decline_reason(
             self,
