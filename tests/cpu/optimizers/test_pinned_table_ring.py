@@ -192,7 +192,7 @@ def test_adam_bf16_sr_v4_kernel_sm90a_v4_streaming_zero_spills(has_scale: bool, 
     assert "0 bytes spill stores, 0 bytes spill loads" in out.stderr, out.stderr
 
 
-def test_adam_bf16_sr_v4_kernel_matches_baseline_bit_for_bit():
+def test_adam_bf16_sr_v4_kernel_matches_baseline_interpreted():
     """Run both kernels under TRITON_INTERPRET=1 in a clean subprocess and assert bit-for-bit equality."""
     code = """
 import torch
