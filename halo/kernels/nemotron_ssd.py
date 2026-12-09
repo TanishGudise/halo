@@ -2065,6 +2065,494 @@ def _ssd_bwd_dx_diag_partials_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Wave-7 Full-cuBLAS Strict-IEEE Diagonal SSD Helper Kernels (0 tl.dot, 0 spills)
+# ---------------------------------------------------------------------------
+
+# Transient m_decay[B, C, H, Q, Q] fp32 budget (512 MiB covers up to 16,384 tok at H=64, Q=128; freed immediately).
+_DIAG_BMM_MAX_BYTES = 512 * 1024 * 1024
+
+
+@triton.jit
+def _ssd_build_m_decay_kernel(
+    cb_ptr,
+    da_cs_ptr,
+    seq_idx_ptr,
+    m_decay_ptr,
+    stride_cb_b,
+    stride_cb_c,
+    stride_cb_g,
+    stride_cb_m,
+    stride_cb_k,
+    stride_seq_b,
+    stride_seq_l,
+    stride_m_b,
+    stride_m_c,
+    stride_m_h,
+    stride_m_m,
+    stride_m_k,
+    seq_len,
+    n_chunks,
+    n_heads,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Build transient lower-triangular ``M[b, c, h, m, k] = causal ? CB[b, c, g, m, k] * exp(dA_m - dA_k) : 0``."""
+    pid_bc = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_mk = tl.program_id(2)
+
+    pid_b = pid_bc // n_chunks
+    pid_c = pid_bc - pid_b * n_chunks
+    pid_g = pid_h // HEADS_PER_GROUP
+
+    num_k_tiles = tl.cdiv(CHUNK_SIZE, BLOCK_K)
+    pid_m = pid_mk // num_k_tiles
+    pid_k = pid_mk - pid_m * num_k_tiles
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    in_chunk = (offs_m[:, None] < CHUNK_SIZE) & (offs_k[None, :] < CHUNK_SIZE)
+    m_base = pid_b * stride_m_b + pid_c * stride_m_c + pid_h * stride_m_h
+    m_ptrs = m_decay_ptr + m_base + offs_m[:, None] * stride_m_m + offs_k[None, :] * stride_m_k
+
+    # Strictly upper-triangular tile -> zero store without reading CB or dA.
+    if pid_k * BLOCK_K >= (pid_m + 1) * BLOCK_M:
+        tl.store(m_ptrs, tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32), mask=in_chunk)
+        return
+
+    t_m = pid_c * CHUNK_SIZE + offs_m
+    t_k = pid_c * CHUNK_SIZE + offs_k
+    mask_m = (offs_m < CHUNK_SIZE) & (t_m < seq_len)
+    mask_k = (offs_k < CHUNK_SIZE) & (t_k < seq_len)
+
+    cb_base = pid_b * stride_cb_b + pid_c * stride_cb_c + pid_g * stride_cb_g
+    cb_tile = tl.load(
+        cb_ptr + cb_base + offs_m[:, None] * stride_cb_m + offs_k[None, :] * stride_cb_k,
+        mask=mask_m[:, None] & mask_k[None, :],
+        other=0.0,
+    )
+    da_base = (pid_b * n_heads + pid_h) * n_chunks * CHUNK_SIZE + pid_c * CHUNK_SIZE
+    da_m = tl.load(da_cs_ptr + da_base + offs_m, mask=mask_m, other=0.0)
+    da_k = tl.load(da_cs_ptr + da_base + offs_k, mask=mask_k, other=0.0)
+
+    causal_mask = (offs_k[None, :] <= offs_m[:, None]) & mask_m[:, None] & mask_k[None, :]
+    if HAS_SEQ_IDX:
+        seq_m = tl.load(seq_idx_ptr + pid_b * stride_seq_b + t_m * stride_seq_l, mask=mask_m, other=-1)
+        seq_k = tl.load(seq_idx_ptr + pid_b * stride_seq_b + t_k * stride_seq_l, mask=mask_k, other=-2)
+        causal_mask = causal_mask & (seq_m[:, None] == seq_k[None, :])
+
+    decay = tl.where(causal_mask, tl.exp(tl.where(causal_mask, da_m[:, None] - da_k[None, :], -1e9)), 0.0)
+    m_val = tl.where(causal_mask, cb_tile * decay, 0.0)
+    tl.store(m_ptrs, m_val, mask=in_chunk)
+
+
+@triton.jit
+def _ssd_pack_xdt_fp32_kernel(
+    src_ptr,
+    dt_ptr,
+    dst_ptr,
+    stride_s_b,
+    stride_s_l,
+    stride_s_h,
+    stride_s_p,
+    stride_d_b,
+    stride_d_c,
+    stride_d_h,
+    stride_d_q,
+    stride_d_p,
+    seq_len,
+    n_chunks,
+    n_heads,
+    head_dim,
+    CHUNK_SIZE: tl.constexpr,
+    USE_DT: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Pack ``[B, L, H, P]`` -> zero-padded fp32 ``[B, C, H, Q, P]``, optionally scaling by ``dt_eff``."""
+    pid_bc = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_qp = tl.program_id(2)
+
+    pid_b = pid_bc // n_chunks
+    pid_c = pid_bc - pid_b * n_chunks
+
+    num_p_tiles = tl.cdiv(head_dim, BLOCK_P)
+    pid_q = pid_qp // num_p_tiles
+    pid_p = pid_qp - pid_q * num_p_tiles
+
+    offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    t_q = pid_c * CHUNK_SIZE + offs_q
+    mask_q = (offs_q < CHUNK_SIZE) & (t_q < seq_len)
+    mask_p = offs_p < head_dim
+
+    s_base = pid_b * stride_s_b + pid_h * stride_s_h
+    val = tl.load(
+        src_ptr + s_base + t_q[:, None] * stride_s_l + offs_p[None, :] * stride_s_p,
+        mask=mask_q[:, None] & mask_p[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    if USE_DT:
+        da_base = (pid_b * n_heads + pid_h) * n_chunks * CHUNK_SIZE + pid_c * CHUNK_SIZE
+        dt_q = tl.load(dt_ptr + da_base + offs_q, mask=mask_q, other=0.0)
+        val = val * dt_q[:, None]
+
+    val = tl.where(mask_q[:, None] & mask_p[None, :], val, 0.0)
+    d_base = pid_b * stride_d_b + pid_c * stride_d_c + pid_h * stride_d_h
+    tl.store(
+        dst_ptr + d_base + offs_q[:, None] * stride_d_q + offs_p[None, :] * stride_d_p,
+        val,
+        mask=(offs_q[:, None] < CHUNK_SIZE) & mask_p[None, :],
+    )
+
+
+@triton.jit
+def _ssd_combine_fwd_out_kernel(
+    x_ptr,
+    y_diag_ptr,
+    y_off_ptr,
+    da_cs_ptr,
+    d_ptr,
+    seq_idx_ptr,
+    out_ptr,
+    stride_x_b,
+    stride_x_l,
+    stride_x_h,
+    stride_x_p,
+    stride_yd_b,
+    stride_yd_c,
+    stride_yd_h,
+    stride_yd_q,
+    stride_yd_p,
+    stride_yo_b,
+    stride_yo_c,
+    stride_yo_g,
+    stride_yo_q,
+    stride_yo_ho,
+    stride_yo_p,
+    stride_seq_b,
+    stride_seq_l,
+    stride_o_b,
+    stride_o_l,
+    stride_o_h,
+    stride_o_p,
+    seq_len,
+    n_chunks,
+    n_heads,
+    head_dim,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Combine cuBLAS ``y_diag + exp(dA_m)*y_off_raw + D*x`` into fp32 ``out[B, L, H, P]`` (0 tl.dot)."""
+    pid_bc = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_mp = tl.program_id(2)
+
+    pid_b = pid_bc // n_chunks
+    pid_c = pid_bc - pid_b * n_chunks
+    pid_g = pid_h // HEADS_PER_GROUP
+    h_off = pid_h - pid_g * HEADS_PER_GROUP
+
+    num_p_tiles = tl.cdiv(head_dim, BLOCK_P)
+    pid_m = pid_mp // num_p_tiles
+    pid_p = pid_mp - pid_m * num_p_tiles
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    t_m = pid_c * CHUNK_SIZE + offs_m
+    mask_m = (offs_m < CHUNK_SIZE) & (t_m < seq_len)
+    mask_p = offs_p < head_dim
+
+    da_base = (pid_b * n_heads + pid_h) * n_chunks * CHUNK_SIZE + pid_c * CHUNK_SIZE
+    da_m = tl.load(da_cs_ptr + da_base + offs_m, mask=mask_m, other=0.0)
+
+    if HAS_SEQ_IDX:
+        seq_start = tl.load(seq_idx_ptr + pid_b * stride_seq_b + (pid_c * CHUNK_SIZE) * stride_seq_l)
+        seq_m = tl.load(seq_idx_ptr + pid_b * stride_seq_b + t_m * stride_seq_l, mask=mask_m, other=-1)
+        off_mask_m = mask_m & (seq_m == seq_start)
+    else:
+        off_mask_m = mask_m
+
+    yo_base = pid_b * stride_yo_b + pid_c * stride_yo_c + pid_g * stride_yo_g + h_off * stride_yo_ho
+    y_off_tile = tl.load(
+        y_off_ptr + yo_base + offs_m[:, None] * stride_yo_q + offs_p[None, :] * stride_yo_p,
+        mask=off_mask_m[:, None] & mask_p[None, :],
+        other=0.0,
+    )
+    off_scale = tl.where(off_mask_m, tl.exp(tl.where(off_mask_m, da_m, -1e9)), 0.0)
+    acc = tl.where(off_mask_m[:, None], y_off_tile * off_scale[:, None], 0.0)
+
+    yd_base = pid_b * stride_yd_b + pid_c * stride_yd_c + pid_h * stride_yd_h
+    y_diag_tile = tl.load(
+        y_diag_ptr + yd_base + offs_m[:, None] * stride_yd_q + offs_p[None, :] * stride_yd_p,
+        mask=mask_m[:, None] & mask_p[None, :],
+        other=0.0,
+    )
+    acc += y_diag_tile
+
+    d_val = tl.load(d_ptr + pid_h).to(tl.float32)
+    x_base = pid_b * stride_x_b + pid_h * stride_x_h
+    x_m = tl.load(
+        x_ptr + x_base + t_m[:, None] * stride_x_l + offs_p[None, :] * stride_x_p,
+        mask=mask_m[:, None] & mask_p[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    acc += d_val * x_m
+
+    o_base = pid_b * stride_o_b + pid_h * stride_o_h
+    tl.store(
+        out_ptr + o_base + t_m[:, None] * stride_o_l + offs_p[None, :] * stride_o_p,
+        acc,
+        mask=mask_m[:, None] & mask_p[None, :],
+    )
+
+
+@triton.jit
+def _ssd_bwd_dx_combine_partials_kernel(
+    x_ptr,
+    dout_ptr,
+    out_ptr,
+    dx_diag_ptr,
+    dx_st_ptr,
+    dt_ptr,
+    da_cs_ptr,
+    d_ptr,
+    seq_idx_ptr,
+    dx_ptr,
+    ddt_direct_ptr,
+    dda_pos_ptr,
+    dd_partial_ptr,
+    dda_state_end_ptr,
+    stride_x_b,
+    stride_x_l,
+    stride_x_h,
+    stride_x_p,
+    stride_do_b,
+    stride_do_l,
+    stride_do_h,
+    stride_do_p,
+    stride_o_b,
+    stride_o_l,
+    stride_o_h,
+    stride_o_p,
+    stride_dd_b,
+    stride_dd_c,
+    stride_dd_h,
+    stride_dd_q,
+    stride_dd_p,
+    stride_ds_b,
+    stride_ds_c,
+    stride_ds_g,
+    stride_ds_q,
+    stride_ds_ho,
+    stride_ds_p,
+    stride_seq_b,
+    stride_seq_l,
+    stride_dx_b,
+    stride_dx_l,
+    stride_dx_h,
+    stride_dx_p,
+    seq_len,
+    n_chunks,
+    n_heads,
+    head_dim,
+    n_p_tiles,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Combine cuBLAS ``dx_diag`` + ``exp(dA_end - dA_k)*dx_st_raw`` + ``D*dout`` and emit partials (0 tl.dot)."""
+    pid_bc = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_kp = tl.program_id(2)
+
+    pid_b = pid_bc // n_chunks
+    pid_c = pid_bc - pid_b * n_chunks
+    pid_g = pid_h // HEADS_PER_GROUP
+    h_off = pid_h - pid_g * HEADS_PER_GROUP
+
+    pid_k = pid_kp // n_p_tiles
+    pid_p = pid_kp - pid_k * n_p_tiles
+
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    t_k = pid_c * CHUNK_SIZE + offs_k
+    mask_k = (offs_k < CHUNK_SIZE) & (t_k < seq_len)
+    mask_p = offs_p < head_dim
+
+    da_base = (pid_b * n_heads + pid_h) * n_chunks * CHUNK_SIZE + pid_c * CHUNK_SIZE
+    da_k = tl.load(da_cs_ptr + da_base + offs_k, mask=mask_k, other=0.0)
+    dt_k = tl.load(dt_ptr + da_base + offs_k, mask=mask_k, other=0.0)
+    da_end = tl.load(da_cs_ptr + da_base + CHUNK_SIZE - 1)
+
+    if HAS_SEQ_IDX:
+        last_t = tl.minimum((pid_c + 1) * CHUNK_SIZE - 1, seq_len - 1)
+        last_seq = tl.load(seq_idx_ptr + pid_b * stride_seq_b + last_t * stride_seq_l)
+        seq_k = tl.load(seq_idx_ptr + pid_b * stride_seq_b + t_k * stride_seq_l, mask=mask_k, other=-1)
+        end_mask_k = mask_k & (seq_k == last_seq)
+    else:
+        end_mask_k = mask_k
+
+    ds_base = pid_b * stride_ds_b + pid_c * stride_ds_c + pid_g * stride_ds_g + h_off * stride_ds_ho
+    dx_st_tile = tl.load(
+        dx_st_ptr + ds_base + offs_k[:, None] * stride_ds_q + offs_p[None, :] * stride_ds_p,
+        mask=end_mask_k[:, None] & mask_p[None, :],
+        other=0.0,
+    )
+    end_scale = tl.where(end_mask_k, tl.exp(tl.where(end_mask_k, da_end - da_k, -1e9)), 0.0)
+    dx_st_scaled = tl.where(end_mask_k[:, None], dx_st_tile * end_scale[:, None], 0.0)
+
+    x_base = pid_b * stride_x_b + pid_h * stride_x_h
+    x_k = tl.load(
+        x_ptr + x_base + t_k[:, None] * stride_x_l + offs_p[None, :] * stride_x_p,
+        mask=mask_k[:, None] & mask_p[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    dda_st_part = tl.sum((dx_st_scaled * dt_k[:, None]) * x_k)
+
+    dd_base = pid_b * stride_dd_b + pid_c * stride_dd_c + pid_h * stride_dd_h
+    dx_diag_tile = tl.load(
+        dx_diag_ptr + dd_base + offs_k[:, None] * stride_dd_q + offs_p[None, :] * stride_dd_p,
+        mask=mask_k[:, None] & mask_p[None, :],
+        other=0.0,
+    )
+    dx_no_dt = dx_st_scaled + dx_diag_tile
+
+    d_val = tl.load(d_ptr + pid_h).to(tl.float32)
+    do_base = pid_b * stride_do_b + pid_h * stride_do_h
+    o_base = pid_b * stride_o_b + pid_h * stride_o_h
+
+    do_k = tl.load(
+        dout_ptr + do_base + t_k[:, None] * stride_do_l + offs_p[None, :] * stride_do_p,
+        mask=mask_k[:, None] & mask_p[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    out_k = tl.load(
+        out_ptr + o_base + t_k[:, None] * stride_o_l + offs_p[None, :] * stride_o_p,
+        mask=mask_k[:, None] & mask_p[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    dx_k = d_val * do_k + dt_k[:, None] * dx_no_dt
+    dx_base = pid_b * stride_dx_b + pid_h * stride_dx_h
+    tl.store(
+        dx_ptr + dx_base + t_k[:, None] * stride_dx_l + offs_p[None, :] * stride_dx_p,
+        dx_k.to(dx_ptr.dtype.element_ty),
+        mask=mask_k[:, None] & mask_p[None, :],
+    )
+
+    ddt_dir_k = tl.sum(dx_no_dt * x_k, axis=1)
+    dda_pos_k = tl.sum(do_k * (out_k - d_val * x_k), axis=1)
+    dd_part = tl.sum(do_k * x_k)
+
+    q_part_base = ((pid_b * n_heads + pid_h) * n_chunks + pid_c) * n_p_tiles * CHUNK_SIZE + pid_p * CHUNK_SIZE
+    tl.store(ddt_direct_ptr + q_part_base + offs_k, tl.where(mask_k, ddt_dir_k, 0.0), mask=offs_k < CHUNK_SIZE)
+    tl.store(dda_pos_ptr + q_part_base + offs_k, tl.where(mask_k, dda_pos_k, 0.0), mask=offs_k < CHUNK_SIZE)
+
+    num_k_tiles = tl.cdiv(CHUNK_SIZE, BLOCK_K)
+    kp_idx = (((pid_b * n_chunks + pid_c) * n_heads + pid_h) * num_k_tiles + pid_k) * n_p_tiles + pid_p
+    tl.store(dd_partial_ptr + kp_idx, dd_part)
+    tl.store(dda_state_end_ptr + kp_idx, dda_st_part)
+
+
+def _build_m_decay(
+    cb: torch.Tensor,
+    da_cs: torch.Tensor,
+    seq_c: torch.Tensor,
+    has_seq: bool,
+    seq_len: int,
+    n_heads: int,
+    heads_per_group: int,
+) -> torch.Tensor:
+    """Materialize transient lower-triangular ``M[B, C, H, Q, Q]`` fp32 for cuBLAS diagonal ``_strict_ieee_bmm``."""
+    batch, n_chunks, _n_groups, chunk_size, _ = cb.shape
+    m_decay = torch.empty((batch, n_chunks, n_heads, chunk_size, chunk_size), device=cb.device, dtype=torch.float32)
+    bm = _block_size(chunk_size, 32)
+    bk = _block_size(chunk_size, 64)
+    grid = (batch * n_chunks, n_heads, triton.cdiv(chunk_size, bm) * triton.cdiv(chunk_size, bk))
+    _ssd_build_m_decay_kernel[grid](
+        cb,
+        da_cs,
+        seq_c,
+        m_decay,
+        cb.stride(0),
+        cb.stride(1),
+        cb.stride(2),
+        cb.stride(3),
+        cb.stride(4),
+        seq_c.stride(0) if has_seq else 0,
+        seq_c.stride(1) if has_seq else 0,
+        m_decay.stride(0),
+        m_decay.stride(1),
+        m_decay.stride(2),
+        m_decay.stride(3),
+        m_decay.stride(4),
+        seq_len,
+        n_chunks,
+        n_heads,
+        HEADS_PER_GROUP=heads_per_group,
+        CHUNK_SIZE=chunk_size,
+        HAS_SEQ_IDX=has_seq,
+        BLOCK_M=bm,
+        BLOCK_K=bk,
+        num_warps=4,
+        num_stages=2,
+    )
+    return m_decay
+
+
+def _pack_xdt_fp32(
+    src: torch.Tensor,
+    dt_eff: torch.Tensor,
+    chunk_size: int,
+    *,
+    use_dt: bool,
+) -> torch.Tensor:
+    """Pack ``[B, L, H, P]`` -> zero-padded fp32 ``[B, C, H, Q, P]`` (scaled by ``dt_eff`` when ``use_dt=True``)."""
+    batch, seq_len, n_heads, head_dim = src.shape
+    n_chunks = triton.cdiv(seq_len, chunk_size)
+    dst = torch.empty((batch, n_chunks, n_heads, chunk_size, head_dim), device=src.device, dtype=torch.float32)
+    bq = _block_size(chunk_size, 32)
+    bp = _block_size(head_dim, 64)
+    grid = (batch * n_chunks, n_heads, triton.cdiv(chunk_size, bq) * triton.cdiv(head_dim, bp))
+    _ssd_pack_xdt_fp32_kernel[grid](
+        src,
+        dt_eff,
+        dst,
+        src.stride(0),
+        src.stride(1),
+        src.stride(2),
+        src.stride(3),
+        dst.stride(0),
+        dst.stride(1),
+        dst.stride(2),
+        dst.stride(3),
+        dst.stride(4),
+        seq_len,
+        n_chunks,
+        n_heads,
+        head_dim,
+        CHUNK_SIZE=chunk_size,
+        USE_DT=use_dt,
+        BLOCK_Q=bq,
+        BLOCK_P=bp,
+        num_warps=4,
+        num_stages=2,
+    )
+    return dst
+
+
+# ---------------------------------------------------------------------------
 # Python / Autograd wrappers
 # ---------------------------------------------------------------------------
 
@@ -2442,6 +2930,7 @@ def _run_ssd_forward(
 
     # 5. Off-chunk + intra-chunk diagonal + residual output
     out = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
+    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
     if use_hybrid:
         bcg = batch * n_chunks * n_groups
         c_fp32 = _pack_bc_fp32(C_c, chunk_size)
@@ -2450,50 +2939,105 @@ def _run_ssd_forward(
             prev_states.view(bcg, heads_per_group * head_dim, state_size).transpose(1, 2),
         ).view(batch, n_chunks, n_groups, chunk_size, heads_per_group, head_dim)
         del c_fp32
-        _ssd_chunk_scan_diag_fwd_kernel[(batch * n_chunks, n_heads, num_m * num_p)](
-            x_c,
-            cb,
-            y_off_raw,
-            dt_eff,
-            da_cs,
-            D_c,
-            seq_c,
-            out,
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            cb.stride(0),
-            cb.stride(1),
-            cb.stride(2),
-            cb.stride(3),
-            cb.stride(4),
-            y_off_raw.stride(0),
-            y_off_raw.stride(1),
-            y_off_raw.stride(2),
-            y_off_raw.stride(3),
-            y_off_raw.stride(4),
-            y_off_raw.stride(5),
-            seq_c.stride(0) if has_seq else 0,
-            seq_c.stride(1) if has_seq else 0,
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            out.stride(3),
-            seq_len,
-            n_chunks,
-            head_dim,
-            HEADS_PER_GROUP=heads_per_group,
-            CHUNK_SIZE=chunk_size,
-            HAS_SEQ_IDX=has_seq,
-            BLOCK_M=block_m,
-            BLOCK_P=block_p,
-            BLOCK_K=inner_k,
-            INPUT_PRECISION=fp32_dot_prec,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=ieee_warps,
-            num_stages=ieee_stages,
-        )
+        if use_diag_bmm:
+            bch = batch * n_chunks * n_heads
+            m_decay = _build_m_decay(cb, da_cs, seq_c, has_seq, seq_len, n_heads, heads_per_group)
+            x_dt = _pack_xdt_fp32(x_c, dt_eff, chunk_size, use_dt=True)
+            y_diag = _strict_ieee_bmm(
+                m_decay.view(bch, chunk_size, chunk_size),
+                x_dt.view(bch, chunk_size, head_dim),
+            ).view(batch, n_chunks, n_heads, chunk_size, head_dim)
+            del m_decay, x_dt
+            cm_bm = _block_size(chunk_size, 32)
+            cm_bp = _block_size(head_dim, 64)
+            cm_grid = (batch * n_chunks, n_heads, triton.cdiv(chunk_size, cm_bm) * triton.cdiv(head_dim, cm_bp))
+            _ssd_combine_fwd_out_kernel[cm_grid](
+                x_c,
+                y_diag,
+                y_off_raw,
+                da_cs,
+                D_c,
+                seq_c,
+                out,
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                y_diag.stride(0),
+                y_diag.stride(1),
+                y_diag.stride(2),
+                y_diag.stride(3),
+                y_diag.stride(4),
+                y_off_raw.stride(0),
+                y_off_raw.stride(1),
+                y_off_raw.stride(2),
+                y_off_raw.stride(3),
+                y_off_raw.stride(4),
+                y_off_raw.stride(5),
+                seq_c.stride(0) if has_seq else 0,
+                seq_c.stride(1) if has_seq else 0,
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                seq_len,
+                n_chunks,
+                n_heads,
+                head_dim,
+                HEADS_PER_GROUP=heads_per_group,
+                CHUNK_SIZE=chunk_size,
+                HAS_SEQ_IDX=has_seq,
+                BLOCK_M=cm_bm,
+                BLOCK_P=cm_bp,
+                num_warps=4,
+                num_stages=2,
+            )
+            del y_diag
+        else:
+            _ssd_chunk_scan_diag_fwd_kernel[(batch * n_chunks, n_heads, num_m * num_p)](
+                x_c,
+                cb,
+                y_off_raw,
+                dt_eff,
+                da_cs,
+                D_c,
+                seq_c,
+                out,
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                cb.stride(0),
+                cb.stride(1),
+                cb.stride(2),
+                cb.stride(3),
+                cb.stride(4),
+                y_off_raw.stride(0),
+                y_off_raw.stride(1),
+                y_off_raw.stride(2),
+                y_off_raw.stride(3),
+                y_off_raw.stride(4),
+                y_off_raw.stride(5),
+                seq_c.stride(0) if has_seq else 0,
+                seq_c.stride(1) if has_seq else 0,
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                seq_len,
+                n_chunks,
+                head_dim,
+                HEADS_PER_GROUP=heads_per_group,
+                CHUNK_SIZE=chunk_size,
+                HAS_SEQ_IDX=has_seq,
+                BLOCK_M=block_m,
+                BLOCK_P=block_p,
+                BLOCK_K=inner_k,
+                INPUT_PRECISION=fp32_dot_prec,
+                USE_BF16_DOT=use_bf16_dot,
+                num_warps=ieee_warps,
+                num_stages=ieee_stages,
+            )
         del y_off_raw
     else:
         _ssd_chunk_scan_fwd_kernel[(batch * n_chunks, n_heads, num_m * num_p)](
@@ -2825,7 +3369,8 @@ def _run_ssd_backward(
         del dcb, dcb_2d, c_fp32
 
     # 5. dx + per-p-tile partials
-    dx_bk = _block_size(chunk_size, 64 if fp32_dot_prec == "ieee" else 32)
+    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
+    dx_bk = _block_size(chunk_size, 32 if use_diag_bmm else (64 if fp32_dot_prec == "ieee" else 32))
     dx_bm = _block_size(chunk_size, 32)
     dx_bp = _block_size(head_dim, 64)
     dx_num_k = triton.cdiv(chunk_size, dx_bk)
@@ -2843,67 +3388,136 @@ def _run_ssd_backward(
             dchunk_states.view(bcg, heads_per_group * head_dim, state_size).transpose(1, 2),
         ).view(batch, n_chunks, n_groups, chunk_size, heads_per_group, head_dim)
         del b_fp32
-        _ssd_bwd_dx_diag_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * dx_num_p)](
-            x_c,
-            dout_c,
-            out_c,
-            cb,
-            dx_st_raw,
-            dt_eff,
-            da_cs,
-            D_c,
-            seq_c,
-            dx,
-            ddt_dir_part,
-            dda_pos_part,
-            dd_part,
-            dda_st_part,
-            x_c.stride(0),
-            x_c.stride(1),
-            x_c.stride(2),
-            x_c.stride(3),
-            dout_c.stride(0),
-            dout_c.stride(1),
-            dout_c.stride(2),
-            dout_c.stride(3),
-            out_c.stride(0),
-            out_c.stride(1),
-            out_c.stride(2),
-            out_c.stride(3),
-            cb.stride(0),
-            cb.stride(1),
-            cb.stride(2),
-            cb.stride(3),
-            cb.stride(4),
-            dx_st_raw.stride(0),
-            dx_st_raw.stride(1),
-            dx_st_raw.stride(2),
-            dx_st_raw.stride(3),
-            dx_st_raw.stride(4),
-            dx_st_raw.stride(5),
-            seq_c.stride(0) if has_seq else 0,
-            seq_c.stride(1) if has_seq else 0,
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            dx.stride(3),
-            seq_len,
-            n_chunks,
-            n_heads,
-            head_dim,
-            dx_num_p,
-            HEADS_PER_GROUP=heads_per_group,
-            CHUNK_SIZE=chunk_size,
-            HAS_SEQ_IDX=has_seq,
-            BLOCK_K=dx_bk,
-            BLOCK_M=dx_bm,
-            BLOCK_P=dx_bp,
-            INPUT_PRECISION=fp32_dot_prec,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=ieee_warps,
-            num_stages=ieee_stages,
-        )
-        del dx_st_raw, cb
+        if use_diag_bmm:
+            bch = batch * n_chunks * n_heads
+            m_decay = _build_m_decay(cb, da_cs, seq_c, has_seq, seq_len, n_heads, heads_per_group)
+            del cb
+            dout_fp32 = _pack_xdt_fp32(dout_c, dt_eff, chunk_size, use_dt=False)
+            dx_diag = _strict_ieee_bmm(
+                m_decay.view(bch, chunk_size, chunk_size).transpose(1, 2),
+                dout_fp32.view(bch, chunk_size, head_dim),
+            ).view(batch, n_chunks, n_heads, chunk_size, head_dim)
+            del m_decay, dout_fp32
+            _ssd_bwd_dx_combine_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * dx_num_p)](
+                x_c,
+                dout_c,
+                out_c,
+                dx_diag,
+                dx_st_raw,
+                dt_eff,
+                da_cs,
+                D_c,
+                seq_c,
+                dx,
+                ddt_dir_part,
+                dda_pos_part,
+                dd_part,
+                dda_st_part,
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                dout_c.stride(0),
+                dout_c.stride(1),
+                dout_c.stride(2),
+                dout_c.stride(3),
+                out_c.stride(0),
+                out_c.stride(1),
+                out_c.stride(2),
+                out_c.stride(3),
+                dx_diag.stride(0),
+                dx_diag.stride(1),
+                dx_diag.stride(2),
+                dx_diag.stride(3),
+                dx_diag.stride(4),
+                dx_st_raw.stride(0),
+                dx_st_raw.stride(1),
+                dx_st_raw.stride(2),
+                dx_st_raw.stride(3),
+                dx_st_raw.stride(4),
+                dx_st_raw.stride(5),
+                seq_c.stride(0) if has_seq else 0,
+                seq_c.stride(1) if has_seq else 0,
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                dx.stride(3),
+                seq_len,
+                n_chunks,
+                n_heads,
+                head_dim,
+                dx_num_p,
+                HEADS_PER_GROUP=heads_per_group,
+                CHUNK_SIZE=chunk_size,
+                HAS_SEQ_IDX=has_seq,
+                BLOCK_K=dx_bk,
+                BLOCK_P=dx_bp,
+                num_warps=4,
+                num_stages=2,
+            )
+            del dx_st_raw, dx_diag
+        else:
+            _ssd_bwd_dx_diag_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * dx_num_p)](
+                x_c,
+                dout_c,
+                out_c,
+                cb,
+                dx_st_raw,
+                dt_eff,
+                da_cs,
+                D_c,
+                seq_c,
+                dx,
+                ddt_dir_part,
+                dda_pos_part,
+                dd_part,
+                dda_st_part,
+                x_c.stride(0),
+                x_c.stride(1),
+                x_c.stride(2),
+                x_c.stride(3),
+                dout_c.stride(0),
+                dout_c.stride(1),
+                dout_c.stride(2),
+                dout_c.stride(3),
+                out_c.stride(0),
+                out_c.stride(1),
+                out_c.stride(2),
+                out_c.stride(3),
+                cb.stride(0),
+                cb.stride(1),
+                cb.stride(2),
+                cb.stride(3),
+                cb.stride(4),
+                dx_st_raw.stride(0),
+                dx_st_raw.stride(1),
+                dx_st_raw.stride(2),
+                dx_st_raw.stride(3),
+                dx_st_raw.stride(4),
+                dx_st_raw.stride(5),
+                seq_c.stride(0) if has_seq else 0,
+                seq_c.stride(1) if has_seq else 0,
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                dx.stride(3),
+                seq_len,
+                n_chunks,
+                n_heads,
+                head_dim,
+                dx_num_p,
+                HEADS_PER_GROUP=heads_per_group,
+                CHUNK_SIZE=chunk_size,
+                HAS_SEQ_IDX=has_seq,
+                BLOCK_K=dx_bk,
+                BLOCK_M=dx_bm,
+                BLOCK_P=dx_bp,
+                INPUT_PRECISION=fp32_dot_prec,
+                USE_BF16_DOT=use_bf16_dot,
+                num_warps=ieee_warps,
+                num_stages=ieee_stages,
+            )
+            del dx_st_raw, cb
     else:
         _ssd_bwd_dx_partials_kernel[(batch * n_chunks, n_heads, dx_num_k * dx_num_p)](
             x_c,
