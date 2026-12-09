@@ -44,6 +44,7 @@ from halo.models.decoder_layer_graphs import install_layer_graphs
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3_fused_projections import apply_qwen3_fused_projections
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -259,5 +260,7 @@ def apply_run_model_policies(
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)
+    # Fuse q/k/v and gate/up projections on single-GPU dense Qwen3 before layer/decoder graph capture.
+    apply_qwen3_fused_projections(model, model_config)
     # Else a small batch on one GPU spends its step launching each decoder layer's kernels from Python.
     install_layer_graphs(model, model_config)
