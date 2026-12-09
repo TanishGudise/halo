@@ -331,13 +331,56 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+_TABLE_RING_SLOTS = 16
+
+
+class _PinnedTableRing:
+    """Reusable ring of 1D-flat pinned host + device staging buffers, eliminating per-step
+    ``cudaHostAlloc``/``cudaFreeHost`` while returning strictly C-contiguous ``(rows, cols)`` views."""
+
+    def __init__(self, rows: int, dtype: torch.dtype) -> None:
+        self._rows = rows
+        self._dtype = dtype
+        self._slots: dict[tuple[torch.device, int], tuple[list[Tensor], list[Tensor], int]] = {}
+
+    def stage(self, table: Tensor, device: torch.device) -> Tensor:
+        rows, cols = table.shape
+        if rows != self._rows:
+            raise ValueError(f"Expected {self._rows} rows, got {rows}")
+        cap = max(64, 1 << (max(cols, 1) - 1).bit_length())
+        key = (device, cap)
+        entry = self._slots.get(key)
+        if entry is None:
+            flat_cap = rows * cap
+            hosts = [torch.empty(flat_cap, dtype=self._dtype, pin_memory=True) for _ in range(_TABLE_RING_SLOTS)]
+            devs = [torch.empty(flat_cap, dtype=self._dtype, device=device) for _ in range(_TABLE_RING_SLOTS)]
+            idx = 0
+        else:
+            hosts, devs, idx = entry
+        n = rows * cols
+        host_view = hosts[idx][:n].view(rows, cols)
+        dev_view = devs[idx][:n].view(rows, cols)
+        host_view.copy_(table)
+        dev_view.copy_(host_view, non_blocking=True)
+        self._slots[key] = (hosts, devs, (idx + 1) % _TABLE_RING_SLOTS)
+        return dev_view
+
+
+_INDEX_RING = _PinnedTableRing(_INDEX_ROWS, torch.int64)
+_HPARAM_RING = _PinnedTableRing(8, torch.float32)
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    if device.type == "cuda" and torch.cuda.is_available():
+        index = _INDEX_RING.stage(index, device)
+        hparams = _HPARAM_RING.stage(hparams, device)
+    else:
+        # Fallback for CPU unit tests mocking CUDA parameters and Tensor.pin_memory.
+        index = index.pin_memory().to(device, non_blocking=True)
+        hparams = hparams.pin_memory().to(device, non_blocking=True)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
