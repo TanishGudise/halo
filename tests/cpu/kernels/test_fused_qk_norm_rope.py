@@ -22,7 +22,7 @@ from tests.common.rms_norm_reference import interpreter_compat
 interpreter_compat()
 
 torch.manual_seed(0)
-B, S, nq, nkv, D = 2, 7, 4, 2, 16
+B, S, nq, nkv, D = 2, 23, 4, 2, 16
 Q, K, V = nq * D, nkv * D, nkv * D
 eps = 1e-6
 qkv = torch.randn(B, S, Q + K + V, dtype=torch.float32)
@@ -84,7 +84,7 @@ def test_fused_qk_norm_rope_builds_for_sm90a_without_spills(kind):
         kernel = fqr._fused_qk_norm_rope_fwd_kernel
         sig = {
             name: "constexpr"
-            if name == "HALF_DIM"
+            if name in ("HALF_DIM", "BLOCK_T")
             else "*fp32"
             if name in ("q_rstd_ptr", "k_rstd_ptr")
             else "*bf16"
@@ -99,7 +99,7 @@ def test_fused_qk_norm_rope_builds_for_sm90a_without_spills(kind):
         kernel = fqr._fused_qk_norm_rope_bwd_kernel
         sig = {
             name: "constexpr"
-            if name == "HALF_DIM"
+            if name in ("HALF_DIM", "BLOCK_T")
             else "*fp32"
             if name in ("q_rstd_ptr", "k_rstd_ptr", "dq_w_partial_ptr", "dk_w_partial_ptr")
             else "*bf16"
@@ -108,7 +108,7 @@ def test_fused_qk_norm_rope_builds_for_sm90a_without_spills(kind):
             for name in kernel.arg_names
         }
         warps = fqr._BWD_WARPS
-    src = ASTSource(fn=kernel, signature=sig, constexprs={"HALF_DIM": 64})
+    src = ASTSource(fn=kernel, signature=sig, constexprs={"HALF_DIM": 64, "BLOCK_T": fqr._BLOCK_T})
     ptx = triton.compile(src, target=GPUTarget("cuda", 90, 32), options={"num_warps": warps}).asm["ptx"]
     assert re.search(r"^\.target sm_90a", ptx, re.M), "not built for sm_90a"
     assert "ld.local" not in ptx and "st.local" not in ptx, f"{kind} spilled registers on sm_90a"
