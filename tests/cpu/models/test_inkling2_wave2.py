@@ -674,6 +674,39 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
         ),
         # inkling2_ops.py (10 kernels, exercising key constexpr variants)
         (
+            "dual_rms_norm_cat_fwd_single_pass",
+            inkling2_ops._dual_rms_norm_cat_fwd_kernel,
+            {
+                "h_ptr": "*fp32",
+                "m_ptr": "*fp32",
+                "out_ptr": "*bf16",
+                "rstd_h_ptr": "*fp32",
+                "rstd_m_ptr": "*fp32",
+                "eps": "fp32",
+                "h_stride": "i32",
+                "m_stride": "i32",
+            },
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 4096, "SINGLE_PASS": True},
+            8,
+        ),
+        (
+            "dual_rms_norm_cat_bwd_single_pass",
+            inkling2_ops._dual_rms_norm_cat_bwd_kernel,
+            {
+                "dout_ptr": "*bf16",
+                "h_ptr": "*fp32",
+                "m_ptr": "*fp32",
+                "rstd_h_ptr": "*fp32",
+                "rstd_m_ptr": "*fp32",
+                "dh_ptr": "*fp32",
+                "dm_ptr": "*fp32",
+                "h_stride": "i32",
+                "m_stride": "i32",
+            },
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 4096, "SINGLE_PASS": True},
+            8,
+        ),
+        (
             "dual_rms_norm_cat_fwd",
             inkling2_ops._dual_rms_norm_cat_fwd_kernel,
             {
@@ -686,7 +719,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "h_stride": "i32",
                 "m_stride": "i32",
             },
-            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256, "SINGLE_PASS": False},
             4,
         ),
         (
@@ -703,7 +736,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "h_stride": "i32",
                 "m_stride": "i32",
             },
-            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256},
+            {"HIDDEN_SIZE": 2304, "BLOCK_H": 256, "SINGLE_PASS": False},
             4,
         ),
         (
@@ -852,7 +885,19 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
             {"TOP_K": 8, "K_PAD": 8, "NORM_EPS": inkling2_ops._TOPK_WEIGHT_NORM_EPS},
             4,
         ),
-        # moe_permute.py (2 kernels)
+        # moe_permute.py (4 kernels)
+        (
+            "moe_gather_permute_exact",
+            moe_permute._gather_permute_kernel,
+            {
+                "tokens_ptr": "*bf16",
+                "sorted_idx_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "hidden": "i32",
+            },
+            {"BLOCK_H": 256, "EXACT_H": True},
+            1,
+        ),
         (
             "moe_gather_reduce_exact",
             moe_permute._gather_reduce_kernel,
@@ -865,7 +910,20 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "hidden": "i32",
             },
             {"TOP_K": 8, "HAS_WEIGHT": True, "BLOCK_H": 256, "EXACT_H": True},
-            4,
+            1,
+        ),
+        (
+            "moe_weighted_unpermute_bwd_dx_exact",
+            moe_permute._weighted_unpermute_bwd_dx_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "token_idx_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_out_stride": "i64",
+            },
+            {"hidden": 2304, "BLOCK_H": 256, "EXACT_H": True},
+            1,
         ),
         (
             "moe_weighted_unpermute_bwd_exact",
@@ -880,8 +938,8 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "grad_out_stride": "i64",
                 "weight_grad": "i32",
             },
-            {"hidden": 2304, "BLOCK_H": 256, "EXACT_H": True},
-            4,
+            {"hidden": 2304, "BLOCK_H": 256, "EXACT_H": True, "CONTIGUOUS_GRAD": True},
+            1,
         ),
         # moe_route_sort.py (3 standalone entry kernels; _block_slots is an inlined helper)
         (

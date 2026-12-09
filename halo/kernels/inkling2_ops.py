@@ -9,7 +9,9 @@ import triton.language as tl
 
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _ELEM_BLOCK = 256
+_MSG_GATE_BLOCK = 1024
 _NORM_BLOCK = 256
+_DUAL_NORM_SINGLE_PASS_MAX_H = 4096
 # Elements one L2Clip program covers: rows of a head each, so a 16-wide head takes 128 rows a program and a 128-wide one
 # 16. One row a program launched 491,520 programs of 16 or 128 elements at 4096x5 on the H200, 5 to 40 times off its
 # bandwidth.
@@ -34,7 +36,7 @@ def _strided_rows(tensor: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["eps", "h_stride", "m_stride"])
+@triton.jit(do_not_specialize=["eps"])
 def _dual_rms_norm_cat_fwd_kernel(
     h_ptr,
     m_ptr,
@@ -46,30 +48,44 @@ def _dual_rms_norm_cat_fwd_kernel(
     m_stride,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SINGLE_PASS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     h_base = row * h_stride
     m_base = row * m_stride
     out_base = row * (2 * HIDDEN_SIZE)
+    inv_h = float(HIDDEN_SIZE)
+
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < HIDDEN_SIZE
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rstd_h = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(hv * hv, axis=0), inv_h) + eps))
+        rstd_m = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(mv * mv, axis=0), inv_h) + eps))
+        tl.store(rstd_h_ptr + row, rstd_h)
+        tl.store(rstd_m_ptr + row, rstd_m)
+        tl.store(out_ptr + out_base + cols, hv * rstd_h, mask=mask, eviction_policy="evict_first")
+        tl.store(out_ptr + out_base + HIDDEN_SIZE + cols, mv * rstd_m, mask=mask, eviction_policy="evict_first")
+        return
 
     ss_h = tl.zeros((BLOCK_H,), dtype=tl.float32)
     ss_m = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
+        cols = start + tl.arange(0, BLOCK_H)
         mask = cols < HIDDEN_SIZE
         hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
         mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         ss_h += hv * hv
         ss_m += mv * mv
 
-    inv_h = float(HIDDEN_SIZE)
     rstd_h = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(ss_h, axis=0), inv_h) + eps))
     rstd_m = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(ss_m, axis=0), inv_h) + eps))
     tl.store(rstd_h_ptr + row, rstd_h)
     tl.store(rstd_m_ptr + row, rstd_m)
 
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
+        cols = start + tl.arange(0, BLOCK_H)
         mask = cols < HIDDEN_SIZE
         hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
         mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
@@ -77,7 +93,7 @@ def _dual_rms_norm_cat_fwd_kernel(
         tl.store(out_ptr + out_base + HIDDEN_SIZE + cols, mv * rstd_m, mask=mask)
 
 
-@triton.jit(do_not_specialize=["h_stride", "m_stride"])
+@triton.jit
 def _dual_rms_norm_cat_bwd_kernel(
     dout_ptr,
     h_ptr,
@@ -90,6 +106,7 @@ def _dual_rms_norm_cat_bwd_kernel(
     m_stride,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SINGLE_PASS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     in_base = row * HIDDEN_SIZE
@@ -99,11 +116,27 @@ def _dual_rms_norm_cat_bwd_kernel(
 
     rstd_h = tl.load(rstd_h_ptr + row).to(tl.float32)
     rstd_m = tl.load(rstd_m_ptr + row).to(tl.float32)
+    inv_n = tl.div_rn(1.0, float(HIDDEN_SIZE))
+
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < HIDDEN_SIZE
+        gh = tl.load(dout_ptr + out_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        scale_h = tl.sum(gh * hv, axis=0) * rstd_h * rstd_h * inv_n
+        scale_m = tl.sum(gm * mv, axis=0) * rstd_m * rstd_m * inv_n
+        tl.store(dh_ptr + in_base + cols, rstd_h * (gh - hv * scale_h), mask=mask, eviction_policy="evict_first")
+        tl.store(dm_ptr + in_base + cols, rstd_m * (gm - mv * scale_m), mask=mask, eviction_policy="evict_first")
+        return
 
     dot_h = tl.zeros((BLOCK_H,), dtype=tl.float32)
     dot_m = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
+        cols = start + tl.arange(0, BLOCK_H)
         mask = cols < HIDDEN_SIZE
         gh = tl.load(dout_ptr + out_base + cols, mask=mask, other=0.0).to(tl.float32)
         gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0).to(tl.float32)
@@ -112,12 +145,11 @@ def _dual_rms_norm_cat_bwd_kernel(
         dot_h += gh * hv
         dot_m += gm * mv
 
-    inv_n = tl.div_rn(1.0, float(HIDDEN_SIZE))
     scale_h = tl.sum(dot_h, axis=0) * rstd_h * rstd_h * inv_n
     scale_m = tl.sum(dot_m, axis=0) * rstd_m * rstd_m * inv_n
 
     for start in range(0, HIDDEN_SIZE, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H).to(tl.int64)
+        cols = start + tl.arange(0, BLOCK_H)
         mask = cols < HIDDEN_SIZE
         gh = tl.load(dout_ptr + out_base + cols, mask=mask, other=0.0).to(tl.float32)
         gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0).to(tl.float32)
@@ -125,6 +157,14 @@ def _dual_rms_norm_cat_bwd_kernel(
         mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(dh_ptr + in_base + cols, rstd_h * (gh - hv * scale_h), mask=mask)
         tl.store(dm_ptr + in_base + cols, rstd_m * (gm - mv * scale_m), mask=mask)
+
+
+def _dual_norm_launch_cfg(hidden_size: int) -> tuple[int, bool, int]:
+    if hidden_size <= _DUAL_NORM_SINGLE_PASS_MAX_H:
+        block_h = max(64, triton.next_power_of_2(hidden_size))
+        num_warps = 8 if block_h >= 2048 else 4
+        return block_h, True, num_warps
+    return _NORM_BLOCK, False, 4
 
 
 class _FusedDualRMSNormCat(torch.autograd.Function):
@@ -141,9 +181,10 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         rstd_h = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
+            block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
             _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
                 h_2d, m_2d, out, rstd_h, rstd_m, float(eps), h_2d.stride(0), m_2d.stride(0),
-                HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
             )  # fmt: skip
         ctx.save_for_backward(h_2d, m_2d, rstd_h, rstd_m)
         ctx.orig_shape = orig_shape
@@ -157,9 +198,10 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
         dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
         if n_rows > 0 and hidden_size > 0:
+            block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
             _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
                 dout, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0), m_2d.stride(0),
-                HIDDEN_SIZE=hidden_size, BLOCK_H=_NORM_BLOCK,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
             )  # fmt: skip
         return dh.view(ctx.orig_shape), dm.view(ctx.orig_shape), None, None
 
@@ -176,7 +218,7 @@ def fused_dual_rms_norm_cat(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["hidden_size", "h_stride", "m_stride"])
+@triton.jit
 def _message_gate_mix_fwd_kernel(
     raw_gates_ptr,
     h_ptr,
@@ -188,23 +230,25 @@ def _message_gate_mix_fwd_kernel(
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     base_h = row * hidden_size + cols
     base_g = row * (2 * hidden_size) + cols
 
-    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0).to(tl.float32)
-    raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0).to(tl.float32)
-    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
     mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
     out = (1.0 - fg) * hv + mg * mv
-    tl.store(out_ptr + base_h, out, mask=mask)
+    tl.store(out_ptr + base_h, out, mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["hidden_size", "h_stride", "m_stride"])
+@triton.jit
 def _message_gate_mix_bwd_kernel(
     dout_ptr,
     raw_gates_ptr,
@@ -219,24 +263,28 @@ def _message_gate_mix_bwd_kernel(
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     base_h = row * hidden_size + cols
     base_g = row * (2 * hidden_size) + cols
 
-    dout = tl.load(dout_ptr + base_h, mask=mask, other=0.0).to(tl.float32)
-    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0).to(tl.float32)
-    raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0).to(tl.float32)
-    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + base_h, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw_mg = tl.load(raw_gates_ptr + base_g + hidden_size, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    hv = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    mv = tl.load(m_ptr + row * m_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
     mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
 
-    tl.store(dh_ptr + base_h, dout * (1.0 - fg), mask=mask)
-    tl.store(dm_ptr + base_h, dout * mg, mask=mask)
-    tl.store(d_raw_gates_ptr + base_g, -dout * hv * (1.0 - fg * fg), mask=mask)
-    tl.store(d_raw_gates_ptr + base_g + hidden_size, dout * mv * (1.0 - mg * mg), mask=mask)
+    tl.store(dh_ptr + base_h, dout * (1.0 - fg), mask=mask, eviction_policy="evict_first")
+    tl.store(dm_ptr + base_h, dout * mg, mask=mask, eviction_policy="evict_first")
+    tl.store(d_raw_gates_ptr + base_g, -dout * hv * (1.0 - fg * fg), mask=mask, eviction_policy="evict_first")
+    tl.store(
+        d_raw_gates_ptr + base_g + hidden_size, dout * mv * (1.0 - mg * mg), mask=mask, eviction_policy="evict_first"
+    )
 
 
 class _FusedMessageGateMix(torch.autograd.Function):
@@ -251,9 +299,10 @@ class _FusedMessageGateMix(torch.autograd.Function):
         # Upstream Inkling2LoopMessageGate returns fp32.
         out = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
-            grid = (n_rows, triton.cdiv(hidden_size, _ELEM_BLOCK))
+            block_h = _MSG_GATE_BLOCK if hidden_size >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+            grid = (n_rows, triton.cdiv(hidden_size, block_h))
             _message_gate_mix_fwd_kernel[grid](
-                g_2d, h_2d, m_2d, out, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=_ELEM_BLOCK
+                g_2d, h_2d, m_2d, out, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=block_h, num_warps=4
             )
         ctx.save_for_backward(g_2d, h_2d, m_2d)
         ctx.orig_shape = orig_shape
@@ -268,10 +317,12 @@ class _FusedMessageGateMix(torch.autograd.Function):
         dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
         dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
         if n_rows > 0 and hidden_size > 0:
-            grid = (n_rows, triton.cdiv(hidden_size, _ELEM_BLOCK))
+            block_h = _MSG_GATE_BLOCK if hidden_size >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+            grid = (n_rows, triton.cdiv(hidden_size, block_h))
             _message_gate_mix_bwd_kernel[grid](
-                dout, g_2d, h_2d, m_2d, dg, dh, dm, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=_ELEM_BLOCK
-            )
+                dout, g_2d, h_2d, m_2d, dg, dh, dm, hidden_size, h_2d.stride(0), m_2d.stride(0),
+                BLOCK_H=block_h, num_warps=4,
+            )  # fmt: skip
         return dg.view(*ctx.orig_shape[:-1], 2 * hidden_size), dh.view(ctx.orig_shape), dm.view(ctx.orig_shape)
 
 
