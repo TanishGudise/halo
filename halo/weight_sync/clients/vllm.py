@@ -358,6 +358,9 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._packed_streams: list[torch.cuda.Stream] | None = None
         self._cached_declare: tuple[tuple[tuple[str, torch.dtype, tuple[int, ...]], ...], dict, bytes] | None = None
         self.last_push_timings: dict[str, float] | None = None
+        self._pre_open_ms = 0.0
+        # Only a client whose last push streamed pre-opens: the next push of the same model streams and adopts it.
+        self._last_push_streamed = False
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -376,6 +379,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._stream_stop_event: threading.Event | None = None
         self._stream_queued_declare = False
         self._stream_open_ms = 0.0
+        self._stream_open_wait_ms = 0.0
+        self._stream_pre_opened = False
         self._stream_rpc_ms = 0.0
         self._stream_producer_wait_ms = 0.0
         self._stream_sender_wait_ms = 0.0
@@ -455,16 +460,26 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         if self._unusable_reason is not None:
             raise RuntimeError(self._unusable_reason)
         self.verify_transport()
+        pre_opened = self._stream_pending_open
         self._reset_streaming_state()
         self._stream_slices = self._split_manifest_slices(manifest)
         self._stream_active = True
+        if pre_opened is not None and pre_opened.is_done() and pre_opened.error is not None:
+            # Its open unwound itself (pause lifted, session closed), so the push opens again, as without a pre-open.
+            logger.warning(
+                f"The pre-opened weight update failed ({pre_opened.error}); opening it in the push instead."
+            )
+            pre_opened = None
 
         def _timed_open() -> None:
             t0 = time.perf_counter()
             self._open_update()
             self._stream_open_ms = (time.perf_counter() - t0) * 1000.0
 
-        self._stream_pending_open = AsyncCall(_timed_open, name="open weight update")
+        self._stream_pre_opened = pre_opened is not None
+        self._stream_pending_open = (
+            pre_opened if pre_opened is not None else AsyncCall(_timed_open, name="open weight update")
+        )
         # Reserve 3 extra slots for zero-byte control messages ("declare", "finish_slice", sentinel) so they never
         # block the producer when the slab queue is full.
         self._stream_queue = queue.Queue(maxsize=self._stream_queue_depth() + 3)
@@ -485,7 +500,58 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         if self._stream_pending_open is None:
             return
         pending, self._stream_pending_open = self._stream_pending_open, None
-        pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+        t0 = time.perf_counter()
+        try:
+            pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+        finally:
+            self._stream_open_wait_ms += (time.perf_counter() - t0) * 1000.0
+
+    @property
+    def has_pending_pre_open(self) -> bool:
+        """Whether an update :meth:`pre_open_update` started waits for a push to adopt it."""
+        return not self._stream_active and self._stream_pending_open is not None
+
+    def pre_open_update(self) -> bool:
+        """Start opening the engine's next update now, off the next push's critical path, for a caller that knows the
+        engine serves nothing until that push. The open is HTTP alone (the identity read, ``/pause`` and
+        ``/start_weight_update``, see :meth:`_start_engine_update`): it reads no tensor and launches no CUDA work, so it
+        cannot race the optimizer still writing the weights the push will gather. :meth:`begin_streaming_update`
+        adopts it; :meth:`cancel_pre_open` and :meth:`abort_weight_update` close it and resume the engine. Returns
+        whether an open started."""
+        if (
+            self._stream_active
+            or self._stream_pending_open is not None
+            or self._update_open
+            or not self._last_push_streamed
+            or not self.supports_streaming_manifest()
+        ):
+            return False
+
+        def _timed_pre_open() -> None:
+            t0 = time.perf_counter()
+            self._open_update()
+            self._pre_open_ms = (time.perf_counter() - t0) * 1000.0
+
+        self._pre_open_ms = 0.0
+        self._stream_pending_open = AsyncCall(_timed_pre_open, name="pre-open weight update")
+        return True
+
+    def cancel_pre_open(self) -> None:
+        """Close a pre-opened update no push adopted and resume the engine; never raises."""
+        if self.has_pending_pre_open:
+            self.abort_weight_update()
+
+    def join_pre_open(self) -> None:
+        """Let a push that does not stream adopt a pending pre-open: wait for it, so the push's first chunk finds the
+        update open. A failed pre-open unwound itself, and the push opens its own."""
+        if not self.has_pending_pre_open:
+            return
+        pending, self._stream_pending_open = self._stream_pending_open, None
+        pending.join(GROUP_FORMATION_TIMEOUT_S)
+        if pending.is_alive():
+            raise TimeoutError(f"{pending.name} still blocked after {GROUP_FORMATION_TIMEOUT_S:.0f}s — server wedged?")
+        if pending.error is not None:
+            logger.warning(f"The pre-opened weight update failed ({pending.error}); the push opens its own.")
 
     def _drain_stream_queue(self) -> None:
         work_queue = self._stream_queue
@@ -704,6 +770,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
 
     def finish_weight_update(self) -> None:
         if not self._stream_active:
+            self._last_push_streamed = False
             super().finish_weight_update()
             return
         t_load_start = time.perf_counter()
@@ -711,6 +778,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         session_close_ms = 0.0
         resume_ms = 0.0
         open_ms = 0.0
+        open_wait_ms = 0.0
+        pre_opened = False
         rpc_ms = 0.0
         producer_wait_ms = 0.0
         sender_wait_ms = 0.0
@@ -730,7 +799,9 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             if self._stream_worker_error is not None:
                 raise self._stream_worker_error
             server_load_ms = (time.perf_counter() - t_load_start) * 1000.0
-            open_ms = self._stream_open_ms
+            pre_opened = self._stream_pre_opened
+            open_ms = self._pre_open_ms if pre_opened else self._stream_open_ms
+            open_wait_ms = self._stream_open_wait_ms
             rpc_ms = self._stream_rpc_ms
             producer_wait_ms = self._stream_producer_wait_ms
             sender_wait_ms = self._stream_sender_wait_ms
@@ -738,6 +809,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             t_close_start = time.perf_counter()
             self.end_engine_update(flushed=True)
             session_close_ms = (time.perf_counter() - t_close_start) * 1000.0
+            self._last_push_streamed = True
         except BaseException:
             self._join_stream_worker(stop=True)
             if self._stream_declared is not None:
@@ -763,6 +835,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self.last_push_timings = {
             "server_load_ms": server_load_ms,
             "open_ms": open_ms,
+            "open_wait_ms": open_wait_ms,
+            "pre_opened": float(pre_opened),
             "overlap_rpc_ms": rpc_ms,
             "producer_wait_ms": producer_wait_ms,
             "sender_wait_ms": sender_wait_ms,

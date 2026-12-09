@@ -94,7 +94,7 @@ layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begi
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
 forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, multi-
 buffered buffers on vLLM (`HALO_WEIGHT_SYNC_PACKED_MB`, `HALO_WEIGHT_SYNC_PACKED_BUFFERS`; each sync logs its
-`trainer_gather` / `server_load` / `session_close` / `resume` split at INFO), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
+`trainer_gather` / `server_load` / `session_close` / `resume` split at INFO, with the open's own time, whether it was pre-opened, and `open_wait`, the part of it the push waited on), typed chunks on SGLang, each the size of its chunk. A chunk is cut before
 `HALO_WEIGHT_SYNC_CHUNK_MB` (1 GiB) is exceeded, and a larger tensor rides alone. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
@@ -129,6 +129,15 @@ each push at half of one server's rate. `rollout_sync_topology: single_group` se
 **The quiesce spans the streaming.** It opens with the first full chunk and closes when the last
 lands, so a server stops serving for as long as the gather runs (minutes at 397B). Every push pauses all servers
 together ([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
+
+**Online GRPO pre-opens the next update.** Its engine serves nothing between a training round's generation and the
+next push, so after a training round's `_generate_and_score_completions` the forwarding rank sends that push's
+identity read, `/pause` and `/start_weight_update` on a background thread, beside the round's loss, backward and
+optimizer step instead of inside the push every rank waits for (`VLLMWeightSyncClient.pre_open_update`; ~45 ms of each
+gpt-oss-20b push on B300). The open is HTTP alone and reads no weight, so the pushed bytes are unchanged. Only a client
+whose last push streamed pre-opens, and none ahead of the last step. The next streaming push adopts it and its first
+declare still waits for it; a buffered push joins it before its first chunk; a push that sends nothing, a generation
+that reaches the engine first, an abort and `close_communicator` each close it and resume the engine.
 
 - **vLLM** is paused with `/pause?mode=keep`: in-flight generations (the prefetched rounds) freeze and
   resume under the new weights, the staleness the sampling-logprob IS ratio corrects. vLLM's

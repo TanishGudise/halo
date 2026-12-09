@@ -1002,6 +1002,11 @@ def gather_and_send_weights(
             )
         )
         interleaved_streaming = bool(streaming_manifest) and can_interleave
+    if sender is not None and streaming_manifest is None:
+        # A buffered push opens on its first chunk, which must find a pre-opened update open, not mid-flight.
+        join_pre_open = getattr(sender, "join_pre_open", None)
+        if callable(join_pre_open):
+            guard.run(join_pre_open)
 
     if can_interleave and dist.is_initialized() and dist.get_world_size() > 1:
         flag = torch.tensor([1 if interleaved_streaming else 0], dtype=torch.uint8, device=collective_device())
@@ -1090,7 +1095,8 @@ def sync_weights_to_client(
     if sender is not None:
         # Overlap a fresh engine identity HTTP probe (GET /server_info) with FSDP2 reshard + dirty snapshot + consensus.
         prefetch = getattr(sender, "prefetch_engine_identity", None)
-        if callable(prefetch):
+        # A pre-opened update already read the engine's identity before its pause.
+        if callable(prefetch) and not getattr(sender, "has_pending_pre_open", False):
             prefetch()
         if _sender_needs_co_load_scope(sender):
             sender.scope_co_load_groups(name for name, _ in model.named_modules())
@@ -1120,6 +1126,10 @@ def sync_weights_to_client(
             finish_wall_ms = (time.perf_counter() - t_finish_start) * 1000.0
         else:
             finish_wall_ms = 0.0
+            # A push that sent nothing adopted no pre-opened update: close it so the engine serves again.
+            cancel_pre_open = getattr(sender, "cancel_pre_open", None)
+            if callable(cancel_pre_open):
+                flush.run(cancel_pre_open)
         try:
             flush.reject()
         except BaseException:
@@ -1136,6 +1146,8 @@ def sync_weights_to_client(
         if isinstance(timings, dict):
             server_load_ms = timings.get("server_load_ms", 0.0)
             open_ms = timings.get("open_ms", 0.0)
+            open_wait_ms = timings.get("open_wait_ms", 0.0)
+            pre_opened = bool(timings.get("pre_opened", 0.0))
             overlap_rpc_ms = timings.get("overlap_rpc_ms", 0.0)
             producer_wait_ms = timings.get("producer_wait_ms", 0.0)
             sender_wait_ms = timings.get("sender_wait_ms", 0.0)
@@ -1144,7 +1156,8 @@ def sync_weights_to_client(
             logger.info(
                 f"Weight sync phases (total={total_ms:.1f}ms): "
                 f"trainer_gather={trainer_gather_ms:.1f}ms (producer_wait={producer_wait_ms:.1f}ms), "
-                f"server_load={server_load_ms:.1f}ms (open={open_ms:.1f}ms, overlap_rpc={overlap_rpc_ms:.1f}ms, "
+                f"server_load={server_load_ms:.1f}ms (open={open_ms:.1f}ms{' pre-opened' if pre_opened else ''}, "
+                f"open_wait={open_wait_ms:.1f}ms, overlap_rpc={overlap_rpc_ms:.1f}ms, "
                 f"sender_wait={sender_wait_ms:.1f}ms), "
                 f"session_close={session_close_ms:.1f}ms, "
                 f"resume={resume_ms:.1f}ms"
