@@ -539,11 +539,17 @@ class _UnifiedDecoderState:
     def __init__(self, backbone: nn.Module) -> None:
         self.layers = tuple(backbone.layers)
         self.norm = backbone.norm
+        rotary = getattr(backbone, "rotary_emb", None)
+        self.in_graph_rotary = rotary is not None and not any(True for _ in rotary.parameters())
         self.calls: dict[tuple, int] = {}
         self.graphed: dict[tuple, tuple[Callable, tuple]] = {}
         self.refused: str | None = None
         self.last_refusal: str | None = None
-        self.inner = tuple(m for layer in self.layers for name, m in layer.named_modules() if name) + (self.norm,)
+        inner = [m for layer in self.layers for name, m in layer.named_modules() if name]
+        inner.append(self.norm)
+        if self.in_graph_rotary and rotary is not None:
+            inner.append(rotary)
+        self.inner = tuple(inner)
         self.dropout = next((d for layer in self.layers if (d := _dropout(layer)) is not None), None)
         self.pool = None
         self.shared_dw: dict[int, torch.Tensor] | None = None
@@ -584,6 +590,7 @@ class _UnifiedDecoderStack(nn.Module):
         object.__setattr__(self, "_backbone", backbone)
         object.__setattr__(self, "_layers", tuple(backbone.layers))
         object.__setattr__(self, "_norm", backbone.norm)
+        object.__setattr__(self, "_rotary_emb", getattr(backbone, "rotary_emb", None))
         object.__setattr__(self, "_spec", spec)
         object.__setattr__(self, "_fuse_residuals", _can_fuse_stack_residuals(self._layers, self._norm))
         object.__setattr__(self, "_shared_dw", shared_dw)
@@ -597,6 +604,8 @@ class _UnifiedDecoderStack(nn.Module):
         return iter(())
 
     def _run_stack(self, hidden_states: torch.Tensor, kw: dict) -> torch.Tensor:
+        if "position_embeddings" not in kw and self._rotary_emb is not None:
+            kw = {**kw, "position_embeddings": self._rotary_emb(hidden_states, kw["position_ids"])}
         if self._fuse_residuals and _use_fused_stack_residuals(hidden_states):
             residual = hidden_states
             normed = self._layers[0].input_layernorm(hidden_states)
@@ -673,7 +682,7 @@ def _unified_backbone_forward(
     use_cache=None,
     **kwargs,
 ):
-    """Run ``embed_tokens`` + ``rotary_emb`` eagerly, then replay all decoder layers + ``norm`` in ONE graph."""
+    """Run ``embed_tokens`` eagerly, then replay ``rotary_emb`` + all decoder layers + ``norm`` in ONE graph."""
     eager = type(self).forward
     state: _UnifiedDecoderState = self.__dict__[_UNIFIED_ATTR]
     if (
@@ -708,7 +717,6 @@ def _unified_backbone_forward(
     if position_ids is None:
         position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
     reason = _unified_refusal(self, hidden_states, attention_mask, cache, use_cache)
-    position_embeddings = self.rotary_emb(hidden_states, position_ids)
     causal_mask = create_causal_mask(
         config=self.config,
         inputs_embeds=hidden_states,
@@ -718,12 +726,13 @@ def _unified_backbone_forward(
     )
     layer_kwargs = {
         "attention_mask": causal_mask,
-        "position_embeddings": position_embeddings,
         "position_ids": position_ids,
         "cache": None,
         "use_cache": False,
         **kwargs,
     }
+    if not state.in_graph_rotary and "position_embeddings" not in layer_kwargs:
+        layer_kwargs["position_embeddings"] = self.rotary_emb(hidden_states, position_ids)
     flat = None if reason is not None else _flatten(layer_kwargs)
     if flat is None:
         reason = reason or f"keyword arguments a graph cannot take ({sorted(layer_kwargs)})"

@@ -104,6 +104,8 @@ def test_unified_graph_captures_all_layers_in_one_call_sharing_one_pool(fake_cap
     assert len(cap.calls) == 2
     assert len(pools) == 1
     assert cap.calls[0][2]["pool"] == cap.calls[1][2]["pool"] == "pool-0"
+    # rotary_emb runs inside the unified graph (no eager cos/sin tensors copied into the graph input surface).
+    assert all(name != "position_embeddings" for name, _, _ in cap.calls[0][0]._spec)
     # captured_layers reports 2 buckets * 3 layers = 6 for telemetry parity!
     assert graphs.captured_layers(unified) == 2 * _LAYERS
     for pr, pu in zip(ref.parameters(), unified.parameters(), strict=True):
