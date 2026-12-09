@@ -1,37 +1,35 @@
-# Stage 1 SFT Warm-Start — Qwen3-4B-Instruct-2507 LoRA on Stage 0b Verified Clean Bugfix Trajectories.
+# Stage 1 SFT warm-start: Qwen3-4B-Instruct-2507 LoRA on the Stage 0b RL-aligned trajectories.
 #
-# Exact Halo 1.3.0 (`scripts/training/sft.py`) schema, verified against `7513f3fc`:
-#   - Uses `attn_implementation: null` (Halo's `ModelArguments` key — NOT `attention_implementation: auto`!
-#     `null` invokes `resolve_policy_attn_implementation` -> FA3/FA2 auto-selection on H200).
-#   - Uses `max_length: 32768` because verified Stage 0b multi-turn trajectories span 11,411–95,970 chars
-#     (~3k–28k tokens); `max_length: 4096` would empty the split and trigger `_reject_empty_split`.
-#   - Dataset MUST be disjoint from the 286 forbidden/eval tasks (Stage 0b `train_159` pool only; verified by
-#     `stage0_combined_manifest.json: zero_leakage_verified = true` and re-checked by `modal_run_ft_moonshot.py`).
+# Data (`stage0b_align_sft.py --exact`, run in the Modal prep function before this stage):
+#   - each teacher turn with k > 1 tool calls split into k single-call turns (RL: max_tool_calls_per_turn 1);
+#   - tool observations cut to 3,500 chars with the env's own truncate_text (RL: max_observation_chars);
+#   - rows over 16 assistant turns, 3,072 tokens in one turn, 12,288 sampled tokens or 73,728 rendered tokens dropped
+#     (the Arm A recipe's caps), never truncated;
+#   - a `tools` column holding exactly BugfixEnvironment.get_tools_schema(), rendered by `tools_field: tools`, so SFT
+#     sees the same <tools> system block the rollouts show;
+#   - one row per task (host run: 33 rows / 33 tasks of 74 / 66), so `test_size` holds out whole tasks;
+#   - every task is a train-split task and none is an eval task (checked against both split files).
+# Rendered rows top out near 12.4k tokens with the schema, so max_length 16,384 packs one row per sequence.
 #
-# Launch (Stage 1):
-#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-#   torchrun --nproc_per_node=1 scripts/training/sft.py configs/sft-warmstart.yaml
-#
-# Merge (feeds Stage 2A Arm A and Stage 2B Arm B identical merged base):
-#   python scripts/after_training/merge_peft_adapters.py \
-#     --adapter_dir /vol/ft-moonshot/checkpoints/sft-warmstart-lora \
-#     --output_dir /vol/ft-moonshot/checkpoints/sft-warmstart-merged \
-#     --dtype bfloat16
+# Launch:  torchrun --nproc_per_node=1 scripts/training/sft.py <this file>
+# Merge:   python scripts/after_training/merge_peft_adapters.py --adapter_dir <output_dir> \
+#            --output_dir /vol/ft-moonshot/checkpoints/sft-warmstart-merged --dtype bfloat16
 
 # --- Model ---
 model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
 attn_implementation: null
 seed: 42
 
-# --- Dataset (Stage 0b verified clean trajectories from train_159 ONLY; 0 eval/heldout overlap) ---
+# --- Dataset ---
 dataset:
-  - /vol/ft-moonshot/data/stage0_verified_sft_trajectories.jsonl
+  - /vol/ft-moonshot/data/stage0b_sft_rl_aligned.jsonl
 conversation_field: messages
+tools_field: tools
 train_on_completions_only: true
 assistant_message_template: "<|im_start|>assistant\n"
-test_size: 0.05
+test_size: 0.1
 
-# --- PEFT (LoRA r=32, merged into base before Stage 2A/2B GRPO; ~22.6 GiB peak alloc on 141 GiB H200) ---
+# --- PEFT (LoRA r=32 / alpha 64, merged into the base before Stage 2A/2B) ---
 use_peft: true
 lora_r: 32
 lora_alpha: 64
@@ -44,12 +42,14 @@ lora_target_modules:
   - up_proj
   - down_proj
 
-# --- Training (1x H200 141 GiB) ---
+# --- Training (1x H100 80 GB) ---
+# ~30 train rows x 2 epochs / GA 4 = ~16 optimizer steps. Two epochs, not three: 33 rows memorize fast at r=32, and
+# the SFT job is a format warm-start for GRPO, not the solver.
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 4
-num_train_epochs: 3.0
-learning_rate: 5.0e-05
+num_train_epochs: 2.0
+learning_rate: 1.0e-04
 lr_scheduler_type: cosine
 warmup_ratio: 0.1
 bf16: true
@@ -57,8 +57,8 @@ gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 
-# --- Sequence Length & Packing ---
-max_length: 32768
+# --- Sequence length & packing ---
+max_length: 16384
 packing: true
 
 # --- Output ---
@@ -68,7 +68,7 @@ save_strategy: epoch
 save_total_limit: 2
 save_only_model: true
 
-# --- Logging & Data ---
+# --- Logging & data ---
 logging_steps: 1
 logging_first_step: true
 report_to: none

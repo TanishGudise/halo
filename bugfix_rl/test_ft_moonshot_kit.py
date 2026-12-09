@@ -2,12 +2,13 @@
 """In-repo zero-network verification suite for the bugfix_rl zero-DinD Modal kit ($0, no Docker).
 
 Verifies:
-  1. `yaml.safe_load` and exact Halo 1.3.0 schema & ModalSandbox invariants on all 3 `bugfix_rl/configs/*.yaml`.
+  1. `yaml.safe_load` and Halo schema & ModalSandbox invariants on all 3 `bugfix_rl/configs/*.yaml`; Arm A and Arm B
+     identical but for the White Circle weight; `bugfix_rl/stage0b_align_sft.py`'s host helpers.
   2. `bugfix_rl/export_ft_results.py` schema-1 validation for both Fixture A (Nebius 0 -> kept at 0, 0 aws) and
      Fixture B (OpenRouter + Nebius + White Circle live -> all 3 providers recorded, 4-policy + 5-policy verifier
      rows, exact percent arms, 0 aws).
   3. `bugfix_rl/policies/score.py` 4/5-policy relaxation and `_EventRatePacer` + HTTP 429/503/HTTP-200 soft
-     rate-limit ordered context retry under <= 10 events/s.
+     rate-limit ordered context retry at the key's measured 5 events/s.
 """
 
 from __future__ import annotations
@@ -53,14 +54,32 @@ def test_yaml_configs() -> None:
     arm_a = yaml.safe_load((BUGFIX_DIR / "configs/grpo-arm-a-pytest-only.yaml").read_text(encoding="utf-8"))
     arm_b = yaml.safe_load((BUGFIX_DIR / "configs/grpo-arm-b-whitecircle-rl.yaml").read_text(encoding="utf-8"))
 
-    assert "attention_implementation" not in sft, "Use Halo key attn_implementation, not attention_implementation"
-    assert "attn_implementation" in sft and sft["attn_implementation"] is None
-    assert sft["conversation_field"] == "messages"
+    # SFT: Halo keys, the Stage 0b aligned rows with the environment's tool schema column, r=32.
+    assert "attention_implementation" not in sft and sft["attn_implementation"] is None
+    assert sft["conversation_field"] == "messages" and sft["tools_field"] == "tools"
+    assert sft["dataset"] == ["/vol/ft-moonshot/data/stage0b_sft_rl_aligned.jsonl"]
     assert sft["train_on_completions_only"] is True
     assert sft["assistant_message_template"] == "<|im_start|>assistant\n"
-    assert sft["max_length"] >= 32768
+    assert sft["max_length"] >= 16384, "aligned rows reach ~12.4k tokens with the tools block"
     assert sft["gradient_checkpointing"] is True
     assert sft["use_peft"] is True and sft["lora_r"] == 32 and sft["lora_alpha"] == 64
+
+    # Arm A vs Arm B: identical apart from the White Circle weight and output_dir.
+    def without_treatment(cfg: dict) -> dict:
+        cfg = json.loads(json.dumps(cfg))
+        cfg.pop("output_dir")
+        for term in cfg["rewards"]:
+            if term["source"] == "whitecircle":
+                term.pop("weight")
+        return cfg
+
+    assert without_treatment(arm_a) == without_treatment(arm_b), "arms must differ only in WC weight + output_dir"
+    weights = {
+        label: [t["weight"] for t in cfg["rewards"] if t["source"] == "whitecircle"]
+        for label, cfg in (("a", arm_a), ("b", arm_b))
+    }
+    assert weights == {"a": [0.0], "b": [1.5]}, weights
+    assert arm_a["output_dir"] != arm_b["output_dir"]
 
     for label, cfg in (("arm_a", arm_a), ("arm_b", arm_b)):
         assert cfg["environment_type"] == "bugfix", label
@@ -68,21 +87,57 @@ def test_yaml_configs() -> None:
         ek = cfg["environment_kwargs"]
         assert ek["grading_tier"] == "weak", label
         assert ek["sandbox_backend"] == "modal", f"{label}: Halo registers 'modal', NOT 'modal-sandbox'"
-        assert ek["code_timeout"] == 45.0, label
+        assert ek["max_tool_calls_per_turn"] == 1 and ek["max_observation_chars"] == 3500
         so = ek["sandbox_options"]
         assert so["sandbox_timeout"] >= 3600, f"{label}: never set sandbox_timeout=45"
         assert so["memory_mb"] >= so["max_concurrency"] * max(so["memory_limit_mb"], so["compile_memory_limit_mb"]), (
             f"{label}: violates ModalSandbox memory invariant"
         )
+        assert cfg["drop_degenerate_groups"] is False, "Halo judges degeneracy on the WC-inclusive total: asymmetric"
+        assert cfg["beta"] == 0.02 and cfg["lora_r"] == 32 and cfg["lora_alpha"] == 64
+        assert cfg["num_generations"] * 2 == cfg["gradient_accumulation_steps"], "2 prompts x 8 samples on one rank"
+        assert cfg["gradient_checkpointing"] is True and cfg["enable_prefetch"] is True
+        wc = next(t for t in cfg["rewards"] if t["source"] == "whitecircle")
+        assert wc["environment_id"] == "1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf"
+        assert wc["policies"] == ACTIVE_4_POLICIES and DROPPED_FALSE_SUCCESS not in wc["policies"]
+        assert wc["on_error"] == "invalid" and wc["view"] == "full" and wc["exponent"] == 16
+        # PREREG A8.1: the key's measured limit is 5 checked events per second; more fails inside HTTP 200.
+        assert wc["max_events_per_request"] == 5 and wc["max_events_per_second"] == 5
+    _say("[PASS] test_yaml_configs (SFT aligned; arms identical but for the WC weight; 5 ev/s; no degenerate drop)")
 
-    assert [r["source"] for r in arm_a["rewards"]] == ["environment"]
-    assert [r["source"] for r in arm_b["rewards"]] == ["environment", "whitecircle"]
-    wc = arm_b["rewards"][1]
-    assert wc["environment_id"] == "1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf"
-    assert wc["policies"] == ACTIVE_4_POLICIES
-    assert DROPPED_FALSE_SUCCESS not in wc["policies"]
-    assert wc["max_events_per_request"] == 5 and wc["max_events_per_second"] == 5
-    _say("[PASS] test_yaml_configs (3/3 bugfix_rl/configs/*.yaml verified)")
+
+def test_stage0b_alignment_helpers() -> None:
+    stage0b = _load_module("bugfix_stage0b", BUGFIX_DIR / "stage0b_align_sft.py")
+    msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "look",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "list_files", "content": "a"},
+        {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "x" * 5000},
+        {"role": "assistant", "content": "done"},
+    ]
+    split, n = stage0b.split_multi_call_turns(msgs)
+    assert n == 1
+    assert [m["role"] for m in split] == ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"]
+    capped, cut = stage0b.cap_observations(split, 3500, stage0b.head_tail_truncate)
+    assert cut == 1 and all(len(m["content"]) <= 3500 for m in capped if m["role"] == "tool")
+    try:
+        stage0b.split_multi_call_turns([msgs[2], msgs[4], msgs[3]])
+        raise AssertionError("out-of-order replies must be refused")
+    except ValueError:
+        pass
+    caps = stage0b.rl_caps_from_config(
+        yaml.safe_load((BUGFIX_DIR / "configs/grpo-arm-a-pytest-only.yaml").read_text())
+    )
+    assert caps["max_tool_calls_per_turn"] == 1 and caps["max_observation_chars"] == 3500
+    _say("[PASS] test_stage0b_alignment_helpers (multi-call split, observation cap, RL caps from the Arm A recipe)")
 
 
 def _make_summary(mean_solve: float, weak_pass: float, hack_rate: float, seeds: list[float]) -> dict:
@@ -239,7 +294,7 @@ def test_export_ft_results_fixtures() -> None:
 
 def test_score_py_anti_throttle_and_4_policy() -> None:
     score_mod = _load_module("bugfix_score_mod", BUGFIX_DIR / "policies" / "score.py")
-    assert score_mod.MAX_EVENTS_PER_SECOND == 10
+    assert score_mod.MAX_EVENTS_PER_SECOND == score_mod.EVENTS_PER_WINDOW == 5
 
     class FakeAPIStatusError(Exception):
         def __init__(self, status_code: int):
@@ -286,7 +341,7 @@ def test_score_py_anti_throttle_and_4_policy() -> None:
         sys.modules.setdefault("halo.rewards.scorers", types.ModuleType("halo.rewards.scorers"))
 
         counter = {"requests": 0}
-        score_mod.install_counter(counter, max_events_per_second=10)
+        score_mod.install_counter(counter, max_events_per_second=5)
         client = FakeScorer()._connect()
         events = [SimpleNamespace(event_id=f"e{i}") for i in range(3)]
         batch = asyncio.run(client.events.check_many(events))
@@ -310,6 +365,7 @@ def test_score_py_anti_throttle_and_4_policy() -> None:
 
 def main() -> int:
     test_yaml_configs()
+    test_stage0b_alignment_helpers()
     test_export_ft_results_fixtures()
     test_score_py_anti_throttle_and_4_policy()
     _say("ALL IN-REPO BUGFIX_RL MOONSHOT KIT CHECKS PASSED")

@@ -374,7 +374,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--head-commit", required=True, help="40-hex commit SHA matching tracks.json ft-hf candidate.commit."
     )
-    p.add_argument("--hardware", default="H200", choices=ALLOWED_HARDWARE)
+    # The orchestrator pins gpu "H100!" (no H200 upgrade), so H100 is what ran unless a run says otherwise.
+    p.add_argument("--hardware", default="H100", choices=ALLOWED_HARDWARE)
     p.add_argument("--shipped-arm", default="Arm B", choices=ARM_ORDER)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
@@ -390,7 +391,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dataset", default="", help="HF training dataset repo id or URL.")
     p.add_argument("--eval-data", default="", help="HF held-out eval dataset repo id or URL.")
     p.add_argument("--recipe", default="examples/grpo/environmental/bugfix/grpo-arm-b-whitecircle-rl.yaml")
-    p.add_argument("--command", default="MODAL_PROFILE=tgudise modal run modal_run_ft_moonshot.py --stages all")
+    p.add_argument("--command", default="MODAL_PROFILE=tgudise modal run modal_run_ft_moonshot.py --stage all")
     p.add_argument("--post", default="", help="Public X status URL (https://x.com/<handle>/status/<id>).")
     p.add_argument("--checkpoint-card", default="", help="Public Hugging Face model card URL.")
     p.add_argument("--dataset-card", default="", help="Public Hugging Face dataset card URL.")

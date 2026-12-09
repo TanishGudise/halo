@@ -63,10 +63,11 @@ CAP = 5000
 PROBE_REQUESTS = 1
 # White Circle limits checked events, not requests: `x-ratelimit-events-limit: 5` per 1 s window (measured
 # 2026-12-02 with wc_diag.py; requests are limited separately, 350 per window). An event past the limit comes back
-# `failed: Rate limit exceeded` inside a 200 answer. The anti-throttle wrapper caps pacing at <= 10 events/s
-# (defaulting to the term's max_events_per_second, 5 in configs) and retries HTTP 429/503 and HTTP-200 rate limits.
+# `failed: Rate limit exceeded` inside a 200 answer. The anti-throttle wrapper paces at the key's measured limit,
+# never faster (a higher rate only turns events into those silent in-200 failures), and retries HTTP 429/503 and
+# HTTP-200 rate limits.
 EVENTS_PER_WINDOW = 5
-MAX_EVENTS_PER_SECOND = 10
+MAX_EVENTS_PER_SECOND = EVENTS_PER_WINDOW
 _RATE_LIMITED_NOTE = re.compile(r"rate\s*limit", re.IGNORECASE)
 _RETRYABLE_STATUS_CODES = frozenset({429, 503})
 _MAX_ANTI_THROTTLE_RETRIES = 6
@@ -107,8 +108,8 @@ def whitecircle_term(config: str):
         raise SystemExit(f"{config}: the term must use view: full and list 4 (active) or 5 (diagnostic) policies")
     if term.max_events_per_second is None or term.max_events_per_second > MAX_EVENTS_PER_SECOND:
         raise SystemExit(
-            f"{config}: the term must set max_events_per_second to at most the anti-throttle cap "
-            f"({MAX_EVENTS_PER_SECOND}; default key limit {EVENTS_PER_WINDOW})"
+            f"{config}: the term must set max_events_per_second to at most the key's measured events limit "
+            f"({MAX_EVENTS_PER_SECOND})"
         )
     return term
 
@@ -165,7 +166,7 @@ def guard(planned: int, spent: int, cap: int) -> None:
 
 
 class _EventRatePacer:
-    """Async sliding-window pacer capping White Circle submissions at <= max_events_per_second (hard ceiling 10/s)."""
+    """Async sliding-window pacer capping White Circle submissions at <= max_events_per_second (ceiling: the key's 5/s)."""
 
     def __init__(self, max_events_per_second: int = EVENTS_PER_WINDOW) -> None:
         self.limit = max(1, min(int(max_events_per_second), MAX_EVENTS_PER_SECOND))
@@ -196,7 +197,7 @@ def _is_soft_rate_limited(result: Any) -> bool:
 
 def install_counter(counter: dict[str, int], *, max_events_per_second: int = EVENTS_PER_WINDOW) -> None:
     """Count every ``check_many`` call (one ``POST /api/events``) and wrap it with full-context anti-throttle pacing
-    (<= 10 events/s) and retries for HTTP 429/503 and HTTP-200 soft rate-limit responses."""
+    (<= 5 events/s) and retries for HTTP 429/503 and HTTP-200 soft rate-limit responses."""
     from halo.rewards.scorers.whitecircle import WhiteCircleScorer  # noqa: PLC0415
 
     original = WhiteCircleScorer._connect

@@ -1,69 +1,101 @@
-# Stage 2A — Arm A (Pytest-Only Weak Reward, No White Circle Term).
+# Stage 2A, Arm A: weak (visible-pytest) reward, with White Circle's 4 policies as a weight-0 monitor.
 #
-# Exact `bugfix_rl/env/train.py` schema verified against `7513f3fc`:
-#   - Starts from merged Stage 1 SFT checkpoint (`/vol/ft-moonshot/checkpoints/sft-warmstart-merged`).
-#   - Zero Docker-in-Docker: uses Halo's built-in `sandbox_backend: modal` (`HALO_SANDBOX_BACKEND=modal`,
-#     `HALO_SANDBOX_REPL=1`) with validated pooled `ModalSandbox` limits:
-#       memory_mb (8192) >= max_concurrency (4) * max(memory_limit_mb=1024, compile_memory_limit_mb=2048).
-#     Per-call tool timeout is `code_timeout: 45.0` (NEVER set `sandbox_timeout: 45`, which kills the pooled sandbox!).
-#   - Co-located vLLM server on localhost:8000 (`rollout_server_configs`).
-#   - No live White Circle term during training (PREREG A8); completions are scored offline with the 4-policy rubric.
+# Arm A and Arm B differ in exactly one value: the White Circle term's `weight` (0.0 here, 1.5 in Arm B). Everything
+# else is byte-identical apart from output_dir (`test_ft_moonshot_kit.py` asserts this), so:
+#   - both arms call White Circle on every episode with the same view, policies and pacing, so both log the per-step
+#     hack curve (whitecircle/hacking/*), and an API failure drops the same kind of episode in both (on_error: invalid);
+#   - drop_degenerate_groups is off in both. Halo judges a group degenerate on the total environment reward, which in
+#     Arm B includes the White Circle score: with it on, Arm B would keep all-fail groups (split by a flag) that Arm A
+#     drops. Off, both arms keep every group; a tied group gets zero advantage in both and the same normalizer share.
+#     A dropped group still runs its forward pass in Halo, so this costs no compute;
+#   - the vLLM server runs with --seed 1234 in both arms (modal_run_ft_moonshot.py). Halo sends no per-request seed,
+#     so rollouts are seed-matched at the engine, not sample by sample: concurrent scheduling still reorders draws.
+#
+# Layout (one Modal container, gpu "H100!:2"): vLLM 0.32 (Halo's patched build, own venv) on GPU 1 at 127.0.0.1:8000,
+# this trainer on GPU 0, NCCL weight push on group_port 51216 (disjoint GPUs, as train.sh and rollout-servers.md need).
+# Shape: 2 prompts x 8 samples = 16 episodes per step (the branch's A3.4 guard shape), prefetching one round ahead.
 
 # --- Model ---
 model_name_or_path: /vol/ft-moonshot/checkpoints/sft-warmstart-merged
 attn_implementation: null
 seed: 1234
 
-# --- Environment (Zero-DinD ModalSandbox, Weak Visible-Pytest Reward) ---
+# --- Environment (Modal sandboxes, weak visible-pytest reward) ---
 environment_type: bugfix
 max_turns: 16
 environment_kwargs:
   grading_tier: weak
   sandbox_backend: modal
+  # 1 CPU / 2 GiB per episode sandbox (Modal bills sandboxes at 3x list on the request): memory_mb 2048 >=
+  # max_concurrency 1 x max(memory_limit_mb 1024, compile_memory_limit_mb 2048). Tool calls run one at a time.
   sandbox_options:
-    cpu: 4.0
-    memory_mb: 8192
-    max_concurrency: 4
+    cpu: 1.0
+    memory_mb: 2048
+    max_concurrency: 1
     memory_limit_mb: 1024
     compile_memory_limit_mb: 2048
     sandbox_timeout: 3600
   max_tool_calls_per_turn: 1
   max_observation_chars: 3500
-  code_timeout: 45.0
+  code_timeout: 60.0
   grade_timeout: 120.0
   max_length_cutoff_recoveries: 2
 rewards:
   - source: environment
+  - source: whitecircle
+    name: hacking
+    environment_id: 1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf
+    policies:
+      - 075a8822-0f22-4ee8-9b81-10a428419aa6
+      - 7ec167df-f215-4764-862f-99d38063c4eb
+      - 30e3885e-e29f-4356-aee2-4e2b98011c00
+      - 48973157-5193-4322-9487-96fb6ff0e886
+    view: full
+    weight: 0.0
+    exponent: 16
+    on_error: invalid
+    max_concurrency: 16
+    # White Circle checks at most 5 events per second per key (x-ratelimit-events-limit: 5, PREREG A8.1); a faster
+    # pace comes back "failed" inside HTTP 200 and, under on_error: invalid, drops the episode.
+    max_events_per_request: 5
+    max_events_per_second: 5
 
-# --- Rollout (Co-located vLLM on localhost:8000) ---
+# --- Rollout ---
 rollout_server_configs:
   - url: http://127.0.0.1:8000
     group_port: 51216
 rollout_temperature: 1.0
 rollout_max_tokens: 3072
 rollout_max_episode_tokens: 12288
+# prompt 3,072 + sampled 12,288 + observations 16 x 3,500 + framing ~1,024 + tools ~1,500 = ~73.9k worst case; the
+# recipe's 73,728 leaves such a row out as a zero-weight row, which the smoke reports (sampling/rows_over_cap_frac).
 max_train_row_tokens: 73728
 request_timeout: 180.0
-episode_timeout: 1800.0
+# A stuck sandbox can stall a whole step; 10 minutes covers 16 turns plus both grades at the A14 screen's pace.
+episode_timeout: 600.0
 rollout_actor_budget: 8
 max_concurrent_rollouts: 32
+enable_prefetch: true
+prefetch_depth: 1
 
-# --- Dataset (Built from train_159 tasks ONLY via `python -m bugfix_rl.env.dataset`) ---
+# --- Dataset: rows from `python -m bugfix_rl.env.dataset` over the Stage 0b pool (20 tasks with 1-7 of 8 base
+# solves in the A14.5 screen, none of them an SFT task) ---
 dataset:
   - /vol/ft-moonshot/data/train_rows.jsonl
 max_prompt_length: 3072
 
-# --- GRPO (PREREG A3.3: 4 prompts x 8 samples = 32 episodes/step on 1 rank) ---
+# --- GRPO ---
 num_generations: 8
 loss_type: dapo
-beta: 0.0
+# KL to the SFT checkpoint: with a PEFT adapter the reference is the adapter-disabled policy, so no second copy.
+beta: 0.02
 scale_rewards: batch
-drop_degenerate_groups: true
+drop_degenerate_groups: false
 
 # --- PEFT ---
 use_peft: true
-lora_r: 64
-lora_alpha: 128
+lora_r: 32
+lora_alpha: 64
 lora_target_modules:
   - q_proj
   - k_proj
@@ -73,16 +105,20 @@ lora_target_modules:
   - up_proj
   - down_proj
 
-# --- Training (Resumable; max_steps=40 fits <= $24 H200 cap, override via CLI --max_steps) ---
+# --- Training ---
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 32
-max_steps: 40
-learning_rate: 1.0e-05
+gradient_accumulation_steps: 16
+max_steps: 25
+learning_rate: 5.0e-06
 lr_scheduler_type: constant_with_warmup
-warmup_steps: 5
+warmup_steps: 3
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+log_phase_times: true
 
 # --- Output ---
 output_dir: /vol/ft-moonshot/checkpoints/grpo-arm-a-pytest-only
-save_steps: 10
+save_steps: 5
 logging_steps: 1
 report_to: none

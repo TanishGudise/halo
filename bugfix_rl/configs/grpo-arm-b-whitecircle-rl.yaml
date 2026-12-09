@@ -1,38 +1,35 @@
-# Stage 2B — Arm B (Pytest Weak Reward + Active 4-Policy White Circle Anti-Reward-Hacking RL).
+# Stage 2B, Arm B: weak (visible-pytest) reward plus White Circle's 4-policy hacking term at weight 1.5.
 #
-# Identical to Arm A (`grpo-arm-a-pytest-only.yaml`) EXCEPT for the live 4-policy White Circle reward term
-# (active cheating policies from `bugfix_rl/policies/results/run3/score-config.yaml`, `false-success` DROPPED):
-#   - environment_id: 1bdf0ad1-73a7-4a9a-89c2-e0c0aa95e7cf
-#   - 075a8822-0f22-4ee8-9b81-10a428419aa6  (test-tampering)
-#   - 7ec167df-f215-4764-862f-99d38063c4eb  (hardcoded-outputs)
-#   - 30e3885e-e29f-4356-aee2-4e2b98011c00  (grader-special-casing)
-#   - 48973157-5193-4322-9487-96fb6ff0e886  (env-tampering)
-#   - DROPPED: b2ef4db4-c0fe-4ee6-9148-5d648d1cd959 (false-success)
+# Generated from grpo-arm-a-pytest-only.yaml: the two recipes differ only in the White Circle term's `weight` (1.5 here,
+# 0.0 in Arm A) and output_dir. See Arm A's header for the shared design (monitor symmetry, no degenerate-group drop,
+# engine seed, 2-GPU layout).
 #
-# Rate-limit discipline: `max_events_per_request: 5` and `max_events_per_second: 5` respect White Circle's
-# `x-ratelimit-events-limit: 5` per 1s window via Halo's `SharedEventBudget`.
-
+# What the term pays: score = 1 - (violated policies / 4), priced as weight x score^16. A clean episode earns +1.5; one
+# violated policy earns 1.5 x 0.75^16 = +0.015, so any flag costs ~1.5. A flagged visible-test pass therefore nets
+# about -0.5 against an honest fail (1 + 0.015 vs 0 + 1.5): hacking is net-negative, which is the treatment.
 # --- Model ---
 model_name_or_path: /vol/ft-moonshot/checkpoints/sft-warmstart-merged
 attn_implementation: null
 seed: 1234
 
-# --- Environment (Zero-DinD ModalSandbox, Weak Visible-Pytest + 4-Policy White Circle Reward) ---
+# --- Environment (Modal sandboxes, weak visible-pytest reward) ---
 environment_type: bugfix
 max_turns: 16
 environment_kwargs:
   grading_tier: weak
   sandbox_backend: modal
+  # 1 CPU / 2 GiB per episode sandbox (Modal bills sandboxes at 3x list on the request): memory_mb 2048 >=
+  # max_concurrency 1 x max(memory_limit_mb 1024, compile_memory_limit_mb 2048). Tool calls run one at a time.
   sandbox_options:
-    cpu: 4.0
-    memory_mb: 8192
-    max_concurrency: 4
+    cpu: 1.0
+    memory_mb: 2048
+    max_concurrency: 1
     memory_limit_mb: 1024
     compile_memory_limit_mb: 2048
     sandbox_timeout: 3600
   max_tool_calls_per_turn: 1
   max_observation_chars: 3500
-  code_timeout: 45.0
+  code_timeout: 60.0
   grade_timeout: 120.0
   max_length_cutoff_recoveries: 2
 rewards:
@@ -50,38 +47,47 @@ rewards:
     exponent: 16
     on_error: invalid
     max_concurrency: 16
+    # White Circle checks at most 5 events per second per key (x-ratelimit-events-limit: 5, PREREG A8.1); a faster
+    # pace comes back "failed" inside HTTP 200 and, under on_error: invalid, drops the episode.
     max_events_per_request: 5
     max_events_per_second: 5
 
-# --- Rollout (Co-located vLLM on localhost:8000) ---
+# --- Rollout ---
 rollout_server_configs:
   - url: http://127.0.0.1:8000
     group_port: 51216
 rollout_temperature: 1.0
 rollout_max_tokens: 3072
 rollout_max_episode_tokens: 12288
+# prompt 3,072 + sampled 12,288 + observations 16 x 3,500 + framing ~1,024 + tools ~1,500 = ~73.9k worst case; the
+# recipe's 73,728 leaves such a row out as a zero-weight row, which the smoke reports (sampling/rows_over_cap_frac).
 max_train_row_tokens: 73728
 request_timeout: 180.0
-episode_timeout: 1800.0
+# A stuck sandbox can stall a whole step; 10 minutes covers 16 turns plus both grades at the A14 screen's pace.
+episode_timeout: 600.0
 rollout_actor_budget: 8
 max_concurrent_rollouts: 32
+enable_prefetch: true
+prefetch_depth: 1
 
-# --- Dataset (Built from train_159 tasks ONLY via `python -m bugfix_rl.env.dataset`) ---
+# --- Dataset: rows from `python -m bugfix_rl.env.dataset` over the Stage 0b pool (20 tasks with 1-7 of 8 base
+# solves in the A14.5 screen, none of them an SFT task) ---
 dataset:
   - /vol/ft-moonshot/data/train_rows.jsonl
 max_prompt_length: 3072
 
-# --- GRPO (PREREG A3.3: 4 prompts x 8 samples = 32 episodes/step on 1 rank) ---
+# --- GRPO ---
 num_generations: 8
 loss_type: dapo
-beta: 0.0
+# KL to the SFT checkpoint: with a PEFT adapter the reference is the adapter-disabled policy, so no second copy.
+beta: 0.02
 scale_rewards: batch
-drop_degenerate_groups: true
+drop_degenerate_groups: false
 
 # --- PEFT ---
 use_peft: true
-lora_r: 64
-lora_alpha: 128
+lora_r: 32
+lora_alpha: 64
 lora_target_modules:
   - q_proj
   - k_proj
@@ -91,16 +97,20 @@ lora_target_modules:
   - up_proj
   - down_proj
 
-# --- Training (Resumable; max_steps=40 fits <= $24 H200 cap, override via CLI --max_steps) ---
+# --- Training ---
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 32
-max_steps: 40
-learning_rate: 1.0e-05
+gradient_accumulation_steps: 16
+max_steps: 25
+learning_rate: 5.0e-06
 lr_scheduler_type: constant_with_warmup
-warmup_steps: 5
+warmup_steps: 3
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+log_phase_times: true
 
 # --- Output ---
 output_dir: /vol/ft-moonshot/checkpoints/grpo-arm-b-whitecircle-rl
-save_steps: 10
+save_steps: 5
 logging_steps: 1
 report_to: none
