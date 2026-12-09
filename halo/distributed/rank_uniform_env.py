@@ -36,6 +36,14 @@ from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
 from halo.models.families.mistral4 import MISTRAL4_FAST_FLCE_ENV, mistral4_fast_flce_enabled
+from halo.models.families.mistral4_sac import (
+    MISTRAL4_ADAPTIVE_GC_ENV,
+    MISTRAL4_GC_SAFETY_GIB_ENV,
+    MISTRAL4_SAC_ENV,
+    mistral4_adaptive_gc_enabled,
+    mistral4_gc_safety_gib,
+    mistral4_sac_enabled,
+)
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -67,6 +75,9 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
         MISTRAL4_FUSED_OPS_ENV: mistral4_fused_ops_enabled(),
         MISTRAL4_FAST_FLCE_ENV: mistral4_fast_flce_enabled(),
+        MISTRAL4_ADAPTIVE_GC_ENV: mistral4_adaptive_gc_enabled(),
+        MISTRAL4_SAC_ENV: mistral4_sac_enabled(),
+        MISTRAL4_GC_SAFETY_GIB_ENV: mistral4_gc_safety_gib(),
         EP_SHARED_OVERLAP_BWD_ENV: ep_shared_overlap_bwd_enabled(),
         OFFLINE_GRPO_PACKED_ENV: offline_grpo_packed_enabled(),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),

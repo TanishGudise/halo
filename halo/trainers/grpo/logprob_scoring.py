@@ -23,6 +23,7 @@ from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.families.mistral4_sac import mistral4_gc_token_scope
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
@@ -412,13 +413,20 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
         backbone = hidden_state_backbone(unwrapped_model)
-        hidden = backbone(
-            input_ids=rows.input_ids,
-            attention_mask=None,
-            position_ids=rows.position_ids,
-            use_cache=False,
-            **rows.kwargs,
-        ).last_hidden_state
+        packed_tokens = int(rows.input_ids.shape[1])
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            # Agree the rank-uniform max packed length so adaptive GC/SAC tiers stay identical across EP/FSDP ranks.
+            max_tok = torch.tensor(packed_tokens, device=rows.input_ids.device, dtype=torch.int64)
+            torch.distributed.all_reduce(max_tok, op=torch.distributed.ReduceOp.MAX)
+            packed_tokens = int(max_tok.item())
+        with mistral4_gc_token_scope(packed_tokens):
+            hidden = backbone(
+                input_ids=rows.input_ids,
+                attention_mask=None,
+                position_ids=rows.position_ids,
+                use_cache=False,
+                **rows.kwargs,
+            ).last_hidden_state
         return hidden[0, rows.hidden_index]
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:

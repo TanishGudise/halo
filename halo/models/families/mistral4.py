@@ -16,6 +16,7 @@ import torch.nn as nn
 import transformers.models.mistral3.modeling_mistral3 as mistral3_modeling
 import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -23,6 +24,14 @@ from halo.kernels.mistral4_fused_ops import (
     fused_mistral4_mla_k_rope_expand,
     fused_mistral4_mla_q_rope_scale,
     supports_fused_mistral4_mla,
+)
+from halo.models.families.mistral4_sac import (
+    current_mistral4_gc_plan_tokens,
+    estimate_local_trainable_param_gib,
+    mistral4_adaptive_gc_enabled,
+    mistral4_gc_safety_gib,
+    mistral4_sac_enabled,
+    plan_mistral4_gc_tiers,
 )
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -32,6 +41,8 @@ logger = logging.getLogger(__name__)
 MISTRAL4_FAST_FLCE_ENV = "HALO_MISTRAL4_FAST_FLCE"
 
 _STOCK_ATTN_FORWARD = mistral4_modeling.Mistral4Attention.forward
+_STOCK_DECODER_LAYER_FORWARD = mistral4_modeling.Mistral4DecoderLayer.forward
+_STOCK_MISTRAL4_MODEL_FORWARD = mistral4_modeling.Mistral4Model.forward
 _STOCK_MISTRAL3_FORWARD = mistral3_modeling.Mistral3ForConditionalGeneration.forward
 
 
@@ -289,10 +300,164 @@ def _fast_flce_mistral3_forward(
     )
 
 
+def _sac_mistral4_decoder_layer_forward(
+    self: mistral4_modeling.Mistral4DecoderLayer,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache: Any = None,
+    use_cache: bool | None = False,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """FSDP2-safe Tier-2 SAC inside ``Mistral4DecoderLayer``: checkpoints MLA ``self_attn`` only and keeps ``mlp``
+    (DeepEP dispatch/combine + grouped GEMM + shared expert) uncheckpointed."""
+    if not getattr(self, "_halo_sac_attn_only", False) or cache is not None or use_cache:
+        return _STOCK_DECODER_LAYER_FORWARD(
+            self,
+            hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+
+    def _attn_block(h: torch.Tensor) -> torch.Tensor:
+        normed = self.input_layernorm(h)
+        attn_out, _ = self.self_attn(
+            hidden_states=normed,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=None,
+            use_cache=False,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        return h + attn_out
+
+    hidden_states = torch_checkpoint(_attn_block, hidden_states, use_reentrant=False)
+    residual = hidden_states
+    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = self.mlp(hidden_states)
+    return residual + hidden_states
+
+
+def _cached_rank_uniform_param_gib(model: mistral4_modeling.Mistral4Model, device: torch.device) -> float:
+    cached = getattr(model, "_halo_param_gib", None)
+    if cached is not None:
+        return float(cached)
+    local_gib = estimate_local_trainable_param_gib(model)
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        t = torch.tensor(local_gib, device=device, dtype=torch.float32)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX)
+        local_gib = float(t.item())
+    model._halo_param_gib = local_gib
+    return local_gib
+
+
+def _adaptive_gc_mistral4_model_forward(
+    self: mistral4_modeling.Mistral4Model,
+    input_ids: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache: Any = None,
+    inputs_embeds: torch.Tensor | None = None,
+    use_cache: bool | None = None,
+    **kwargs: Any,
+):
+    """VRAM-aware 3-tier adaptive GC/SAC over ``Mistral4Model.layers`` during CUDA training."""
+    layers = self.layers[: self.config.num_hidden_layers]
+    gc_active = any(getattr(layer, "gradient_checkpointing", False) for layer in layers)
+    ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+    if (
+        not self.training
+        or not gc_active
+        or cache is not None
+        or use_cache
+        or not mistral4_adaptive_gc_enabled()
+        or ref_tensor is None
+        or not ref_tensor.is_cuda
+    ):
+        return _STOCK_MISTRAL4_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    local_tokens = int(ref_tensor.shape[0] * ref_tensor.shape[1])
+    plan_tokens = current_mistral4_gc_plan_tokens(local_tokens)
+    total_mem_gib = torch.cuda.get_device_properties(ref_tensor.device).total_memory / (1024.0**3)
+    param_gib = _cached_rank_uniform_param_gib(self, ref_tensor.device)
+    unckpt, sac, _full = plan_mistral4_gc_tiers(
+        len(layers),
+        plan_tokens,
+        total_mem_gib,
+        param_gib,
+        safety_gib=mistral4_gc_safety_gib(),
+        sac_enabled=mistral4_sac_enabled(),
+    )
+
+    if not unckpt and not sac:
+        return _STOCK_MISTRAL4_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    if not getattr(self, "_halo_gc_plan_logged", False) and is_global_main_process():
+        self._halo_gc_plan_logged = True
+        logger.info(
+            f"Mistral4 adaptive GC plan (tokens={plan_tokens}, total={total_mem_gib:.1f} GiB, "
+            f"param_shard={param_gib:.1f} GiB): {len(unckpt)} unckpt, {len(sac)} SAC(attn-only), "
+            f"{len(layers) - len(unckpt) - len(sac)} full-GC layers."
+        )
+
+    saved_gc = [getattr(layer, "gradient_checkpointing", False) for layer in layers]
+    try:
+        for idx, layer in enumerate(layers):
+            if idx in unckpt:
+                layer.gradient_checkpointing = False
+                layer._halo_sac_attn_only = False
+            elif idx in sac:
+                layer.gradient_checkpointing = False
+                layer._halo_sac_attn_only = True
+            else:
+                layer.gradient_checkpointing = saved_gc[idx]
+                layer._halo_sac_attn_only = False
+        return _STOCK_MISTRAL4_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+    finally:
+        for idx, layer in enumerate(layers):
+            layer.gradient_checkpointing = saved_gc[idx]
+            layer._halo_sac_attn_only = False
+
+
 def apply_mistral4_patches() -> None:
-    """Install Mistral-4 fused MLA RoPE+scale+expand and text-only compacted FLCE patches. Idempotent."""
+    """Install Mistral-4 fused MLA RoPE+scale+expand, adaptive GC/SAC, and text-only compacted FLCE patches."""
     if (
         mistral4_modeling.Mistral4Attention.forward is _fused_mistral4_attention_forward
+        and mistral4_modeling.Mistral4DecoderLayer.forward is _sac_mistral4_decoder_layer_forward
+        and mistral4_modeling.Mistral4Model.forward is _adaptive_gc_mistral4_model_forward
         and mistral3_modeling.Mistral3ForConditionalGeneration.forward is _fast_flce_mistral3_forward
     ):
         return
@@ -300,6 +465,25 @@ def apply_mistral4_patches() -> None:
     verify_upstream_parameters(
         _STOCK_ATTN_FORWARD,
         ("self", "hidden_states", "position_embeddings", "attention_mask", "position_ids", "cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        _STOCK_DECODER_LAYER_FORWARD,
+        (
+            "self",
+            "hidden_states",
+            "attention_mask",
+            "position_ids",
+            "cache",
+            "use_cache",
+            "position_embeddings",
+            "kwargs",
+        ),
+        patch,
+    )
+    verify_upstream_parameters(
+        _STOCK_MISTRAL4_MODEL_FORWARD,
+        ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
         patch,
     )
     verify_upstream_parameters(
@@ -322,6 +506,10 @@ def apply_mistral4_patches() -> None:
         patch,
     )
     mistral4_modeling.Mistral4Attention.forward = _fused_mistral4_attention_forward
+    mistral4_modeling.Mistral4DecoderLayer.forward = _sac_mistral4_decoder_layer_forward
+    mistral4_modeling.Mistral4Model.forward = _adaptive_gc_mistral4_model_forward
     mistral3_modeling.Mistral3ForConditionalGeneration.forward = _fast_flce_mistral3_forward
     if is_global_main_process():
-        logger.info("Mistral4 patches applied: fused MLA RoPE+scale+expand and text-only compacted FLCE.")
+        logger.info(
+            "Mistral4 patches applied: fused MLA RoPE+scale+expand, adaptive 3-tier GC/SAC, and text-only compacted FLCE."
+        )

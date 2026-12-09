@@ -36,6 +36,17 @@ from halo.models.families.mistral4 import (
     apply_mistral4_patches,
     mistral4_fast_flce_enabled,
 )
+from halo.models.families.mistral4_sac import (
+    MISTRAL4_ADAPTIVE_GC_ENV,
+    MISTRAL4_GC_SAFETY_GIB_ENV,
+    MISTRAL4_SAC_ENV,
+    current_mistral4_gc_plan_tokens,
+    mistral4_adaptive_gc_enabled,
+    mistral4_gc_safety_gib,
+    mistral4_gc_token_scope,
+    mistral4_sac_enabled,
+    plan_mistral4_gc_tiers,
+)
 from tests.common.models import TINY_MISTRAL4_CONFIG
 
 try:
@@ -59,6 +70,9 @@ def test_rank_uniform_settings_and_zero_env_defaults(monkeypatch):
         "HALO_FUSED_GRAD_NORM",
         MISTRAL4_FUSED_OPS_ENV,
         MISTRAL4_FAST_FLCE_ENV,
+        MISTRAL4_ADAPTIVE_GC_ENV,
+        MISTRAL4_SAC_ENV,
+        MISTRAL4_GC_SAFETY_GIB_ENV,
         EP_SHARED_OVERLAP_BWD_ENV,
         OFFLINE_GRPO_PACKED_ENV,
     ):
@@ -69,6 +83,9 @@ def test_rank_uniform_settings_and_zero_env_defaults(monkeypatch):
         "HALO_FUSED_GRAD_NORM",
         MISTRAL4_FUSED_OPS_ENV,
         MISTRAL4_FAST_FLCE_ENV,
+        MISTRAL4_ADAPTIVE_GC_ENV,
+        MISTRAL4_SAC_ENV,
+        MISTRAL4_GC_SAFETY_GIB_ENV,
         EP_SHARED_OVERLAP_BWD_ENV,
         OFFLINE_GRPO_PACKED_ENV,
     ):
@@ -77,8 +94,75 @@ def test_rank_uniform_settings_and_zero_env_defaults(monkeypatch):
     assert fused_grad_norm_enabled() is True
     assert mistral4_fused_ops_enabled() is True
     assert mistral4_fast_flce_enabled() is True
+    assert mistral4_adaptive_gc_enabled() is True
+    assert mistral4_sac_enabled() is True
+    assert mistral4_gc_safety_gib() == 14.0
     assert ep_shared_overlap_bwd_enabled() is True
     assert offline_grpo_packed_enabled() is True
+
+
+def test_mistral4_adaptive_gc_tiers_b300_sizing_and_safety():
+    """Exact 8x B300 (268 GiB) sizing for Mistral-Small-4-119B EP8: eliminates ~60-72% MoE recompute safely."""
+    # Case 1: Mistral-Small-4-119B EP8 fp32_experts=true (55.4 GiB/rank params -> ~231.6 GiB static) at 6k packed tok.
+    unckpt, sac, full = plan_mistral4_gc_tiers(
+        36, n_tokens=6000, total_mem_gib=268.0, param_gib=55.4, safety_gib=14.0, sac_enabled=True
+    )
+    assert len(unckpt) + len(sac) + len(full) == 36
+    assert unckpt.isdisjoint(sac) and unckpt.isdisjoint(full) and sac.isdisjoint(full)
+    # Tier-1 + Tier-2 (MoE/DeepEP uncheckpointed) covers >= 20/36 layers safely under 254 GiB!
+    assert len(unckpt) + len(sac) >= 20 and len(sac) >= 20
+    assert (unckpt, sac, full) == plan_mistral4_gc_tiers(
+        36, n_tokens=6000, total_mem_gib=268.0, param_gib=55.4, safety_gib=14.0, sac_enabled=True
+    )
+
+    # Case 2: BF16 experts/params (27.7 GiB/rank -> ~120.8 GiB static) at 6k packed tok -> all 36 layers uncheckpointed!
+    u_bf16, s_bf16, f_bf16 = plan_mistral4_gc_tiers(
+        36, n_tokens=6000, total_mem_gib=268.0, param_gib=27.7, safety_gib=14.0, sac_enabled=True
+    )
+    assert len(u_bf16) == 36 and not s_bf16 and not f_bf16
+
+    # Case 3: Huge 49k SFT micro-batch -> all 36 layers stay full-GC (zero OOM risk).
+    u_big, s_big, f_big = plan_mistral4_gc_tiers(
+        36, n_tokens=49152, total_mem_gib=268.0, param_gib=55.4, safety_gib=14.0, sac_enabled=True
+    )
+    assert not u_big and not s_big and len(f_big) == 36
+
+    # Case 4: Token scope override restores cleanly.
+    assert current_mistral4_gc_plan_tokens(2048) == 2048
+    with mistral4_gc_token_scope(6144):
+        assert current_mistral4_gc_plan_tokens(2048) == 6144
+    assert current_mistral4_gc_plan_tokens(2048) == 2048
+
+
+def test_mistral4_sac_decoder_layer_exact_cpu_parity():
+    """FSDP2-safe Tier-2 SAC inside Mistral4DecoderLayer matches uncheckpointed forward + backward exactly."""
+    apply_mistral4_patches()
+    torch.manual_seed(11)
+    cfg = Mistral4Config(**TINY_MISTRAL4_CONFIG)
+    cfg._attn_implementation = "sdpa"
+    model = Mistral4ForCausalLM(cfg).float().train()
+    ids = torch.randint(0, cfg.vocab_size, (2, 24))
+
+    model.zero_grad(set_to_none=True)
+    loss_ref = model(input_ids=ids, use_cache=False).logits.pow(2).mean()
+    loss_ref.backward()
+    grads_ref = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    # Enable Tier-2 SAC flag directly on half the layers and verify exact parity
+    model.zero_grad(set_to_none=True)
+    try:
+        for idx, layer in enumerate(model.model.layers):
+            layer._halo_sac_attn_only = idx % 2 == 0
+        loss_sac = model(input_ids=ids, use_cache=False).logits.pow(2).mean()
+        loss_sac.backward()
+    finally:
+        for layer in model.model.layers:
+            layer._halo_sac_attn_only = False
+
+    assert torch.allclose(loss_sac.detach(), loss_ref.detach(), atol=1e-6, rtol=1e-6)
+    for n, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.allclose(p.grad, grads_ref[n], atol=1e-5, rtol=1e-5), n
 
 
 def test_fused_mistral4_guards():

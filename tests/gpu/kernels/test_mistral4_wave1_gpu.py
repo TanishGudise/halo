@@ -32,6 +32,11 @@ from halo.kernels.mistral4_fused_ops import (
 from halo.models.attention.selection import is_document_isolating_attn_implementation
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.families.mistral4 import apply_mistral4_patches, mistral4_fast_flce_enabled
+from halo.models.families.mistral4_sac import (
+    mistral4_adaptive_gc_enabled,
+    mistral4_gc_safety_gib,
+    mistral4_sac_enabled,
+)
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.harness import gpu_test_main, record_check
@@ -46,6 +51,9 @@ def test_clean_zero_env_defaults() -> None:
     assert fused_grad_norm_enabled() is True
     assert mistral4_fused_ops_enabled() is True
     assert mistral4_fast_flce_enabled() is True
+    assert mistral4_adaptive_gc_enabled() is True
+    assert mistral4_sac_enabled() is True
+    assert mistral4_gc_safety_gib() == 14.0
     assert ep_shared_overlap_bwd_enabled() is True
     assert offline_grpo_packed_enabled() is True
 
@@ -280,6 +288,33 @@ def test_offline_grpo_packed_vs_per_row_cuda_parity(device: torch.device) -> Non
     assert lp_err <= 2e-2 and max_g_err <= 3e-2
 
 
+def test_adaptive_gc_sac_cuda_parity(device: torch.device) -> None:
+    """Adaptive 3-tier GC/SAC matches uncheckpointed forward+backward on tiny Mistral4ForCausalLM."""
+    torch.manual_seed(_SEED)
+    cfg = Mistral4Config(**TINY_MISTRAL4_CONFIG)
+    cfg._attn_implementation = "sdpa"
+    model = Mistral4ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).train()
+    ids = torch.randint(0, cfg.vocab_size, (2, 64), device=device)
+
+    model.gradient_checkpointing_disable()
+    model.zero_grad(set_to_none=True)
+    loss_ref = model(input_ids=ids, use_cache=False).logits.float().pow(2).mean()
+    loss_ref.backward()
+    grads_ref = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.zero_grad(set_to_none=True)
+    loss_gc = model(input_ids=ids, use_cache=False).logits.float().pow(2).mean()
+    loss_gc.backward()
+
+    loss_err = max_abs_rel_err(loss_gc.detach(), loss_ref.detach())
+    max_g_err = max(
+        fro_rel_err(p.grad.float(), grads_ref[n].float()) for n, p in model.named_parameters() if p.grad is not None
+    )
+    log(f"  mistral4_adaptive_gc_sac loss_err={loss_err:.2e}, max_grad_fro_err={max_g_err:.2e}")
+    assert loss_err <= 5e-3 and max_g_err <= 2e-2
+
+
 @gpu_test_main(exact_world_size=1, prefix="mistral4_wave1_gpu")
 def run(ctx):
     apply_mistral4_patches()
@@ -302,6 +337,7 @@ def run(ctx):
     record_check(
         checks, "fused_grad_norm_v4_cuda_parity", functools.partial(test_fused_grad_norm_v4_cuda_parity, device)
     )
+    record_check(checks, "adaptive_gc_sac_cuda_parity", functools.partial(test_adaptive_gc_sac_cuda_parity, device))
     record_check(
         checks,
         "offline_grpo_packed_vs_per_row_cuda_parity",
