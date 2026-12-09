@@ -475,3 +475,98 @@ def test_adamw_bf16_pinned_table_ring_is_contiguous(monkeypatch):
         assert out.shape == (7, 35) and out.is_contiguous() and out.stride() == (35, 1)
         assert torch.equal(out, table)
     assert allocs[0] == adamw_bf16._TABLE_RING_SLOTS * 2
+
+
+def test_unified_graph_handles_lora_embed_hook_and_all_ones_attention_mask(monkeypatch):
+    """Regression for ik-gate10 (7cb01385): PEFT LoRA + GC hooks ``embed_tokens`` (outside the graph) and SFTTrainer
+    passes an all-ones 2D ``attention_mask``. Unified capture must activate cleanly, ignore the ``embed_tokens`` hook,
+    decline on a padded mask, and fall back to per-layer graphs if unified capture throws."""
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+    apply_inkling2_patches()
+    torch.manual_seed(0)
+    base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
+    excite_messages(base)
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        target_modules=r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear",
+        bias="none",
+    )
+    model = get_peft_model(base, lora_cfg).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    text_model = model.base_model.model.model
+
+    # Confirm the exact hook that blocked 7cb01385 is present on embed_tokens, yet excluded from unified check!
+    assert wave1._first_hooked_submodule(text_model) == "embed_tokens"
+    assert wave1._first_hooked_submodule(text_model, exclude_prefix="embed_tokens", exclude_root=True) is None
+
+    # All-ones 2D attention_mask is unpadded; a mask with any 0 is padded.
+    ones_mask = torch.ones(1, 16, dtype=torch.long)
+    padded_mask = ones_mask.clone()
+    padded_mask[0, -1] = 0
+    assert wave1._attention_mask_is_unpadded(None, 1, 16) is True
+    assert wave1._attention_mask_is_unpadded(ones_mask, 1, 16) is True
+    assert wave1._attention_mask_is_unpadded(padded_mask, 1, 16) is False
+
+    captures: list[int] = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "make_graphed_callables",
+        lambda adapter, samples, **kw: captures.append(len(samples)) or adapter,
+    )
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: "pool-0")
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *a, **kw: False)
+
+    # Exercise _UnifiedModelGraphState directly on the real hooked LoRA text_model!
+    state = wave1._UnifiedModelGraphState()
+    vocab = base.config.vocab_size
+    ids = torch.randint(0, vocab, (1, 16), generator=torch.Generator().manual_seed(11))
+    pos = torch.arange(16).unsqueeze(0)
+    total_calls = len(wave1._build_call_schedule(text_model))
+    upstream = (
+        type(text_model).forward.__wrapped__
+        if hasattr(type(text_model).forward, "__wrapped__")
+        else type(text_model).forward
+    )
+
+    for step in range(wave1._GRAPH_WARMUP_CALLS + 2):
+        embeds = text_model.embed_tokens(ids)
+        assert embeds.requires_grad is True
+        out = state.run_or_capture(
+            text_model=text_model,
+            upstream_forward=upstream,
+            inputs_embeds=embeds,
+            static_position_ids=pos,
+            total_calls=total_calls,
+            seq_len=16,
+        )
+        if step < wave1._GRAPH_WARMUP_CALLS:
+            assert out is None and not state.last_failed
+        else:
+            assert out is not None and not state.last_failed
+            out.sum().backward()
+            model.zero_grad(set_to_none=True)
+
+    assert len(captures) == 1
+    assert len(state.entries) == 1 and not state.failed
+
+    # Now verify capture failure sets last_failed=True so wrap_text_model_forward can fall back cleanly.
+    fail_state = wave1._UnifiedModelGraphState()
+    monkeypatch.setattr(
+        torch.cuda,
+        "make_graphed_callables",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    for step in range(wave1._GRAPH_WARMUP_CALLS + 1):
+        out = fail_state.run_or_capture(
+            text_model=text_model,
+            upstream_forward=upstream,
+            inputs_embeds=text_model.embed_tokens(ids),
+            static_position_ids=pos,
+            total_calls=total_calls,
+            seq_len=16,
+        )
+        assert out is None
+        assert fail_state.last_failed is (step == wave1._GRAPH_WARMUP_CALLS)

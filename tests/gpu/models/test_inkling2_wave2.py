@@ -93,19 +93,28 @@ def check_wave2_parity_and_cuda_graph_replay() -> None:
             loss_opt = loss.detach()
             del loss
 
+    unified_state = wave1._get_unified_graph_state(text_model)
     graph_state = wave1._get_model_graph_state(text_model)
     expected_calls = len(wave1._build_call_schedule(text_model))
-    assert len(graph_state.entries) == expected_calls, (
-        f"expected {expected_calls} captured Wave 1+2 CUDA graphs, got {len(graph_state.entries)} "
-        f"(failed={len(graph_state.failed)})"
-    )
+    if wave1.unified_graph_enabled():
+        assert len(unified_state.entries) == 1 and not unified_state.failed, (
+            f"expected 1 unified {expected_calls}-call Wave 1+2 CUDA graph, got {len(unified_state.entries)} "
+            f"(failed={len(unified_state.failed)}, per_layer={len(graph_state.entries)})"
+        )
+        captured_label = f"unified=1({expected_calls} calls)"
+    else:
+        assert len(graph_state.entries) == expected_calls, (
+            f"expected {expected_calls} captured Wave 1+2 CUDA graphs, got {len(graph_state.entries)} "
+            f"(failed={len(graph_state.failed)})"
+        )
+        captured_label = f"graphs={len(graph_state.entries)}/{expected_calls}"
     torch.testing.assert_close(loss_opt.float(), loss_ref.float(), rtol=3e-2, atol=3e-2)
     for name, ref_g in ref_grads.items():
         opt_p = dict(model_opt.named_parameters())[name]
         assert opt_p.grad is not None
         torch.testing.assert_close(opt_p.grad.float(), ref_g.float(), rtol=8e-2, atol=8e-2)
     log(
-        f"  wave2_parity_and_cuda_graph_replay: graphs={len(graph_state.entries)}/{expected_calls}, "
+        f"  wave2_parity_and_cuda_graph_replay: {captured_label}, "
         f"loss_ref={loss_ref.item():.5f}, loss_opt={loss_opt.item():.5f}"
     )
 

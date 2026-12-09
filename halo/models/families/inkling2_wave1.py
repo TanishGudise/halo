@@ -97,11 +97,32 @@ def _log_graph_refusal_once(model_id: int, reason: str, detail: str = "") -> Non
         logger.info("[inkling2] whole-layer CUDA graph skipped: reason=%s%s", reason, suffix)
 
 
-def _first_hooked_submodule(module: nn.Module) -> str | None:
+def _first_hooked_submodule(
+    module: nn.Module, *, exclude_prefix: str | None = None, exclude_root: bool = False
+) -> str | None:
     for name, sub in module.named_modules():
+        if exclude_root and not name:
+            continue
+        if exclude_prefix and (name == exclude_prefix or name.startswith(f"{exclude_prefix}.")):
+            continue
         if _has_hooks(sub):
             return name or type(sub).__name__
     return None
+
+
+def _attention_mask_is_unpadded(attention_mask: torch.Tensor | dict | None, batch_size: int, seq_len: int) -> bool:
+    """True when ``attention_mask`` is absent, an all-None mask mapping, or an all-ones ``[batch, seq]`` tensor."""
+    if attention_mask is None:
+        return True
+    if isinstance(attention_mask, dict):
+        return all(v is None for v in attention_mask.values())
+    if (
+        isinstance(attention_mask, torch.Tensor)
+        and attention_mask.ndim == 2
+        and tuple(attention_mask.shape) == (batch_size, seq_len)
+    ):
+        return bool(attention_mask.all())
+    return False
 
 
 _plan_state = threading.local()
@@ -1188,6 +1209,7 @@ class _UnifiedModelGraphState:
     entries: dict[tuple, _GraphEntry] = field(default_factory=dict)
     failed: set[tuple] = field(default_factory=set)
     pool: Any = None
+    last_failed: bool = False
 
     @staticmethod
     def _decoder_signature(text_model: nn.Module) -> tuple[tuple[tuple[nn.Module, str], ...], tuple[int, ...], int]:
@@ -1203,6 +1225,7 @@ class _UnifiedModelGraphState:
         total_calls: int,
         seq_len: int,
     ) -> torch.Tensor | None:
+        self.last_failed = False
         ac_enabled = torch.is_autocast_enabled("cuda")
         ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
         key = (
@@ -1215,6 +1238,7 @@ class _UnifiedModelGraphState:
             ac_dtype,
         )
         if key in self.failed:
+            self.last_failed = True
             return None
 
         entry = self.entries.get(key)
@@ -1227,9 +1251,16 @@ class _UnifiedModelGraphState:
                 return entry.graphed(inputs_embeds)
             del self.entries[key]
 
-        if _first_hooked_submodule(text_model) is not None or any(
-            _layer_has_stateful_moe_tracking(layer) for layer in text_model.layers
-        ):
+        hooked = _first_hooked_submodule(text_model, exclude_prefix="embed_tokens", exclude_root=True)
+        if hooked is not None:
+            self.failed.add(key)
+            self.last_failed = True
+            _log_graph_refusal_once(id(text_model), f"unified_hooks:{hooked}", f"seq_len={seq_len}")
+            return None
+        if any(_layer_has_stateful_moe_tracking(layer) for layer in text_model.layers):
+            self.failed.add(key)
+            self.last_failed = True
+            _log_graph_refusal_once(id(text_model), "unified_stateful_moe_tracking", f"seq_len={seq_len}")
             return None
 
         seen = self.warmups.get(key, 0)
@@ -1238,6 +1269,8 @@ class _UnifiedModelGraphState:
             return None
 
         gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
         trainable_slots, param_ptrs, param_count = self._decoder_signature(text_model)
@@ -1255,6 +1288,7 @@ class _UnifiedModelGraphState:
                 )
         except Exception as exc:  # noqa: BLE001 - fall back cleanly to per-layer / eager
             self.failed.add(key)
+            self.last_failed = True
             logger.warning(
                 "[inkling2] unified %d-call CUDA graph capture failed at %s; falling back: %s",
                 total_calls,
@@ -1268,7 +1302,11 @@ class _UnifiedModelGraphState:
             param_ptrs=param_ptrs,
             param_count=param_count,
             trainable_slots=trainable_slots,
-            submodules=tuple(text_model.modules()),
+            submodules=tuple(
+                m
+                for name, m in text_model.named_modules()
+                if name and name != "embed_tokens" and not name.startswith("embed_tokens.")
+            ),
         )
         if is_global_main_process():
             logger.info(
@@ -1335,6 +1373,7 @@ class _StepPlan:
     full_calls: frozenset[int] = frozenset()
     unified_graph_eligible: bool = False
     unified_graph_state: _UnifiedModelGraphState | None = None
+    per_layer_fallback_eligible: bool = False
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -1399,7 +1438,6 @@ def _build_step_plan(
     u_avail_gib, u_graph_vram_needed = _unified_graph_vram_gib(
         total_calls, n_tokens, total_mem_bytes, alloc_bytes, safety_gib
     )
-    want_unified = unified_graph_enabled() and attention_mask is None and _extra_kwargs_graph_refusal(kwargs) is None
 
     # Allow 1-GPU unified or whole-layer graphs only when every call skips GC, VRAM fits the pool,
     # no cache/extra outputs are requested, and position_ids is canonical single-document 0..S-1.
@@ -1425,10 +1463,19 @@ def _build_step_plan(
     elif not _position_ids_are_canonical(position_ids, seq_len, device):
         graph_reason = "non_canonical_position_ids"
 
-    unified_graph_eligible = graph_reason == "ok" and want_unified and u_avail_gib >= u_graph_vram_needed
+    want_unified = (
+        graph_reason == "ok"
+        and unified_graph_enabled()
+        and _extra_kwargs_graph_refusal(kwargs) is None
+        and _attention_mask_is_unpadded(attention_mask, batch_size, seq_len)
+    )
+    unified_graph_eligible = want_unified and u_avail_gib >= u_graph_vram_needed
     per_layer_eligible = graph_reason == "ok" and avail_gib >= graph_vram_needed
     if graph_reason == "ok" and not unified_graph_eligible and not per_layer_eligible:
-        graph_reason = f"vram({avail_gib:.1f}<{graph_vram_needed:.1f}GiB)"
+        if want_unified:
+            graph_reason = f"vram({u_avail_gib:.1f}<{u_graph_vram_needed:.1f}GiB)"
+        else:
+            graph_reason = f"vram({avail_gib:.1f}<{graph_vram_needed:.1f}GiB)"
 
     static_pos: torch.Tensor | None = None
     replacement_pos = position_ids
@@ -1481,6 +1528,7 @@ def _build_step_plan(
         full_calls=frozenset(i for i, is_full in enumerate(is_full_flags) if is_full),
         unified_graph_eligible=unified_graph_eligible,
         unified_graph_state=_get_unified_graph_state(text_model) if unified_graph_eligible else None,
+        per_layer_fallback_eligible=per_layer_eligible,
     )
     return plan, replacement_pos
 
@@ -1541,6 +1589,10 @@ def wrap_text_model_forward(upstream):
             )
             if unified_out is not None:
                 return MoeModelOutputWithPast(last_hidden_state=unified_out, cache=None)
+            # If unified capture permanently declined or failed (not just warming up), fall back to per-layer graphs.
+            if plan.unified_graph_state.last_failed and plan.per_layer_fallback_eligible:
+                plan.graph_eligible = True
+                plan.graph_state = _get_model_graph_state(self)
 
         stack = getattr(_plan_state, "stack", None)
         if stack is None:
