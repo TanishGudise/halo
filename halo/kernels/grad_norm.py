@@ -19,6 +19,10 @@ _FUSED_GRAD_NORM_ENABLED = env_flag("HALO_FUSED_GRAD_NORM", True)
 # Eliminates per-step ``pin_memory()`` / ``cudaHostAlloc`` and makes ``sum_of_squares`` CUDA-graph-capturable.
 _DEVICE_INDEX_CACHE: OrderedDict[tuple, tuple[torch.Tensor, int]] = OrderedDict()
 _DEVICE_INDEX_CACHE_MAX = 32
+# Reusable 1D-flat pinned host staging ring for cache misses (e.g. eager backward newly allocated grads),
+# avoiding per-miss ``cudaHostAlloc`` / ``cudaFreeHost`` while keeping cached device tables independent.
+_PINNED_HOST_RING_SLOTS = 16
+_PINNED_HOST_RING: dict[int, tuple[list[torch.Tensor], int]] = {}
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLOCK_SIZE = 2048
@@ -101,6 +105,28 @@ def _index_table(shards: list[torch.Tensor]) -> tuple[torch.Tensor, int] | None:
     return torch.tensor(rows, dtype=torch.int64), programs
 
 
+def _stage_index_to_device(index: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Async H2D copy through a reusable 1D-flat pinned host ring, returning an independent device tensor."""
+    if not torch.cuda.is_available():
+        return index.pin_memory().to(device, non_blocking=True)
+    rows, cols = index.shape
+    cap = max(64, 1 << (max(cols, 1) - 1).bit_length())
+    entry = _PINNED_HOST_RING.get(cap)
+    if entry is None:
+        flat_cap = rows * cap
+        hosts = [torch.empty(flat_cap, dtype=torch.int64, pin_memory=True) for _ in range(_PINNED_HOST_RING_SLOTS)]
+        idx = 0
+    else:
+        hosts, idx = entry
+    n = rows * cols
+    host_view = hosts[idx][:n].view(rows, cols)
+    host_view.copy_(index)
+    dev = torch.empty((rows, cols), dtype=torch.int64, device=device)
+    dev.copy_(host_view, non_blocking=True)
+    _PINNED_HOST_RING[cap] = (hosts, (idx + 1) % _PINNED_HOST_RING_SLOTS)
+    return dev
+
+
 def _cached_index_table(chunk: list[torch.Tensor], device: torch.device) -> tuple[torch.Tensor, int] | None:
     """Return a cached device-resident ``(index_table, programs)`` for ``chunk``.
 
@@ -120,7 +146,7 @@ def _cached_index_table(chunk: list[torch.Tensor], device: torch.device) -> tupl
     index, programs = table
     # A pageable copy would synchronize the stream.
     if device.type == "cuda":
-        index = index.pin_memory().to(device, non_blocking=True)
+        index = _stage_index_to_device(index, device)
     _DEVICE_INDEX_CACHE[key] = (index, programs)
     while len(_DEVICE_INDEX_CACHE) > _DEVICE_INDEX_CACHE_MAX:
         _DEVICE_INDEX_CACHE.popitem(last=False)
