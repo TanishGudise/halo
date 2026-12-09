@@ -101,11 +101,18 @@ def test_scatter_fills_the_window_and_zeroes_padding():
     assert not window[~mask[:, -width:].bool()].any()
 
 
-def test_a_row_without_a_prompt_is_refused():
+@pytest.mark.parametrize("row", ["no prompt", "all padding"])
+def test_a_row_without_a_prompt_takes_the_padded_forward(row):
+    """Packing would score such a row's first completion token from the previous row's last token, so the scorer
+    forwards the padded batch: the same log-probs as packing off, bit for bit."""
     ids, mask, width, _ = _batch()
     mask[2, : ids.size(1) - width] = 0
-    with pytest.raises(ValueError, match="no prompt token"):
-        pack_completion_rows(ids, mask, width)
+    if row == "all padding":
+        mask[2] = 0
+    assert pack_completion_rows(ids, mask, width) is None
+    model = _model(torch.float32)
+    with torch.no_grad():
+        assert torch.equal(_logps(model, ids, mask, width, packs=True), _logps(model, ids, mask, width, packs=False))
 
 
 def test_fp32_packed_scores_match_the_padded_forward():

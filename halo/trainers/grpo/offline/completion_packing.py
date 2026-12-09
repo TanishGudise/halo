@@ -39,9 +39,11 @@ class PackedCompletionRows:
 
 def pack_completion_rows(
     input_ids: torch.Tensor, attention_mask: torch.Tensor, logits_to_keep: int
-) -> PackedCompletionRows:
+) -> PackedCompletionRows | None:
     """Rows as ``OfflineGRPOTrainer._joined_rows`` lays them out: the prompt left-padded, the completion (the last
-    ``logits_to_keep`` columns) right-padded. One host read, of the per-row lengths."""
+    ``logits_to_keep`` columns) right-padded. One host read, of the per-row lengths. ``None`` when a row has no
+    prompt token (an all-padding row among them): packing would score its first completion token from the previous
+    row's last, so the caller forwards the padded batch."""
     rows, width = attention_mask.shape
     prompt_width = width - logits_to_keep
     mask = attention_mask.reshape(-1).bool()
@@ -56,10 +58,7 @@ def pack_completion_rows(
     ).tolist()
     lengths, prompt_lengths, scored = host[:rows], host[rows : 2 * rows], int(host[-1])
     if min(prompt_lengths, default=1) < 1:
-        raise ValueError(
-            f"An offline GRPO row has no prompt token (prompt lengths {prompt_lengths}): its first completion token "
-            f"has nothing to be predicted from."
-        )
+        return None
     tokens = sum(lengths)
     # Row-major, as transformers' unpadding (``_get_unpad_data``) orders the same tokens.
     source = torch.nonzero_static(mask, size=tokens).squeeze(1)

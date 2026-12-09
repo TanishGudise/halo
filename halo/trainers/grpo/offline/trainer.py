@@ -438,7 +438,9 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits and self._packs_completion_rows and input_ids.size(0) > 1:
-            return self._packed_completion_logps(model, input_ids, attention_mask, logits_to_keep)
+            packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep)
+            if packed is not None:
+                return self._packed_completion_logps(model, packed, input_ids.size(0), logits_to_keep)
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             with self._checkpointing_budget(model, input_ids.numel(), input_ids.size(0) * (logits_to_keep + 1)):
@@ -454,10 +456,9 @@ class OfflineGRPOTrainer(
             selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         return selected_logps
 
-    def _packed_completion_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _packed_completion_logps(self, model, packed, rows: int, logits_to_keep: int):
         """The full-logits scorer over the batch packed into one row (``completion_packing``): the same model call and
         TRL kernel, with no padding position forwarded and only the completion-predicting positions through the head."""
-        packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep)
         with self._checkpointing_budget(model, packed.tokens, packed.scored):
             logits = model(
                 input_ids=packed.input_ids,
@@ -467,7 +468,7 @@ class OfflineGRPOTrainer(
                 **packed.varlen,
             ).logits
         logps = selective_log_softmax(logits, packed.targets)[0]
-        return scatter_completion_window(logps, packed, input_ids.size(0), logits_to_keep)
+        return scatter_completion_window(logps, packed, rows, logits_to_keep)
 
     def _completion_packing_applies(self) -> bool:
         """Packed scoring takes the full-logits path on one model replica per process, over a varlen FlashAttention
