@@ -105,8 +105,8 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return dense_graphs_enabled() or full_step_graph_enabled()
 
     def sync_free_token_cap(self, device: torch.device | None = None) -> int:
-        """Up to ``HIGH_VRAM_SYNC_FREE_MAX_TOKENS`` (16,384) on ``>= 200 GiB`` GPUs (B300: uncompacted zero-sync
-        through 8,192 and tail-compacted at 16,384 with +0 GiB MoE HBM, leaving 4096x5 at 20,480 on DeepEP), else
+        """Up to ``HIGH_VRAM_SYNC_FREE_MAX_TOKENS`` (20,480) on ``>= 200 GiB`` GPUs (B300: uncompacted zero-sync
+        through 8,192 and tail-compacted through 20,480 / ``4096x5`` with +0 GiB MoE HBM), else
         ``dense_graphs_max_tokens(device)`` (4,096) on smaller GPUs/CPU, unless ``HALO_EP2_SYNC_FREE_TOKENS`` is set."""
         base_cap = ep2_sync_free_tokens()
         if env_str(EP2_SYNC_FREE_TOKENS_ENV, "") != "":

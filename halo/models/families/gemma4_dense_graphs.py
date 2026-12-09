@@ -36,7 +36,7 @@ MAX_TOKENS = env_positive_int(MAX_TOKENS_ENV, 4096)
 HIGH_VRAM_MIN_BYTES = 200 * (1 << 30)
 HIGH_VRAM_LPU10_MAX_TOKENS = 8192
 HIGH_VRAM_UNIFIED_GRAPH_MAX_TOKENS = 8192
-HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 16384
+HIGH_VRAM_SYNC_FREE_MAX_TOKENS = 20480
 DEFAULT_UNIFIED_GRAPH_CHUNKS = 3
 # Eager calls of one geometry before it is captured: kernels compile and autotune there, so the graph holds the
 # kernels and configs eager runs.

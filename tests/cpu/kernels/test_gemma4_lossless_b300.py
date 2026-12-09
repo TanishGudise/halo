@@ -1677,12 +1677,12 @@ def test_wave6_high_vram_decoupled_caps_lpu_and_pinning(monkeypatch):
     finally:
         fsdp.set_batch_tokens(None)
 
-    # High-VRAM B300 (>=200 GiB): graphs/pinning=4,096, LPU=10=8,192, sync-free EP2=16,384 (4096x5 stays DeepEP).
+    # High-VRAM B300 (>=200 GiB): graphs/pinning=4,096, LPU=10=8,192, sync-free EP2=20,480 (tail-compacted >8,192).
     monkeypatch.setattr(dg, "is_high_vram_device", lambda device=None: True)
     monkeypatch.setattr(ep_gemma4, "is_high_vram_device", lambda device=None: True)
     monkeypatch.setattr(fsdp, "is_high_vram_device", lambda device=None: True)
     assert dg.dense_graphs_max_tokens() == 4096
-    assert ep_layer.sync_free_token_cap() == 16384
+    assert ep_layer.sync_free_token_cap() == 20480
     assert fsdp.small_batch_tokens() == 8192
     try:
         fsdp.set_batch_tokens(4096)
