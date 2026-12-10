@@ -22,6 +22,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_str
 from halo.kernels.inkling2_ops import sink_scaled_backward
+from halo.kernels.inkling2_wgmma_attention import (
+    can_run_wgmma_attention,
+    can_use_wgmma_factors,
+    wgmma_rel_attn_enabled,
+    wgmma_relative_attention,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -117,13 +123,23 @@ _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 # Set by :func:`relative_logits` on the compact logits it returns: their rank-``d_rel`` factors, from which a kept
 # attention rebuilds them in the backward instead of keeping them (48 KiB a token at Mini's 24 heads and extent 1,024).
 _REL_FACTORS_ATTR = "_inkling2_relative_logit_factors"
+# Live autograd-connected ``(relative_states, proj)`` attached to a 0-byte zero-stride stand-in returned by
+# :func:`relative_logits` when Hopper ``wgmma`` factored attention consumes the factors directly.
+_REL_LIVE_FACTORS_ATTR = "_inkling2_relative_live_factors"
+_wgmma_logged: set[str] = set()
 
 
-def relative_logits(relative_states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+def relative_logits(relative_states: torch.Tensor, proj: torch.Tensor, *, allow_factored: bool = True) -> torch.Tensor:
     """``relative_states`` ``[batch, q_len, heads, d_rel]`` times ``proj`` ``[d_rel, rel_extent]``: the compact
-    ``[batch, heads, q_len, rel_extent]`` logits, contiguous. FlexAttention hands their gradient back in that layout, so
-    the product's backward copies nothing (laid out ``[batch, q_len, heads, rel_extent]``, it copied 1 GiB per call at
-    4096x5 on the H200, 65 ms a step)."""
+    ``[batch, heads, q_len, rel_extent]`` logits, contiguous — or, when Hopper ``wgmma`` factored attention is enabled
+    and ``proj`` is frozen, a zero-stride stand-in carrying the live factors so the 1 GiB/call score-bias tensor is
+    never materialized."""
+    if allow_factored and can_use_wgmma_factors(relative_states, proj):
+        batch, q_len, heads, _ = relative_states.shape
+        extent = proj.shape[-1]
+        standin = relative_states.new_empty((1,)).expand(batch, heads, q_len, extent)
+        setattr(standin, _REL_LIVE_FACTORS_ATTR, (relative_states, proj))
+        return standin
     logits = relative_states.transpose(1, 2) @ proj
     setattr(logits, _REL_FACTORS_ATTR, (relative_states.detach(), proj.detach()))
     return logits
@@ -471,9 +487,69 @@ def _heads_by_seq(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.transpose(1, 2).contiguous().transpose(1, 2)
 
 
+def _wgmma_rows(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    sliding_window: int | None,
+    states: torch.Tensor,
+    proj: torch.Tensor,
+    position_ids: torch.Tensor,
+    keep: AttentionKeep | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run Hopper ``wgmma`` factored relative-bias FlashAttention with optional ``AttentionKeep`` accounting."""
+    batch, heads, length, head_dim = query.shape
+    uniform_causal = attention_mask is None and _single_document(position_ids, length)
+    if uniform_causal:
+        first = valid = None
+    else:
+        shared_mask = batch > 1 and attention_mask is None and position_ids.shape[0] == 1
+        mask_rows = 1 if shared_mask else batch
+        first = _first_keys(position_ids, sliding_window, mask_rows, length)
+        valid = (
+            torch.ones(mask_rows, length, dtype=torch.int32, device=first.device)
+            if attention_mask is None
+            else attention_mask.bool().to(torch.int32)
+        )
+    records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, states))
+    if keep is not None:
+        keep.tokens += batch * length
+    kept = (
+        _keep_saved_tensors(states, keep, head_dim) if keep is not None and records_grad else contextlib.nullcontext()
+    )
+    tag = f"D={head_dim}, R={proj.shape[0]}, extent={proj.shape[1]}, uniform_causal={uniform_causal}"
+    if tag not in _wgmma_logged and is_global_main_process():
+        _wgmma_logged.add(tag)
+        logger.info("[inkling2] Hopper wgmma factored relative-bias attention: active (%s)", tag)
+    with kept, torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
+        return wgmma_relative_attention(
+            query,
+            key,
+            value,
+            states,
+            proj,
+            scaling,
+            sliding_window=sliding_window,
+            first=first,
+            valid=valid,
+        )
+
+
 def _flex_rows(query, key, value, attention_mask, scaling, sliding_window, position_bias, position_ids, keep):
     """The kernel's ``(out, lse)`` ``[batch, heads, q_len, ...]`` over the batch's rows, one call when they share a
     mask. Under a recording ``keep``, what the kernel saves is kept (see :class:`AttentionKeep`)."""
+    live_factors = getattr(position_bias, _REL_LIVE_FACTORS_ATTR, None)
+    if live_factors is not None:
+        states, proj = live_factors
+        if can_run_wgmma_attention(query, key, value, states, proj):
+            return _wgmma_rows(
+                query, key, value, attention_mask, scaling, sliding_window, states, proj, position_ids, keep
+            )
+        # Fallback if head_dim/dtype did not match wgmma requirements: materialize logits cleanly.
+        position_bias = states.transpose(1, 2) @ proj
+        setattr(position_bias, _REL_FACTORS_ATTR, (states.detach(), proj.detach()))
     batch, _, length, _ = query.shape
     # No padding mask and one position row for the batch: every row's block mask is the same, so one call serves them.
     shared_mask = batch > 1 and attention_mask is None and position_ids.shape[0] == 1
@@ -726,6 +802,26 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
+def _all_layers_use_wgmma(model: torch.nn.Module, dtype: torch.dtype, device: torch.device) -> bool:
+    if device.type != "cuda" or not wgmma_rel_attn_enabled() or dtype not in (torch.bfloat16, torch.float16):
+        return False
+    found = False
+    for module in model.modules():
+        if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX:
+            found = True
+            rpb = getattr(module, "relative_position_bias", None)
+            proj = getattr(rpb, "proj", None)
+            if (
+                proj is None
+                or proj.requires_grad
+                or proj.ndim != 2
+                or proj.shape[0] != 16
+                or module.head_dim not in (64, 128)
+            ):
+                return False
+    return found
+
+
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
@@ -736,6 +832,27 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if _all_layers_use_wgmma(model, dtype, device):
+        for call in sorted(calls, key=str):
+            seq = max(call.extent, 128)
+            q = torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            st = torch.zeros((1, seq, call.heads, 16), device=device, dtype=dtype, requires_grad=True)
+            proj = torch.zeros((16, call.extent), device=device, dtype=dtype, requires_grad=False)
+            for window in (call.extent, None):
+                out, lse = wgmma_relative_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    st,
+                    proj,
+                    call.scaling,
+                    sliding_window=window,
+                )
+                (out.sum() + lse.sum()).backward()
+        logger.info(f"Compiled Hopper wgmma factored relative-bias attention kernels of {len(calls)} call(s)")
+        return
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents

@@ -343,8 +343,9 @@ def _compute_rel_bias_from_projected(
     q_len, kv_len = relative_distance.shape[-2:]
     relative_states = rel_linear_out.view(*rel_linear_out.shape[:-1], rpb.num_heads, -1)
     relative_states = rpb.norm(relative_states, position_ids)
-    rel_logits = relative_logits(relative_states, rpb.proj)
-    if getattr(rpb, "emits_compact_logits", False) and q_len == kv_len:
+    compact = getattr(rpb, "emits_compact_logits", False) and q_len == kv_len
+    rel_logits = relative_logits(relative_states, rpb.proj, allow_factored=compact)
+    if compact:
         return rel_logits
     if relative_distance.stride() == (0, 0):
         positions = torch.arange(q_len, device=relative_distance.device)
