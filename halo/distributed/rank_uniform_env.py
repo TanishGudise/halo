@@ -42,6 +42,7 @@ from halo.env import (
 )
 from halo.kernels.fused_residual_rms_norm import FUSED_RESIDUAL_RMS_NORM_ENV, fused_residual_rms_norm_enabled
 from halo.kernels.grad_norm import fused_grad_norm_enabled
+from halo.kernels.head_logprobs import FAST_HEAD_LOGPROBS_ENV, fast_head_logprobs_enabled
 from halo.kernels.nemotron_fused_ops import (
     EP_SHARED_OVERLAP_BWD_ENV,
     NEMOTRON_FUSED_OPS_ENV,
@@ -95,6 +96,7 @@ def rank_uniform_settings() -> dict[str, object]:
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
         "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
+        FAST_HEAD_LOGPROBS_ENV: fast_head_logprobs_enabled(),
         FUSED_RESIDUAL_RMS_NORM_ENV: fused_residual_rms_norm_enabled(),
         NEMOTRON_TRITON_SSD_ENV: nemotron_triton_ssd_enabled(),
         NEMOTRON_SSD_PRECISION_ENV: nemotron_ssd_precision(),

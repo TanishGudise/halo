@@ -31,8 +31,12 @@ NEMOTRON_SYNC_FREE_EP_CAP_FACTOR_ENV = "HALO_NEMOTRON_SYNC_FREE_EP_CAP_FACTOR"
 # Covers >98% of UltraFeedback 6144x8 offline GRPO steps (median ~5,500 tok/rank) while keeping peak HBM
 # <= 108 GiB on 141 GiB H200 (52/52 uncheckpointed); bursts > 8,192 tok fall back cleanly to DeepEP.
 _DEFAULT_MAX_TOKENS = 8192
-# Handles up to +100% per-rank routing skew (2.0x average load on one EP rank) with zero host syncs.
-_DEFAULT_CAP_FACTOR = 2.0
+# Handles up to +50% per-rank routing skew (1.5x average load on one EP rank across 16 local experts) with zero
+# host syncs while cutting saved MoE activation HBM by 25% vs 2.0x.
+_DEFAULT_CAP_FACTOR = 1.5
+# Quantize variable-length packed step lengths >= 512 up to multiples of 512 so PyTorch's caching allocator
+# reuses a handful of fixed-size MoE slabs across steps instead of fragmenting HBM and triggering cudaFree flushes.
+_SYNC_FREE_TOKEN_BUCKET = 512
 # Below this total global slot count, allocate exact upper bound G*K so tiny tests never overflow even at 100% skew.
 _SMALL_GLOBAL_SLOTS_EXACT = 4096
 # Calibrated per-layer MoE saved activation GiB per 1,000 tokens at cap_factor=2.0 on Nemotron-3.5-Lightning
@@ -110,6 +114,22 @@ def sync_free_ep_fits_hbm(
         extra_static_gib=extra_static_gib,
     )
     return peak <= float(total_mem_gib) - float(min_free_gib)
+
+
+def bucket_sync_free_tokens(
+    plan_tokens: int,
+    max_tokens: int | None = None,
+    *,
+    bucket: int = _SYNC_FREE_TOKEN_BUCKET,
+) -> int:
+    """Round rank-uniform ``plan_tokens`` (when ``>= bucket``) up to a multiple of ``bucket`` clamped at
+    ``max_tokens`` so variable-length GRPO steps reuse cached CUDA allocator blocks without fragmentation."""
+    if plan_tokens <= 0 or bucket <= 1 or plan_tokens < bucket:
+        return int(plan_tokens)
+    limit = nemotron_sync_free_ep_max_tokens() if max_tokens is None else int(max_tokens)
+    if plan_tokens >= limit:
+        return int(plan_tokens)
+    return min(limit, ((int(plan_tokens) + bucket - 1) // bucket) * bucket)
 
 
 def sync_free_capacity(n_global_rows: int, top_k: int, ep_size: int, cap_factor: float | None = None) -> int:

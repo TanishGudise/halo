@@ -12,6 +12,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.distributed.expert_parallel.sync_free_ep import (
+    bucket_sync_free_tokens,
     can_use_sync_free_ep,
     localize_expert_ids,
     pad_rank_tokens,
@@ -72,7 +73,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
         if tokens.is_cuda and nemotron_fused_ops_enabled():
-            return fused_relu2(tokens)
+            offs = self._active_grouped_offs
+            valid_rows = offs[-1:] if offs is not None and offs.numel() > 0 else None
+            return fused_relu2(tokens, valid_rows=valid_rows)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
@@ -172,7 +175,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         extra_static_gib = (
             NEMOTRON_REPLICATED_DDP_EXTRA_STATIC_GIB if model_uses_replicated_non_expert_ddp(self) else 0.0
         )
+        bucketed_tokens = bucket_sync_free_tokens(plan_tokens)
         if can_use_sync_free_ep(
+            self, latent.shape[0], bucketed_tokens, total_mem_gib=total_mem_gib, extra_static_gib=extra_static_gib
+        ):
+            routed = self._dispatch_compute_combine_sync_free(latent, experts, weights, input_dtype, bucketed_tokens)
+            return self.fc2_latent_proj(routed)
+        if bucketed_tokens != plan_tokens and can_use_sync_free_ep(
             self, latent.shape[0], plan_tokens, total_mem_gib=total_mem_gib, extra_static_gib=extra_static_gib
         ):
             routed = self._dispatch_compute_combine_sync_free(latent, experts, weights, input_dtype, plan_tokens)

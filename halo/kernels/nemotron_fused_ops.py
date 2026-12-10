@@ -38,56 +38,131 @@ def ep_shared_overlap_bwd_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
-def _relu2_fwd_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    r = tl.maximum(x, 0.0)
-    y = r * r
-    tl.store(y_ptr + offs, y, mask=mask)
+@triton.jit(do_not_specialize=["n_elements", "hidden_dim"])
+def _relu2_fwd_kernel(
+    x_ptr,
+    y_ptr,
+    valid_rows_ptr,
+    n_elements,
+    hidden_dim,
+    HAS_VALID_ROWS: tl.constexpr = False,
+    BLOCK_SIZE: tl.constexpr = 1024,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid * BLOCK_SIZE
+    if HAS_VALID_ROWS:
+        limit = tl.load(valid_rows_ptr).to(tl.int64) * hidden_dim
+        if base >= limit:
+            return
+        eff_n = tl.minimum(n_elements, limit)
+    else:
+        eff_n = n_elements
+    if base + BLOCK_SIZE <= eff_n:
+        offs = tl.max_contiguous(tl.multiple_of(base + tl.arange(0, BLOCK_SIZE), BLOCK_SIZE), BLOCK_SIZE)
+        x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store(y_ptr + offs, r * r)
+    else:
+        offs = base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < eff_n
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store(y_ptr + offs, r * r, mask=mask)
 
 
-@triton.jit
-def _relu2_bwd_kernel(x_ptr, dy_ptr, dx_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
-    tl.store(dx_ptr + offs, dx, mask=mask)
+@triton.jit(do_not_specialize=["n_elements", "hidden_dim"])
+def _relu2_bwd_kernel(
+    x_ptr,
+    dy_ptr,
+    dx_ptr,
+    valid_rows_ptr,
+    n_elements,
+    hidden_dim,
+    HAS_VALID_ROWS: tl.constexpr = False,
+    BLOCK_SIZE: tl.constexpr = 1024,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid * BLOCK_SIZE
+    if HAS_VALID_ROWS:
+        limit = tl.load(valid_rows_ptr).to(tl.int64) * hidden_dim
+        if base >= limit:
+            return
+        eff_n = tl.minimum(n_elements, limit)
+    else:
+        eff_n = n_elements
+    if base + BLOCK_SIZE <= eff_n:
+        offs = tl.max_contiguous(tl.multiple_of(base + tl.arange(0, BLOCK_SIZE), BLOCK_SIZE), BLOCK_SIZE)
+        x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        dy = tl.load(dy_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
+        tl.store(dx_ptr + offs, dx)
+    else:
+        offs = base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < eff_n
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
+        tl.store(dx_ptr + offs, dx, mask=mask)
 
 
 class _FusedRelu2(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, valid_rows: torch.Tensor | None = None) -> torch.Tensor:
         x_c = x.contiguous()
         y = torch.empty_like(x_c)
         n = x_c.numel()
+        has_valid = valid_rows is not None and x_c.ndim >= 2
+        hidden_dim = x_c.shape[-1] if has_valid else 1
+        vr_ptr = valid_rows if has_valid else x_c
         if n > 0:
             block = 1024
-            _relu2_fwd_kernel[(triton.cdiv(n, block),)](x_c, y, n, BLOCK_SIZE=block, num_warps=4)
-        ctx.save_for_backward(x_c)
+            _relu2_fwd_kernel[(triton.cdiv(n, block),)](
+                x_c,
+                y,
+                vr_ptr,
+                n,
+                hidden_dim,
+                HAS_VALID_ROWS=has_valid,
+                BLOCK_SIZE=block,
+                num_warps=4,
+            )
+        ctx.has_valid = has_valid
+        ctx.save_for_backward(x_c, valid_rows if has_valid else None)
         return y
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        (x_c,) = ctx.saved_tensors
+        x_c, valid_rows = ctx.saved_tensors
         dy = grad_out.contiguous()
         dx = torch.empty_like(x_c)
         n = x_c.numel()
+        has_valid = ctx.has_valid
+        hidden_dim = x_c.shape[-1] if has_valid else 1
+        vr_ptr = valid_rows if has_valid else x_c
         if n > 0:
             block = 1024
-            _relu2_bwd_kernel[(triton.cdiv(n, block),)](x_c, dy, dx, n, BLOCK_SIZE=block, num_warps=4)
-        return dx
+            _relu2_bwd_kernel[(triton.cdiv(n, block),)](
+                x_c,
+                dy,
+                dx,
+                vr_ptr,
+                n,
+                hidden_dim,
+                HAS_VALID_ROWS=has_valid,
+                BLOCK_SIZE=block,
+                num_warps=4,
+            )
+        return dx, None
 
 
-def fused_relu2(x: torch.Tensor) -> torch.Tensor:
-    """Fused ``relu(x)^2`` keeping ``x.dtype`` (fp32 math inside kernel), with eager fallback on CPU."""
+def fused_relu2(x: torch.Tensor, *, valid_rows: torch.Tensor | None = None) -> torch.Tensor:
+    """Fused ``relu(x)^2`` keeping ``x.dtype`` (fp32 math inside kernel), with eager fallback on CPU.
+
+    When ``valid_rows`` (1-element int32 GPU scalar, e.g. ``offs[-1:]``) is provided, blocks past
+    ``valid_rows * x.shape[-1]`` return immediately with zero host sync (skipping dead ``sync_free_ep`` tail rows).
+    """
     if x.is_cuda and nemotron_fused_ops_enabled():
-        return _FusedRelu2.apply(x)
+        return _FusedRelu2.apply(x, valid_rows)
     r = torch.relu(x)
     return (r * r).to(x.dtype)
 

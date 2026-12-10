@@ -6,13 +6,32 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models.
 SEQ_TILE = 4096
 VOCAB_TILE = 16384
+_DEFAULT_SEQ_TILE = SEQ_TILE
+_DEFAULT_VOCAB_TILE = VOCAB_TILE
+_FAST_SEQ_TILE = 8192
+_FAST_VOCAB_TILE = 32768
+_TRITON_TILE_BLOCK_N = 1024
+_COMPACT_MIN_ROWS = 256
+_COMPACT_MAX_ACTIVE_FRAC = 0.90
+
+FAST_HEAD_LOGPROBS_ENV = "HALO_FAST_HEAD_LOGPROBS"
+
+
+def fast_head_logprobs_enabled() -> bool:
+    """Whether plain single-target CUDA ``chunked_head_logprobs`` uses 128-bit Triton tiles, zero-grad row
+    compaction, and direct half-precision single-tile weight gradients instead of ``torch.compile`` tiles."""
+    return env_flag(FAST_HEAD_LOGPROBS_ENV, True)
+
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -130,6 +149,236 @@ def _backward_tile(raw, bias, targets, vocab_start, log_z, grad, inv_t, logit_sc
     return grad_logits.to(grad_dtype), grad_logits.sum(dim=0) if bias is not None else None
 
 
+def _aligned_stride_scale(stride: int, elem_bytes: int) -> tuple[int, int]:
+    """Factor out a 16-byte alignment constant so Triton lowers unspecialized row strides to ``LDG.128``/``STG.128``."""
+    vec_elems = max(1, 16 // elem_bytes)
+    if stride % vec_elems == 0:
+        return vec_elems, stride // vec_elems
+    return 1, stride
+
+
+@triton.jit(do_not_specialize=["M", "N", "stride_r_units", "vocab_start", "inv_t"])
+def _head_logprobs_fwd_tile_kernel(
+    raw_ptr,
+    targets_ptr,
+    max_ptr,
+    sum_exp_ptr,
+    target_logit_ptr,
+    M,
+    N,
+    stride_r_units,
+    vocab_start,
+    inv_t,
+    BLOCK_N: tl.constexpr,
+    STRIDE_R_SCALE: tl.constexpr = 1,
+):
+    """Single-pass 128-bit streaming online softmax over one ``[M, N]`` fp32 vocab tile + O(1) target gather."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M:
+        return
+    row_base = (row * stride_r_units) * STRIDE_R_SCALE
+    m = tl.load(max_ptr + row).to(tl.float32)
+    s = tl.load(sum_exp_ptr + row).to(tl.float32)
+
+    tgt = tl.load(targets_ptr + row).to(tl.int64)
+    col_tgt = tgt - vocab_start
+    in_tile = (col_tgt >= 0) & (col_tgt < N)
+    if in_tile:
+        t_val = tl.load(raw_ptr + row_base + col_tgt).to(tl.float32) * inv_t
+        tl.store(target_logit_ptr + row, tl.load(target_logit_ptr + row).to(tl.float32) + t_val)
+
+    offs = tl.arange(0, BLOCK_N)
+    n_full = (N // BLOCK_N) * BLOCK_N
+    for start in range(0, n_full, BLOCK_N):
+        cols = tl.max_contiguous(tl.multiple_of(start + offs, BLOCK_N), BLOCK_N)
+        z = tl.load(raw_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32) * inv_t
+        tile_max = tl.max(z, axis=0)
+        m_new = tl.maximum(m, tile_max)
+        has_old = m > float("-inf")
+        rescale = tl.where(has_old, tl.exp(tl.where(has_old, m - m_new, float("-inf"))), 0.0)
+        s = s * rescale + tl.sum(tl.exp(z - m_new), axis=0)
+        m = m_new
+
+    if n_full < N:
+        cols = n_full + offs
+        mask = cols < N
+        z_raw = tl.load(raw_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        z = tl.where(mask, z_raw * inv_t, float("-inf"))
+        tile_max = tl.max(z, axis=0)
+        m_new = tl.maximum(m, tile_max)
+        has_old = m > float("-inf")
+        rescale = tl.where(has_old, tl.exp(tl.where(has_old, m - m_new, float("-inf"))), 0.0)
+        shifted = tl.where(mask, z - m_new, float("-inf"))
+        s = s * rescale + tl.sum(tl.where(mask, tl.exp(shifted), 0.0), axis=0)
+        m = m_new
+
+    tl.store(max_ptr + row, m)
+    tl.store(sum_exp_ptr + row, s)
+
+
+@triton.jit(do_not_specialize=["M", "N", "stride_r_units", "stride_g_units", "vocab_start", "inv_t"])
+def _head_logprobs_bwd_tile_kernel(
+    raw_ptr,
+    targets_ptr,
+    log_z_ptr,
+    grad_ptr,
+    grad_logits_ptr,
+    M,
+    N,
+    stride_r_units,
+    stride_g_units,
+    vocab_start,
+    inv_t,
+    BLOCK_N: tl.constexpr,
+    STRIDE_R_SCALE: tl.constexpr = 1,
+    STRIDE_G_SCALE: tl.constexpr = 1,
+):
+    """Single-pass 128-bit ``(onehot * g - g * exp(raw * inv_t - log_z)) * inv_t`` cast straight to ``grad_dtype``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M:
+        return
+    col_base = tl.program_id(1).to(tl.int64) * BLOCK_N
+    row_r = (row * stride_r_units) * STRIDE_R_SCALE
+    row_g = (row * stride_g_units) * STRIDE_G_SCALE
+
+    g = tl.load(grad_ptr + row).to(tl.float32)
+    lz = tl.load(log_z_ptr + row).to(tl.float32)
+    col_tgt = tl.load(targets_ptr + row).to(tl.int64) - vocab_start
+
+    if col_base + BLOCK_N <= N:
+        cols = tl.max_contiguous(tl.multiple_of(col_base + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N)
+        raw = tl.load(raw_ptr + row_r + cols, eviction_policy="evict_first").to(tl.float32)
+        probs = tl.exp(raw * inv_t - lz)
+        gl = (tl.where(cols == col_tgt, g, 0.0) - g * probs) * inv_t
+        tl.store(
+            grad_logits_ptr + row_g + cols,
+            gl.to(grad_logits_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+    else:
+        cols = col_base + tl.arange(0, BLOCK_N)
+        mask = cols < N
+        raw = tl.load(raw_ptr + row_r + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        probs = tl.exp(raw * inv_t - lz)
+        gl = (tl.where(cols == col_tgt, g, 0.0) - g * probs) * inv_t
+        tl.store(
+            grad_logits_ptr + row_g + cols,
+            gl.to(grad_logits_ptr.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+
+
+def _triton_forward_tile(
+    raw: torch.Tensor,
+    targets: torch.Tensor,
+    vocab_start: int,
+    max_old: torch.Tensor,
+    sum_exp: torch.Tensor,
+    target_logit: torch.Tensor,
+    inv_t: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """In-place streaming online softmax fold for one plain single-target vocab tile."""
+    m_rows, n_cols = raw.shape
+    if m_rows == 0 or n_cols == 0:
+        return max_old, sum_exp, target_logit
+    if raw.stride(-1) != 1:
+        raw = raw.contiguous()
+    stride_r_scale, stride_r_units = _aligned_stride_scale(raw.stride(0), raw.element_size())
+    _head_logprobs_fwd_tile_kernel[(m_rows,)](
+        raw,
+        targets.contiguous(),
+        max_old,
+        sum_exp,
+        target_logit,
+        m_rows,
+        n_cols,
+        stride_r_units,
+        int(vocab_start),
+        float(inv_t),
+        BLOCK_N=_TRITON_TILE_BLOCK_N,
+        STRIDE_R_SCALE=stride_r_scale,
+        num_warps=4,
+    )
+    return max_old, sum_exp, target_logit
+
+
+def _triton_backward_tile(
+    raw: torch.Tensor,
+    targets: torch.Tensor,
+    vocab_start: int,
+    log_z: torch.Tensor,
+    grad: torch.Tensor,
+    inv_t: float,
+    grad_dtype: torch.dtype,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused 128-bit ``grad_logits`` tile in ``grad_dtype`` for one plain single-target vocab tile."""
+    m_rows, n_cols = raw.shape
+    if out is None or out.shape != (m_rows, n_cols) or out.dtype != grad_dtype:
+        out = torch.empty((m_rows, n_cols), device=raw.device, dtype=grad_dtype)
+    if m_rows == 0 or n_cols == 0:
+        return out
+    if raw.stride(-1) != 1:
+        raw = raw.contiguous()
+    stride_r_scale, stride_r_units = _aligned_stride_scale(raw.stride(0), raw.element_size())
+    stride_g_scale, stride_g_units = _aligned_stride_scale(out.stride(0), out.element_size())
+    grid = (m_rows, triton.cdiv(n_cols, _TRITON_TILE_BLOCK_N))
+    _head_logprobs_bwd_tile_kernel[grid](
+        raw,
+        targets.contiguous(),
+        log_z.contiguous(),
+        grad.contiguous(),
+        out,
+        m_rows,
+        n_cols,
+        stride_r_units,
+        stride_g_units,
+        int(vocab_start),
+        float(inv_t),
+        BLOCK_N=_TRITON_TILE_BLOCK_N,
+        STRIDE_R_SCALE=stride_r_scale,
+        STRIDE_G_SCALE=stride_g_scale,
+        num_warps=4,
+    )
+    return out
+
+
+def _can_use_triton_head_tiles(
+    device_type: str,
+    targets: torch.Tensor,
+    bias: torch.Tensor | None,
+    logit_scale: float | None,
+    softcap: float | None,
+    compute_entropy: bool,
+    low_rank: Sequence[LowRankDelta],
+) -> bool:
+    """Use 128-bit Triton tiles on plain single-target CUDA heads (zero Inductor mid-run recompiles)."""
+    return (
+        device_type == "cuda"
+        and fast_head_logprobs_enabled()
+        and targets.dim() == 1
+        and bias is None
+        and logit_scale is None
+        and softcap is None
+        and not compute_entropy
+        and not low_rank
+        and "cuda" in _COMPILED_DEVICE_TYPES
+    )
+
+
+def _resolve_seq_tile(use_triton_tiles: bool) -> int:
+    if use_triton_tiles and SEQ_TILE == _DEFAULT_SEQ_TILE:
+        return _FAST_SEQ_TILE
+    return SEQ_TILE
+
+
+def _resolve_vocab_tile(n_chunk: int, use_triton_tiles: bool) -> int:
+    if use_triton_tiles and VOCAB_TILE == _DEFAULT_VOCAB_TILE and n_chunk <= _DEFAULT_SEQ_TILE:
+        return _FAST_VOCAB_TILE
+    return VOCAB_TILE
+
+
 def _compile_tile(fn):
     """Compiled whole (a graph break raises): rows, tile width and vocab offset are symbolic, head scalars inputs."""
     return torch.compile(fn, dynamic=True, fullgraph=True, options=_TILE_COMPILE_OPTIONS)
@@ -163,34 +412,51 @@ def _autocast_off(device: torch.device):
 
 
 def _online_softmax_tile(
-    hidden_chunk, weight, targets_chunk, bias, inv_t, logit_scale, softcap, compute_entropy, low_rank, factors
+    hidden_chunk,
+    weight,
+    targets_chunk,
+    bias,
+    inv_t,
+    logit_scale,
+    softcap,
+    compute_entropy,
+    low_rank,
+    factors,
+    *,
+    use_triton_tiles: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """One sequence tile swept over every vocab tile: ``(target logit, log Z, entropy or None)``."""
     device = hidden_chunk.device
     n_chunk = hidden_chunk.shape[0]
+    vocab_tile = _resolve_vocab_tile(n_chunk, use_triton_tiles)
     max_old = torch.full((n_chunk,), float("-inf"), device=device, dtype=torch.float32)
     sum_exp = torch.zeros((n_chunk,), device=device, dtype=torch.float32)
     sum_exp_z = torch.zeros((n_chunk,), device=device, dtype=torch.float32) if compute_entropy else None
     target_logit = torch.zeros(targets_chunk.shape, device=device, dtype=torch.float32)
 
-    for vocab_start in range(0, weight.shape[0], VOCAB_TILE):
-        vocab_end = min(vocab_start + VOCAB_TILE, weight.shape[0])
+    for vocab_start in range(0, weight.shape[0], vocab_tile):
+        vocab_end = min(vocab_start + vocab_tile, weight.shape[0])
         weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
         raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
-        forward_tile, _ = _tile_functions(raw)
-        max_old, sum_exp, sum_exp_z, target_logit = forward_tile(
-            raw,
-            bias,
-            targets_chunk,
-            vocab_start,
-            max_old,
-            sum_exp,
-            sum_exp_z,
-            target_logit,
-            inv_t,
-            logit_scale,
-            softcap,
-        )
+        if use_triton_tiles:
+            max_old, sum_exp, target_logit = _triton_forward_tile(
+                raw, targets_chunk, vocab_start, max_old, sum_exp, target_logit, inv_t
+            )
+        else:
+            forward_tile, _ = _tile_functions(raw)
+            max_old, sum_exp, sum_exp_z, target_logit = forward_tile(
+                raw,
+                bias,
+                targets_chunk,
+                vocab_start,
+                max_old,
+                sum_exp,
+                sum_exp_z,
+                target_logit,
+                inv_t,
+                logit_scale,
+                softcap,
+            )
 
     log_z = max_old + torch.log(sum_exp)
     return target_logit, log_z, log_z - sum_exp_z / sum_exp if compute_entropy else None
@@ -203,16 +469,23 @@ def _logprobs_forward(
     n_rows = hidden.shape[0]
     inv_t = 1.0 / temperature
     bias = _tile_bias(bias)
+    use_triton_tiles = _can_use_triton_head_tiles(
+        hidden.device.type, targets, bias, logit_scale, softcap, compute_entropy, low_rank
+    )
+    seq_tile = _resolve_seq_tile(use_triton_tiles)
     logprobs = torch.empty(targets.shape, device=hidden.device, dtype=torch.float32)
     log_z = torch.empty((n_rows,), device=hidden.device, dtype=torch.float32)
     entropy = torch.zeros((n_rows,), device=hidden.device, dtype=torch.float32)
 
-    for seq_start in range(0, n_rows, SEQ_TILE):
-        seq_end = min(seq_start + SEQ_TILE, n_rows)
+    for seq_start in range(0, n_rows, seq_tile):
+        seq_end = min(seq_start + seq_tile, n_rows)
+        targets_chunk = (
+            targets[seq_start:seq_end].contiguous() if use_triton_tiles else _rows(targets, seq_start, seq_end)
+        )
         target_logit, log_z_chunk, entropy_chunk = _online_softmax_tile(
             hidden[seq_start:seq_end],
             weight,
-            _rows(targets, seq_start, seq_end),
+            targets_chunk,
             bias,
             inv_t,
             logit_scale,
@@ -220,6 +493,7 @@ def _logprobs_forward(
             compute_entropy,
             low_rank,
             _low_rank_factors(low_rank, seq_start, seq_end),
+            use_triton_tiles=use_triton_tiles,
         )
         log_z[seq_start:seq_end] = log_z_chunk
         logprobs[seq_start:seq_end] = target_logit - (log_z_chunk if targets.dim() == 1 else log_z_chunk.unsqueeze(-1))
@@ -242,9 +516,74 @@ def _logprobs_backward(
     vocab_size = weight.shape[0]
     grad_dtype = gemm_dtype(hidden)
     needs_hidden, needs_weight, needs_bias, needs_low_rank = needs_grad
+    use_fast = fast_head_logprobs_enabled()
+    use_triton_tiles = _can_use_triton_head_tiles(
+        hidden.device.type, targets, bias, logit_scale, softcap, compute_entropy=False, low_rank=low_rank
+    )
+    seq_tile = _resolve_seq_tile(use_triton_tiles)
 
-    grad_hidden = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None
-    grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if needs_weight else None
+    grad_logprobs = grad_logprobs.to(torch.float32)
+
+    # Zero-grad row compaction: under GRPO / DAPO clamping, 30-45% of completion tokens carry exact 0.0 gradient
+    # and contribute identically zero to grad_hidden, grad_weight, and grad_bias.
+    compact_idx: torch.Tensor | None = None
+    hidden_work, targets_work, log_z_work, grad_logprobs_work, n_work = (
+        hidden,
+        targets,
+        log_z,
+        grad_logprobs,
+        n_rows,
+    )
+    if (
+        use_fast
+        and targets.dim() == 1
+        and not low_rank
+        and n_rows >= _COMPACT_MIN_ROWS
+        and not (hidden.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        active_idx = torch.nonzero(grad_logprobs != 0, as_tuple=False).squeeze(1)
+        n_active = active_idx.shape[0]
+        if n_active == 0:
+            grad_hidden = (
+                torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None
+            )
+            grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=weight.dtype) if needs_weight else None
+            grad_bias = (
+                torch.zeros((vocab_size,), device=weight.device, dtype=torch.float32)
+                if bias is not None and needs_bias
+                else None
+            )
+            return grad_hidden, grad_weight, grad_bias, []
+        if n_active < int(n_rows * _COMPACT_MAX_ACTIVE_FRAC):
+            compact_idx = active_idx
+            hidden_work = hidden.index_select(0, active_idx)
+            targets_work = targets.index_select(0, active_idx)
+            log_z_work = log_z.index_select(0, active_idx)
+            grad_logprobs_work = grad_logprobs.index_select(0, active_idx)
+            n_work = n_active
+
+    # When one sequence tile covers every active row, each vocab slice of grad_weight is written once: cuBLAS half
+    # GEMM accumulates in fp32 internally and writes weight.dtype directly, saving a 1.41 GiB fp32 buffer + cast.
+    direct_dw = (
+        use_fast
+        and needs_weight
+        and 0 < n_work <= seq_tile
+        and weight.is_cuda
+        and weight.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == grad_dtype
+        and hidden_work.dtype == grad_dtype
+        and not low_rank
+    )
+
+    grad_hidden_work = (
+        torch.zeros(hidden_work.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None
+    )
+    if not needs_weight:
+        grad_weight = None
+    elif direct_dw:
+        grad_weight = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+    else:
+        grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
     grad_bias = (
         torch.zeros((vocab_size,), device=weight.device, dtype=torch.float32)
         if bias is not None and needs_bias
@@ -257,41 +596,65 @@ def _logprobs_backward(
         )
         for delta, flags in zip(low_rank, needs_low_rank, strict=True)
     ]
-    grad_logprobs = grad_logprobs.to(torch.float32)
 
-    for seq_start in range(0, n_rows, SEQ_TILE):
-        seq_end = min(seq_start + SEQ_TILE, n_rows)
-        hidden_chunk = hidden[seq_start:seq_end]
-        targets_chunk, log_z_chunk, grad_chunk = (
-            _rows(t, seq_start, seq_end) for t in (targets, log_z, grad_logprobs)
-        )
+    for seq_start in range(0, n_work, seq_tile):
+        seq_end = min(seq_start + seq_tile, n_work)
+        hidden_chunk = hidden_work[seq_start:seq_end]
+        vocab_tile = _resolve_vocab_tile(hidden_chunk.shape[0], use_triton_tiles)
+        if use_triton_tiles:
+            targets_chunk = targets_work[seq_start:seq_end].contiguous()
+            log_z_chunk = log_z_work[seq_start:seq_end].contiguous()
+            grad_chunk = grad_logprobs_work[seq_start:seq_end].contiguous()
+        else:
+            targets_chunk, log_z_chunk, grad_chunk = (
+                _rows(t, seq_start, seq_end) for t in (targets_work, log_z_work, grad_logprobs_work)
+            )
         factors = _low_rank_factors(low_rank, seq_start, seq_end)
         # A delta whose input and A are both frozen needs no gradient through its factor.
         grad_factors = [
             torch.zeros_like(factor) if grad_inputs is not None or grad_down is not None else None
             for factor, (grad_inputs, grad_down, _) in zip(factors, grad_low_rank, strict=True)
         ]
-        for vocab_start in range(0, vocab_size, VOCAB_TILE):
-            vocab_end = min(vocab_start + VOCAB_TILE, vocab_size)
+        grad_logits_buf: torch.Tensor | None = None
+        for vocab_start in range(0, vocab_size, vocab_tile):
+            vocab_end = min(vocab_start + vocab_tile, vocab_size)
             weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
             raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
-            _, backward_tile = _tile_functions(raw)
-            grad_logits, grad_bias_tile = backward_tile(
-                raw,
-                bias,
-                targets_chunk,
-                vocab_start,
-                log_z_chunk,
-                grad_chunk,
-                inv_t,
-                logit_scale,
-                softcap,
-                grad_dtype,
-            )
-            if grad_hidden is not None:
-                mm_fp32(grad_logits, weight_chunk, out=grad_hidden[seq_start:seq_end])
+            if use_triton_tiles:
+                grad_logits = _triton_backward_tile(
+                    raw,
+                    targets_chunk,
+                    vocab_start,
+                    log_z_chunk,
+                    grad_chunk,
+                    inv_t,
+                    grad_dtype,
+                    out=grad_logits_buf,
+                )
+                if grad_logits_buf is None:
+                    grad_logits_buf = grad_logits
+                grad_bias_tile = None
+            else:
+                _, backward_tile = _tile_functions(raw)
+                grad_logits, grad_bias_tile = backward_tile(
+                    raw,
+                    bias,
+                    targets_chunk,
+                    vocab_start,
+                    log_z_chunk,
+                    grad_chunk,
+                    inv_t,
+                    logit_scale,
+                    softcap,
+                    grad_dtype,
+                )
+            if grad_hidden_work is not None:
+                mm_fp32(grad_logits, weight_chunk, out=grad_hidden_work[seq_start:seq_end])
             if grad_weight is not None:
-                mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
+                if direct_dw:
+                    torch.mm(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
+                else:
+                    mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
             if grad_bias is not None:
                 grad_bias[vocab_start:vocab_end].add_(grad_bias_tile)
             for delta, factor, grad_factor, (_, _, grad_up) in zip(
@@ -311,6 +674,12 @@ def _logprobs_backward(
                 mm_fp32(grad_factor, delta.down, out=grad_inputs[seq_start:seq_end])
             if grad_down is not None:
                 mm_fp32(grad_factor.t(), inputs_chunk, out=grad_down)
+
+    if grad_hidden_work is not None and compact_idx is not None:
+        grad_hidden = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32)
+        grad_hidden.index_copy_(0, compact_idx, grad_hidden_work)
+    else:
+        grad_hidden = grad_hidden_work
 
     return grad_hidden, grad_weight, grad_bias, grad_low_rank
 

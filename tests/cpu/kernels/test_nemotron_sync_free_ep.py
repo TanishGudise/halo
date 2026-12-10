@@ -253,12 +253,12 @@ def test_sync_free_ep_defaults_and_rank_uniform_registration(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     assert nemotron_sync_free_ep_enabled() is True
     assert nemotron_sync_free_ep_max_tokens() == 8192
-    assert nemotron_sync_free_ep_cap_factor() == 2.0
+    assert nemotron_sync_free_ep_cap_factor() == 1.5
 
     settings = rank_uniform_settings()
     assert settings[NEMOTRON_SYNC_FREE_EP_ENV] is True
     assert settings[NEMOTRON_SYNC_FREE_EP_MAX_TOKENS_ENV] == 8192
-    assert settings[NEMOTRON_SYNC_FREE_EP_CAP_FACTOR_ENV] == 2.0
+    assert settings[NEMOTRON_SYNC_FREE_EP_CAP_FACTOR_ENV] == 1.5
 
 
 def test_sync_free_ep_hbm_guard_and_sac_budget():

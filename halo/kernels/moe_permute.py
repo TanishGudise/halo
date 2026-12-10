@@ -54,17 +54,19 @@ def _gather_permute_kernel(
     tokens_stride_units,
     BLOCK_H: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
+    SKIP_SENTINEL_ZEROS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
     token = tl.load(token_idx_ptr + row).to(tl.int64)
-    # Uniform CTA-wide branch: sentinel -1 tail rows from sync_free_ep fixed-capacity sort emit zeros with zero loads.
+    # Uniform CTA-wide branch: sentinel -1 tail rows from sync_free_ep fixed-capacity sort skip loads (and skip
+    # dead-tail zero writes when grouped_mm offs strictly bounds downstream reads to [0, offs[-1])).
     if token >= 0:
         row_base = (token * tokens_stride_units) * STRIDE_SCALE
         vals = tl.load(tokens_ptr + row_base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
         tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask, eviction_policy="evict_first")
-    else:
+    elif not SKIP_SENTINEL_ZEROS:
         zeros = tl.zeros((BLOCK_H,), dtype=out_ptr.dtype.element_ty)
         tl.store(out_ptr + row * hidden + cols, zeros, mask=col_mask, eviction_policy="evict_first")
 
@@ -83,6 +85,7 @@ def _weighted_unpermute_bwd_kernel(
     weight_grad,
     BLOCK_H: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
+    SKIP_SENTINEL_ZEROS: tl.constexpr = False,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
@@ -107,11 +110,12 @@ def _weighted_unpermute_bwd_kernel(
         if weight_grad:
             tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
     else:
-        zeros = tl.zeros((BLOCK_H,), dtype=grad_expert_ptr.dtype.element_ty)
-        for start in range(0, hidden, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            mask = cols < hidden
-            tl.store(grad_expert_ptr + row * hidden + cols, zeros, mask=mask, eviction_policy="evict_first")
+        if not SKIP_SENTINEL_ZEROS:
+            zeros = tl.zeros((BLOCK_H,), dtype=grad_expert_ptr.dtype.element_ty)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                mask = cols < hidden
+                tl.store(grad_expert_ptr + row * hidden + cols, zeros, mask=mask, eviction_policy="evict_first")
         if weight_grad:
             tl.store(grad_weight_ptr + row, 0.0)
 
@@ -182,7 +186,9 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     return out
 
 
-def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
+def _gather_permute(
+    tokens: torch.Tensor, sorted_token_idx: torch.Tensor, *, skip_sentinel_zeros: bool = False
+) -> torch.Tensor:
     """``tokens[sorted_token_idx]`` with L2 persistence on ``tokens`` and streaming writes on ``out``."""
     n_sorted, hidden = sorted_token_idx.shape[0], tokens.shape[-1]
     out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
@@ -202,6 +208,7 @@ def _gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> tor
         stride_units,
         BLOCK_H=block_h,
         STRIDE_SCALE=stride_scale,
+        SKIP_SENTINEL_ZEROS=skip_sentinel_zeros,
         num_warps=num_warps,
     )
     return out
@@ -226,10 +233,16 @@ class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
-    def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        skip_sentinel_zeros: bool = False,
+    ):
         ctx.save_for_backward(inv_map)
         if tokens.is_cuda:
-            return _gather_permute(tokens, sorted_token_idx)
+            return _gather_permute(tokens, sorted_token_idx, skip_sentinel_zeros=skip_sentinel_zeros)
         valid = sorted_token_idx >= 0
         if valid.all():
             return tokens.index_select(0, sorted_token_idx)
@@ -239,7 +252,7 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        return gather_reduce_rows(grad_sorted, inv_map), None, None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
@@ -248,10 +261,11 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, skip_sentinel_zeros: bool = False):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
+        ctx.skip_sentinel_zeros = bool(skip_sentinel_zeros)
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
         return gather_reduce_rows(expert_out, inv_map, weights)
 
@@ -266,12 +280,12 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 gathered = gathered * valid.unsqueeze(-1).to(gathered.dtype)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None
+                return grad_expert, None, None, None, None
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
             if not valid.all():
                 grad_weights = grad_weights * valid.to(accumulate)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
+            return grad_expert, grad_weights.to(weights.dtype), None, None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
@@ -295,9 +309,10 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 int(ctx.weight_grad),
                 BLOCK_H=block_h,
                 STRIDE_SCALE=stride_scale,
+                SKIP_SENTINEL_ZEROS=ctx.skip_sentinel_zeros,
                 num_warps=num_warps,
             )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None, None
 
 
 class MoEExpertBiasGather(torch.autograd.Function):
@@ -328,9 +343,10 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
     weights = torch.zeros((n_sorted,), device=device, dtype=torch.float32, requires_grad=True)
-    permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
-    unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
-    torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    for skip_zeros in (False, True):
+        permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, skip_zeros)
+        unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, skip_zeros)
+        torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
     _warm_index_select(hidden, device, dtype)
 
 

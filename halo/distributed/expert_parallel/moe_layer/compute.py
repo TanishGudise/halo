@@ -51,6 +51,8 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # Transient int32 ``offs`` exposed during ``_grouped_expert_ffn`` so activation kernels can skip dead tail rows.
+    _active_grouped_offs: torch.Tensor | None = None
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -252,6 +254,14 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        if max_slots is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                True,
+            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
@@ -264,7 +274,12 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
-        return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+        prev_offs = self._active_grouped_offs
+        self._active_grouped_offs = offs
+        try:
+            return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+        finally:
+            self._active_grouped_offs = prev_offs
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -298,7 +313,10 @@ class EPExpertComputeMixin:
             )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        if max_slots is not None:
+            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, True)
+        else:
+            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
