@@ -102,6 +102,48 @@ def fusable(shards: list[torch.Tensor]) -> bool:
     )
 
 
+_RING_SLOTS = 16
+_INDEX_RING: dict[
+    tuple[torch.device, int], tuple[list[torch.Tensor], list[torch.Tensor], list[torch.cuda.Event | None], int]
+] = {}
+
+
+def _stage_index(index: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Copy contiguous ``(_INDEX_ROWS, cols)`` ``index`` through a reusable 1D-flat pinned host+device ring buffer.
+
+    Returns a strictly C-contiguous ``(_INDEX_ROWS, cols)`` view on ``device`` (zero per-step ``cudaHostAlloc``)
+    with per-slot CUDA event guards so slot reuse never races an in-flight H2D copy.
+    """
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return index
+    rows, cols = index.shape
+    cap = max(64, 1 << (max(cols, 1) - 1).bit_length())
+    key = (device, cap)
+    entry = _INDEX_RING.get(key)
+    if entry is None:
+        flat_cap = rows * cap
+        hosts = [torch.empty(flat_cap, dtype=torch.int64, pin_memory=True) for _ in range(_RING_SLOTS)]
+        devs = [torch.empty(flat_cap, dtype=torch.int64, device=device) for _ in range(_RING_SLOTS)]
+        events: list[torch.cuda.Event | None] = [None] * _RING_SLOTS
+        slot = 0
+    else:
+        hosts, devs, events, slot = entry
+    ev = events[slot]
+    if ev is not None and not ev.query():
+        ev.synchronize()
+    n = rows * cols
+    h = hosts[slot][:n].view(rows, cols)
+    d = devs[slot][:n].view(rows, cols)
+    h.copy_(index)
+    d.copy_(h, non_blocking=True)
+    if ev is None:
+        ev = torch.cuda.Event()
+        events[slot] = ev
+    ev.record(torch.cuda.current_stream(device))
+    _INDEX_RING[key] = (hosts, devs, events, (slot + 1) % _RING_SLOTS)
+    return d
+
+
 def sum_of_squares(shards: list[torch.Tensor]) -> torch.Tensor | None:
     """The fp32 sum of every element squared over ``shards``, 0-dim on their device; ``None`` where the kernel cannot
     take them (:func:`fusable`, or a shard not element-aligned to its launch's first), for the caller's fallback."""
@@ -128,9 +170,7 @@ def sum_of_squares(shards: list[torch.Tensor]) -> torch.Tensor | None:
     partials = torch.empty(total_programs, dtype=torch.float32, device=device)
     written = 0
     for chunk, index, programs in launches:
-        # A pageable copy would synchronize the stream.
-        if device.type == "cuda":
-            index = index.pin_memory().to(device, non_blocking=True)
+        index = _stage_index(index, device)
         _sum_squares_kernel[(programs,)](
             chunk[0],
             index,

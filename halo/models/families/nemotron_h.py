@@ -24,6 +24,11 @@ from halo.distributed.replicated_ddp import (
     NEMOTRON_REPLICATED_DDP_EXTRA_STATIC_GIB,
     model_uses_replicated_non_expert_ddp,
 )
+from halo.kernels.fused_residual_rms_norm import (
+    fused_residual_rms_norm,
+    fused_residual_rms_norm_enabled,
+    fused_rms_norm,
+)
 from halo.kernels.nemotron_fused_ops import (
     fused_nemotron_rms_norm_gated,
     fused_relu2,
@@ -373,8 +378,218 @@ def _patch_nemotron_rms_norm_gated() -> None:
     norm_cls.forward = forward
 
 
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _patch_nemotron_rms_norm() -> None:
+    """Use fused Triton ``NemotronHRMSNorm`` on CUDA (exact fp32 weight-multiply math, zero atomics)."""
+    norm_cls = nemotron_modeling.NemotronHRMSNorm
+    if getattr(norm_cls.forward, "_halo_fused_rms_norm", False):
+        return
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and fused_residual_rms_norm_enabled():
+            return fused_rms_norm(hidden_states, self.weight, self.variance_epsilon, fp32_weight_mul=True)
+        return original_forward(self, hidden_states)
+
+    forward._halo_fused_rms_norm = True
+    norm_cls.forward = forward
+
+
+def _run_nemotron_block_mixer(
+    mixer_block: nn.Module,
+    normed: torch.Tensor,
+    causal_mask_mapping: dict,
+    position_ids: torch.Tensor,
+    layer_kwargs: dict,
+) -> torch.Tensor:
+    if mixer_block.block_type == "linear_attention":
+        return mixer_block.mixer(
+            normed,
+            cache=None,
+            attention_mask=causal_mask_mapping.get("linear_attention"),
+            **layer_kwargs,
+        )
+    if mixer_block.block_type == "full_attention":
+        out, _ = mixer_block.mixer(
+            hidden_states=normed,
+            cache=None,
+            attention_mask=causal_mask_mapping.get("full_attention"),
+            position_ids=position_ids,
+            use_cache=False,
+            **layer_kwargs,
+        )
+        return out
+    return mixer_block.mixer(normed)
+
+
+def _can_fuse_nemotron_block(block: nn.Module) -> bool:
+    return (
+        not getattr(block, "gradient_checkpointing", False)
+        and "forward" not in block.__dict__
+        and not _has_module_hooks(block)
+        and hasattr(block, "norm")
+        and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
+        and "forward" not in block.norm.__dict__
+        and not _has_module_hooks(block.norm)
+        and getattr(block, "block_type", None) in ("linear_attention", "full_attention", "moe", "mlp")
+    )
+
+
+def _try_nemotron_fused_boundary_forward(model: nn.Module, args: tuple, kwargs: dict):
+    """Run ``NemotronHModel`` with fused ``residual + delta -> NemotronHRMSNorm`` across consecutive uncheckpointed
+    layers and final ``norm_f`` (52 fused boundaries on Lightning). Returns ``None`` to fall back whenever caching,
+    hooks, extra outputs, or checkpointing prevent boundary fusion."""
+    if not fused_residual_rms_norm_enabled() or _has_module_hooks(model) or not len(model.layers):
+        return None
+    if len(args) > 6:
+        return None
+    arg_names = ("input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask")
+    bound = dict(zip(arg_names, args, strict=False))
+    for k in arg_names:
+        if k in kwargs:
+            if k in bound:
+                return None
+            bound[k] = kwargs[k]
+    if kwargs.get("past_key_values") is not None:
+        return None
+    if (
+        kwargs.get("output_hidden_states")
+        or kwargs.get("output_attentions")
+        or kwargs.get("output_router_logits")
+        or kwargs.get("return_dict") is False
+    ):
+        return None
+    cache = bound.get("cache")
+    use_cache = bound.get("use_cache")
+    effective_use_cache = use_cache if use_cache is not None else getattr(model.config, "use_cache", False)
+    if cache is not None or effective_use_cache:
+        return None
+
+    input_ids = bound.get("input_ids")
+    inputs_embeds = bound.get("inputs_embeds")
+    if (input_ids is None) == (inputs_embeds is None):
+        return None
+    ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+    if not ref_tensor.is_cuda:
+        return None
+    norm_f = getattr(model, "norm_f", None)
+    if norm_f is not None and hasattr(norm_f, "weight") and not norm_f.weight.is_cuda:
+        return None
+
+    fusable = [_can_fuse_nemotron_block(layer) for layer in model.layers]
+    norm_f_fusable = isinstance(
+        getattr(model, "norm_f", None), nemotron_modeling.NemotronHRMSNorm
+    ) and not _has_module_hooks(model.norm_f)
+    has_any_boundary = any(fusable[i] and fusable[i + 1] for i in range(len(fusable) - 1)) or (
+        fusable[-1] and norm_f_fusable
+    )
+    if not has_any_boundary:
+        return None
+
+    if inputs_embeds is None:
+        inputs_embeds = model.embeddings(input_ids)
+    hidden_states = inputs_embeds
+    position_ids = bound.get("position_ids")
+    if position_ids is None:
+        position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
+
+    attention_mask = bound.get("attention_mask")
+    if not isinstance(causal_mask_mapping := attention_mask, dict):
+        mask_kwargs = {
+            "config": model.config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": None,
+            "position_ids": position_ids,
+        }
+        causal_mask_mapping = {
+            "full_attention": nemotron_modeling.create_causal_mask(**mask_kwargs),
+            "linear_attention": nemotron_modeling.create_recurrent_attention_mask(**mask_kwargs),
+        }
+
+    consumed = set(arg_names) | {
+        "past_key_values",
+        "output_hidden_states",
+        "output_attentions",
+        "output_router_logits",
+        "return_dict",
+    }
+    layer_kwargs = {k: v for k, v in kwargs.items() if k not in consumed}
+
+    pending_residual: torch.Tensor | None = None
+    pending_delta: torch.Tensor | None = None
+    for idx, mixer_block in enumerate(model.layers):
+        can_fuse = fusable[idx]
+        if (
+            pending_residual is not None
+            and pending_delta is not None
+            and can_fuse
+            and pending_residual.dtype == pending_delta.dtype == mixer_block.norm.weight.dtype
+        ):
+            normed, residual = fused_residual_rms_norm(
+                pending_residual,
+                pending_delta,
+                mixer_block.norm.weight,
+                mixer_block.norm.variance_epsilon,
+                fp32_weight_mul=True,
+            )
+            pending_delta = _run_nemotron_block_mixer(
+                mixer_block, normed, causal_mask_mapping, position_ids, layer_kwargs
+            )
+            pending_residual = residual
+            continue
+
+        if pending_residual is not None and pending_delta is not None:
+            hidden_states = pending_residual + pending_delta
+            pending_residual = None
+            pending_delta = None
+
+        if can_fuse:
+            pending_residual = hidden_states
+            normed = mixer_block.norm(hidden_states.to(dtype=mixer_block.norm.weight.dtype))
+            pending_delta = _run_nemotron_block_mixer(
+                mixer_block, normed, causal_mask_mapping, position_ids, layer_kwargs
+            )
+        else:
+            hidden_states = mixer_block(
+                hidden_states,
+                attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                position_ids=position_ids,
+                cache=None,
+                use_cache=False,
+                **layer_kwargs,
+            )
+
+    if (
+        pending_residual is not None
+        and pending_delta is not None
+        and norm_f_fusable
+        and pending_residual.dtype == pending_delta.dtype == model.norm_f.weight.dtype
+    ):
+        hidden_states, _ = fused_residual_rms_norm(
+            pending_residual,
+            pending_delta,
+            model.norm_f.weight,
+            model.norm_f.variance_epsilon,
+            fp32_weight_mul=True,
+        )
+    else:
+        if pending_residual is not None and pending_delta is not None:
+            hidden_states = pending_residual + pending_delta
+        hidden_states = model.norm_f(hidden_states)
+
+    return nemotron_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+
+
 def _patch_nemotron_adaptive_gc() -> None:
-    """Install the deterministic rank-uniform 3-tier GC/SAC planner on ``NemotronHModel.forward`` (CUDA only)."""
+    """Install the deterministic rank-uniform 3-tier GC/SAC planner and fused residual-RMSNorm boundaries on
+    ``NemotronHModel.forward`` (CUDA only)."""
     model_cls = nemotron_modeling.NemotronHModel
     if getattr(model_cls.forward, "_halo_adaptive_gc", False):
         return
@@ -397,6 +612,9 @@ def _patch_nemotron_adaptive_gc() -> None:
             or not gc_active
             or not nemotron_adaptive_gc_enabled()
         ):
+            fused = _try_nemotron_fused_boundary_forward(self, args, kwargs)
+            if fused is not None:
+                return fused
             return original_forward(self, *args, **kwargs)
 
         raw_tokens = int(ref_tensor.shape[0] * ref_tensor.shape[1])
@@ -448,6 +666,9 @@ def _patch_nemotron_adaptive_gc() -> None:
                 elif idx in sac and was_gc:
                     saved_flags.append((layer, was_gc, was_fn))
                     layer._gradient_checkpointing_func = nemotron_sac_checkpoint
+            fused = _try_nemotron_fused_boundary_forward(self, args, kwargs)
+            if fused is not None:
+                return fused
             return original_forward(self, *args, **kwargs)
         finally:
             for layer, was_gc, was_fn in saved_flags:
@@ -494,6 +715,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_nemotron_mlp()
+    _patch_nemotron_rms_norm()
     _patch_nemotron_rms_norm_gated()
     _patch_nemotron_adaptive_gc()
     _patch_radio_layer_scale()
