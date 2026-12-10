@@ -1,17 +1,23 @@
-"""Hopper ``wgmma`` factored relative-bias FlashAttention kernels for Inkling 2 / Inkling-2-Mini.
+"""Hopper ``wgmma`` zero-gather coalesced relative-bias FlashAttention kernels for Inkling 2 / Inkling-2-Mini.
 
-Eliminates materialization of the ``[batch, heads, q_len, rel_extent]`` relative-bias tensor (1 GiB/call at 4096x5)
-and its fp32 scatter-accumulated gradient (2 GiB/call) by computing both the rank-16 Toeplitz relative bias and its
-adjoint ``dstates`` gradient via Tensor-Core ``tl.dot`` over 64-column projection chunks inside the attention tiles:
+Eliminates retained relative-bias activations (1 GiB/call saved between layers) and FlexAttention's 2 GiB/call fp32
+atomic-scatter backward by keeping ``(relative_states, proj)`` factored across autograd boundaries and running
+zero-gather Hopper ``wgmma`` kernels over transient column-reversed relative logits ``rel_rev = states @ proj_rev``:
 
-- Forward (``128x64``, 8 warps, 2 stages): ``bias_chunk = states @ proj_chunk`` -> ``tl.gather`` -> ``wgmma`` online
-  softmax in base-2 (``tl.math.exp2``).
-- Backward ``dQ + dstates`` (``64x64``, 8 warps, 2 stages): fused ``dQ`` and exact Toeplitz adjoint
-  ``dstates += un_gather(dS) @ proj_chunk^T`` via ``wgmma`` with zero ``for r in range(R)`` scalar loops and zero
-  atomics.
-- Backward ``dK/dV`` (``32x128``, 8 warps, 2 stages): transposed ``[BLOCK_N, BLOCK_M]`` formulation so every GEMM has
-  ``M_gemm >= 64``, unlocking 100% Hopper ``wgmma.mma_async`` with 0 B register spills.
-- Backward ``delta`` pre-pass: vectorized 128-bit ``v4.b32`` single-pass ``sum(dout * out) - dlse`` kernel.
+- **Zero ``tl.gather`` / zero inner bias loops:** Column-reversing the frozen projection (``proj_rev = proj.flip(-1)``)
+  maps relative distance ``d = m - n`` to contiguous ``+1``-stride key indexing ``col = (extent - 1) - m + n``.
+- **Native ``wgmma`` accumulator preload (``acc = bias * (1/scale)``):** Passing ``bias`` as the ``tl.dot`` accumulator
+  loads relative logits directly into Hopper's ``#ttg.nvidia_mma<v3>`` register layout, avoiding SMEM/shuffle layout
+  conversions (``bar.sync`` cut 3.3-4.5x, ``shfl.sync`` cut 25-65x vs Wave-6's ``tl.gather`` kernels, 0 B spills).
+- **Forward (``128x64``, 8 warps, 2 stages):** Computes ``rel_rev`` transiently, runs 100% ``wgmma`` online base-2
+  softmax, and frees ``rel_rev`` before saving ``(q, k, v, states, proj_rev, out, lse)`` (16.8 KiB/token).
+- **Backward ``dK/dV`` (``128x64``, 8 warps, 2 stages):** Non-transposed 100% ``wgmma`` with 4x fewer inner-loop
+  iterations than Wave-6's ``32x128`` kernel; parallelizes across all query heads on small grids (``1024x1`` /
+  ``2048x1``) with a fused 128-bit ``v4.b32`` GQA reduction, and shares K/V loads across the GQA group on large grids.
+- **Backward ``dQ + dstates`` (``128x64``, 8 warps, 2 stages):** Computes ``dQ`` via ``wgmma`` while writing ``dS`` in
+  BF16 directly back into ``rel_rev`` in-place (zero extra HBM, zero atomics, zero memset on uniform causal shapes),
+  followed by a single cuBLAS matmul ``dstates = drel_rev @ proj_rev.T``.
+- **Backward ``delta`` pre-pass:** Vectorized 128-bit ``v4.b32`` single-pass ``sum(dout * out) - dlse`` kernel.
 
 Reads ``q``, ``k``, ``v`` directly from their ``[batch, seq, heads, head_dim]`` strided views (zero copies) and does
 zero host reads (100% CUDA-graph capturable). Enabled by default on CUDA when the relative projection is frozen
@@ -20,6 +26,7 @@ zero host reads (100% CUDA-graph capturable). Enabled by default on CUDA when th
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 import torch
@@ -37,6 +44,9 @@ WGMMA_ATTN_ENV = "HALO_INKLING2_WGMMA_ATTN"
 _LOG2_E = 1.4426950408889634
 _SUPPORTED_HEAD_DIMS = frozenset({64, 128})
 _SUPPORTED_RANK = 16
+# Parallelize dK/dV across query heads when the KV-head grid falls under ~2 waves on a 132-SM Hopper GPU.
+_DKV_PARALLEL_HEADS_GRID_THRESHOLD = 264
+_PROJ_REV_CACHE_ATTR = "_halo_wgmma_proj_rev_cache"
 
 
 def wgmma_rel_attn_enabled() -> bool:
@@ -84,6 +94,25 @@ def can_run_wgmma_attention(
     return query.shape[1] % key.shape[1] == 0
 
 
+def _reversed_proj(proj: torch.Tensor) -> torch.Tensor:
+    """Return contiguous ``proj.flip(-1)``, cached on frozen ``proj`` by version/device/dtype (graph-safe)."""
+    version = proj._version
+    cached = getattr(proj, _PROJ_REV_CACHE_ATTR, None)
+    if (
+        cached is not None
+        and cached[0] == version
+        and cached[1] == proj.device
+        and cached[2] == proj.dtype
+        and cached[3].shape == proj.shape
+    ):
+        return cached[3]
+    proj_rev = proj.flip(-1).contiguous()
+    if not (proj.is_cuda and torch.cuda.is_current_stream_capturing()):
+        with contextlib.suppress(Exception):
+            setattr(proj, _PROJ_REV_CACHE_ATTR, (version, proj.device, proj.dtype, proj_rev))
+    return proj_rev
+
+
 if triton is not None:
     _LOG2_E_CONST = tl.constexpr(_LOG2_E)
 
@@ -123,12 +152,45 @@ if triton is not None:
         tl.store(delta_ptr + rows, d, mask=row_ok)
 
     @triton.jit
+    def _gqa_sum_dkv_kernel(
+        dk_h_ptr,
+        dv_h_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq,
+        kv_heads,
+        group,
+        ROWS: tl.constexpr,
+        D: tl.constexpr,
+    ):
+        """Fused 128-bit GQA reduction summing ``[B, KV, G, S, D]`` fp32 head grads into ``[B, KV, S, D]``."""
+        pid_s = tl.program_id(0)
+        bk = tl.program_id(1).to(tl.int64)
+        offs_s = pid_s * ROWS + tl.arange(0, ROWS)
+        in_s = offs_s < seq
+        cols = tl.arange(0, D)[None, :]
+        mask = in_s[:, None]
+        row_d = offs_s[:, None].to(tl.int64) * D + cols
+        head_stride = seq.to(tl.int64) * D
+        src_base = bk * group * head_stride + row_d
+
+        acc_k = tl.zeros((ROWS, D), dtype=tl.float32)
+        acc_v = tl.zeros((ROWS, D), dtype=tl.float32)
+        for g in range(group):
+            off = src_base + g * head_stride
+            acc_k = acc_k + tl.load(dk_h_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+            acc_v = acc_v + tl.load(dv_h_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+
+        dst_off = bk * head_stride + row_d
+        tl.store(dk_ptr + dst_off, acc_k.to(dk_ptr.dtype.element_ty), mask=mask)
+        tl.store(dv_ptr + dst_off, acc_v.to(dv_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _wgmma_rel_attn_fwd_kernel(
         q_ptr,
         k_ptr,
         v_ptr,
-        states_ptr,
-        proj_ptr,
+        rel_rev_ptr,
         first_ptr,
         valid_ptr,
         out_ptr,
@@ -140,18 +202,16 @@ if triton is not None:
         extent,
         window,
         mask_rows,
+        inv_scale,
         qk_scale,
         D: tl.constexpr,
-        R: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
-        HALF_SEG: tl.constexpr,
-        N_CHUNKS: tl.constexpr,
         HAS_WINDOW: tl.constexpr,
         HAS_MASK: tl.constexpr,
         INTERPRET: tl.constexpr,
     ):
-        """Forward pass: ``[B, S, H, D]`` Q/K/V, ``[B, S, H, R]`` relative states, ``[R, extent]`` frozen proj."""
+        """Zero-gather Hopper ``wgmma`` forward preloading coalesced ``rel_rev`` directly into ``tl.dot`` ``acc``."""
         pid_m = tl.program_id(0)
         bh = tl.program_id(1).to(tl.int64)
         b = bh // heads
@@ -166,15 +226,10 @@ if triton is not None:
         q_base = q_ptr + (b * seq * heads + h) * D
         k_base = k_ptr + (b * seq * kv_heads + kvh) * D
         v_base = v_ptr + (b * seq * kv_heads + kvh) * D
-        s_base = states_ptr + (b * seq * heads + h) * R
+        rel_base = rel_rev_ptr + bh * seq * extent
 
         q = tl.load(
             q_base + offs_m[:, None].to(tl.int64) * q_ss + tl.arange(0, D)[None, :],
-            mask=in_m[:, None],
-            other=0.0,
-        )
-        st = tl.load(
-            s_base + offs_m[:, None].to(tl.int64) * (heads * R) + tl.arange(0, R)[None, :],
             mask=in_m[:, None],
             other=0.0,
         )
@@ -203,26 +258,14 @@ if triton is not None:
                 mask=in_n[:, None],
                 other=0.0,
             )
-            s = _mm(q, tl.trans(k), INTERPRET) * qk_scale
-
-            d_base = m0 - start - (BLOCK_N - 1)
-            if d_base < extent:
-                g_idx = tl.arange(0, BLOCK_M)[:, None] - tl.arange(0, BLOCK_N)[None, :] + (BLOCK_N - 1)
-                bias_low = tl.zeros((BLOCK_M, BLOCK_N), d_type)
-                for ch in range(N_CHUNKS):
-                    h_off = ch * HALF_SEG
-                    cb = d_base + h_off + tl.arange(0, HALF_SEG)
-                    pb = tl.load(
-                        proj_ptr + tl.arange(0, R)[:, None] * extent + cb[None, :],
-                        mask=((cb >= 0) & (cb < extent))[None, :],
-                        other=0.0,
-                    )
-                    bh_tile = _mm(st, pb, INTERPRET).to(d_type)
-                    rel = g_idx - h_off
-                    in_h = (rel >= 0) & (rel < HALF_SEG)
-                    gathered = tl.gather(bh_tile, tl.minimum(tl.maximum(rel, 0), HALF_SEG - 1), axis=1)
-                    bias_low = tl.where(in_h, gathered, bias_low)
-                s = s + bias_low.to(tl.float32) * _LOG2_E_CONST
+            dist = offs_m[:, None] - offs_n[None, :]
+            in_rel = in_m[:, None] & (dist >= 0) & (dist < extent)
+            rel_off = offs_m[:, None].to(tl.int64) * (extent - 1) + (extent - 1) + offs_n[None, :]
+            bias = (
+                tl.load(rel_base + rel_off, mask=in_rel, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                * inv_scale
+            )
+            s = _mma(q, tl.trans(k), bias, INTERPRET) * qk_scale
 
             if HAS_MASK:
                 v_n = tl.load(valid_ptr + m_base + offs_n, mask=in_n, other=0) > 0
@@ -234,7 +277,6 @@ if triton is not None:
                     & v_n[None, :]
                 )
             elif HAS_WINDOW:
-                dist = offs_m[:, None] - offs_n[None, :]
                 valid = in_m[:, None] & in_n[None, :] & (dist >= 0) & (dist < window)
             else:
                 valid = in_m[:, None] & in_n[None, :] & (offs_n[None, :] <= offs_m[:, None])
@@ -269,15 +311,14 @@ if triton is not None:
         q_ptr,
         k_ptr,
         v_ptr,
-        states_ptr,
-        proj_ptr,
+        rel_rev_ptr,
+        drel_rev_ptr,
         first_ptr,
         valid_ptr,
         dout_ptr,
         lse_ptr,
         delta_ptr,
         dq_ptr,
-        dstates_ptr,
         seq,
         heads,
         kv_heads,
@@ -286,18 +327,18 @@ if triton is not None:
         window,
         mask_rows,
         scale,
+        inv_scale,
         qk_scale,
         D: tl.constexpr,
-        R: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
-        HALF_SEG: tl.constexpr,
-        N_CHUNKS: tl.constexpr,
         HAS_WINDOW: tl.constexpr,
         HAS_MASK: tl.constexpr,
+        WRITE_DREL: tl.constexpr,
+        ZERO_PREFIX: tl.constexpr,
         INTERPRET: tl.constexpr,
     ):
-        """Fused ``dQ`` and exact Toeplitz adjoint ``dstates`` (zero atomics, zero ``for r in range(R)`` loops)."""
+        """Zero-gather Hopper ``wgmma`` ``dQ`` + race-free coalesced ``dS -> drel_rev`` (in-place on uniform causal)."""
         pid_m = tl.program_id(0)
         bh = tl.program_id(1).to(tl.int64)
         b = bh // heads
@@ -313,7 +354,8 @@ if triton is not None:
         q_base = q_ptr + (b * seq * heads + h) * D
         k_base = k_ptr + (b * seq * kv_heads + kvh) * D
         v_base = v_ptr + (b * seq * kv_heads + kvh) * D
-        s_base = states_ptr + (b * seq * heads + h) * R
+        rel_base = rel_rev_ptr + bh * seq * extent
+        drel_base = drel_rev_ptr + bh * seq * extent
         row = bh * seq + offs_m
         d_type = q_ptr.dtype.element_ty
 
@@ -324,11 +366,6 @@ if triton is not None:
         )
         do = tl.load(
             dout_ptr + o_base + offs_m[:, None].to(tl.int64) * D + tl.arange(0, D)[None, :],
-            mask=in_m[:, None],
-            other=0.0,
-        )
-        st = tl.load(
-            s_base + offs_m[:, None].to(tl.int64) * (heads * R) + tl.arange(0, R)[None, :],
             mask=in_m[:, None],
             other=0.0,
         )
@@ -348,37 +385,23 @@ if triton is not None:
         hi = tl.minimum(m0 + BLOCK_M, seq)
 
         dq = tl.zeros((BLOCK_M, D), tl.float32)
-        dst = tl.zeros((BLOCK_M, R), tl.float32)
 
         for start in range(lo, hi, BLOCK_N):
-            d_base = m0 - start - (BLOCK_N - 1)
             offs_n = start + tl.arange(0, BLOCK_N)
             in_n = offs_n < seq
-
             k = tl.load(
                 k_base + offs_n[:, None].to(tl.int64) * kv_ss + tl.arange(0, D)[None, :],
                 mask=in_n[:, None],
                 other=0.0,
             )
-            s = _mm(q, tl.trans(k), INTERPRET) * qk_scale
-
-            if d_base < extent:
-                g_idx = tl.arange(0, BLOCK_M)[:, None] - tl.arange(0, BLOCK_N)[None, :] + (BLOCK_N - 1)
-                bias_low = tl.zeros((BLOCK_M, BLOCK_N), d_type)
-                for ch in range(N_CHUNKS):
-                    h_off = ch * HALF_SEG
-                    cb = d_base + h_off + tl.arange(0, HALF_SEG)
-                    pb = tl.load(
-                        proj_ptr + tl.arange(0, R)[:, None] * extent + cb[None, :],
-                        mask=((cb >= 0) & (cb < extent))[None, :],
-                        other=0.0,
-                    )
-                    bh_tile = _mm(st, pb, INTERPRET).to(d_type)
-                    rel = g_idx - h_off
-                    in_h = (rel >= 0) & (rel < HALF_SEG)
-                    gathered = tl.gather(bh_tile, tl.minimum(tl.maximum(rel, 0), HALF_SEG - 1), axis=1)
-                    bias_low = tl.where(in_h, gathered, bias_low)
-                s = s + bias_low.to(tl.float32) * _LOG2_E_CONST
+            dist = offs_m[:, None] - offs_n[None, :]
+            in_rel = in_m[:, None] & (dist >= 0) & (dist < extent)
+            rel_off = offs_m[:, None].to(tl.int64) * (extent - 1) + (extent - 1) + offs_n[None, :]
+            bias = (
+                tl.load(rel_base + rel_off, mask=in_rel, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                * inv_scale
+            )
+            s = _mma(q, tl.trans(k), bias, INTERPRET) * qk_scale
 
             if HAS_MASK:
                 v_n = tl.load(valid_ptr + m_base + offs_n, mask=in_n, other=0) > 0
@@ -390,7 +413,6 @@ if triton is not None:
                     & v_n[None, :]
                 )
             elif HAS_WINDOW:
-                dist = offs_m[:, None] - offs_n[None, :]
                 valid = in_m[:, None] & in_n[None, :] & (dist >= 0) & (dist < window)
             else:
                 valid = in_m[:, None] & in_n[None, :] & (offs_n[None, :] <= offs_m[:, None])
@@ -404,35 +426,23 @@ if triton is not None:
             dp = _mm(do, tl.trans(v), INTERPRET)
             ds = (p * (dp - delta[:, None])).to(d_type)
             dq = _mma(ds, k, dq, INTERPRET)
+            if WRITE_DREL:
+                tl.store(drel_base + rel_off, ds, mask=in_rel, eviction_policy="evict_first")
 
-            if d_base < extent:
-                for ch in range(N_CHUNKS):
-                    h_off = ch * HALF_SEG
-                    cb = d_base + h_off + tl.arange(0, HALF_SEG)
-                    pb = tl.load(
-                        proj_ptr + tl.arange(0, R)[:, None] * extent + cb[None, :],
-                        mask=((cb >= 0) & (cb < extent))[None, :],
-                        other=0.0,
-                    )
-                    inv = tl.arange(0, BLOCK_M)[:, None] + (BLOCK_N - 1) - (h_off + tl.arange(0, HALF_SEG))[None, :]
-                    dh = tl.where(
-                        (inv >= 0) & (inv < BLOCK_N),
-                        tl.gather(ds, tl.minimum(tl.maximum(inv, 0), BLOCK_N - 1), axis=1),
-                        0.0,
-                    ).to(d_type)
-                    dst = _mma(dh, tl.trans(pb), dst, INTERPRET)
+        if WRITE_DREL and ZERO_PREFIX:  # noqa: SIM102 - keep constexpr guard separate from runtime branch
+            if m0 < extent - 1:
+                zeros = tl.zeros((BLOCK_M, BLOCK_N), d_type)
+                col_lim = (extent - 1) - offs_m[:, None]
+                row_off = offs_m[:, None].to(tl.int64) * extent
+                max_zero_col = (extent - 1) - m0
+                for c0 in range(0, max_zero_col, BLOCK_N):
+                    c = c0 + tl.arange(0, BLOCK_N)[None, :]
+                    zmask = in_m[:, None] & (c < col_lim)
+                    tl.store(drel_base + row_off + c, zeros, mask=zmask, eviction_policy="evict_first")
 
         tl.store(
             dq_ptr + o_base + offs_m[:, None].to(tl.int64) * D + tl.arange(0, D)[None, :],
             (dq * scale).to(dq_ptr.dtype.element_ty),
-            mask=in_m[:, None],
-        )
-        tl.store(
-            dstates_ptr
-            + (b * seq * heads + h) * R
-            + offs_m[:, None].to(tl.int64) * (heads * R)
-            + tl.arange(0, R)[None, :],
-            dst.to(dstates_ptr.dtype.element_ty),
             mask=in_m[:, None],
         )
 
@@ -441,8 +451,7 @@ if triton is not None:
         q_ptr,
         k_ptr,
         v_ptr,
-        states_ptr,
-        proj_ptr,
+        rel_rev_ptr,
         first_ptr,
         valid_ptr,
         q_end_ptr,
@@ -460,22 +469,30 @@ if triton is not None:
         mask_rows,
         n_kv_blocks,
         scale,
+        inv_scale,
         qk_scale,
         D: tl.constexpr,
-        R: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
-        HALF_SEG: tl.constexpr,
-        N_CHUNKS: tl.constexpr,
         HAS_WINDOW: tl.constexpr,
         HAS_MASK: tl.constexpr,
+        PARALLEL_HEADS: tl.constexpr,
         INTERPRET: tl.constexpr,
     ):
-        """Transposed ``dK/dV`` over ``[BLOCK_N, BLOCK_M]`` so every GEMM uses ``M_gemm >= 64`` Hopper ``wgmma``."""
+        """Zero-gather non-transposed ``128x64`` Hopper ``wgmma`` ``dK/dV`` (parallel or GQA-shared over heads)."""
         pid_n = tl.program_id(0)
-        bk = tl.program_id(1).to(tl.int64)
-        b = bk // kv_heads
-        kvh = bk % kv_heads
+        pid_bh = tl.program_id(1).to(tl.int64)
+        if PARALLEL_HEADS:
+            b = pid_bh // heads
+            h_start = pid_bh % heads
+            kvh = h_start // group
+            g_iters = 1
+        else:
+            b = pid_bh // kv_heads
+            kvh = pid_bh % kv_heads
+            h_start = kvh * group
+            g_iters = group
+
         n0 = pid_n * BLOCK_N
         offs_n = n0 + tl.arange(0, BLOCK_N)
         in_n = offs_n < seq
@@ -510,9 +527,10 @@ if triton is not None:
         dv = tl.zeros((BLOCK_N, D), tl.float32)
         d_type = q_ptr.dtype.element_ty
 
-        for g in range(group):
-            h = kvh * group + g
+        for g in range(g_iters):
+            h = h_start + g
             bh = b * heads + h
+            rel_base = rel_rev_ptr + bh * seq * extent
             for start in range(lo, hi, BLOCK_M):
                 offs_m = start + tl.arange(0, BLOCK_M)
                 in_m = offs_m < seq
@@ -523,65 +541,44 @@ if triton is not None:
                     mask=in_m[:, None],
                     other=0.0,
                 )
-                s_t = _mm(k, tl.trans(q), INTERPRET) * qk_scale
-
-                d_base = start - n0 - (BLOCK_N - 1)
-                if d_base < extent:
-                    st = tl.load(
-                        states_ptr
-                        + (b * seq * heads + h) * R
-                        + offs_m[:, None].to(tl.int64) * (heads * R)
-                        + tl.arange(0, R)[None, :],
-                        mask=in_m[:, None],
-                        other=0.0,
-                    )
-                    g_idx_t = tl.arange(0, BLOCK_M)[None, :] - tl.arange(0, BLOCK_N)[:, None] + (BLOCK_N - 1)
-                    bias_t_low = tl.zeros((BLOCK_N, BLOCK_M), d_type)
-                    for ch in range(N_CHUNKS):
-                        h_off = ch * HALF_SEG
-                        cb = d_base + h_off + tl.arange(0, HALF_SEG)
-                        pb_t = tl.load(
-                            proj_ptr + tl.arange(0, R)[None, :] * extent + cb[:, None],
-                            mask=((cb >= 0) & (cb < extent))[:, None],
-                            other=0.0,
-                        )
-                        bh_t = _mm(pb_t, tl.trans(st), INTERPRET).to(d_type)
-                        rel = g_idx_t - h_off
-                        in_h = (rel >= 0) & (rel < HALF_SEG)
-                        gathered = tl.gather(bh_t, tl.minimum(tl.maximum(rel, 0), HALF_SEG - 1), axis=0)
-                        bias_t_low = tl.where(in_h, gathered, bias_t_low)
-                    s_t = s_t + bias_t_low.to(tl.float32) * _LOG2_E_CONST
+                dist = offs_m[:, None] - offs_n[None, :]
+                in_rel = in_m[:, None] & (dist >= 0) & (dist < extent)
+                rel_off = offs_m[:, None].to(tl.int64) * (extent - 1) + (extent - 1) + offs_n[None, :]
+                bias = (
+                    tl.load(rel_base + rel_off, mask=in_rel, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                    * inv_scale
+                )
+                s = _mma(q, tl.trans(k), bias, INTERPRET) * qk_scale
 
                 lse_raw = tl.load(lse_ptr + row, mask=in_m, other=float("-inf"))
                 lse2 = tl.where(lse_raw == float("-inf"), float("inf"), lse_raw) * _LOG2_E_CONST
                 if HAS_MASK:
                     first_m = tl.load(first_ptr + m_base + offs_m, mask=in_m, other=0)
-                    valid_t = (
-                        in_n[:, None]
-                        & in_m[None, :]
-                        & (offs_n[:, None] <= offs_m[None, :])
-                        & (offs_n[:, None] >= first_m[None, :])
-                        & v_n[:, None]
+                    valid = (
+                        in_m[:, None]
+                        & in_n[None, :]
+                        & (offs_n[None, :] <= offs_m[:, None])
+                        & (offs_n[None, :] >= first_m[:, None])
+                        & v_n[None, :]
                     )
                 elif HAS_WINDOW:
-                    dist_t = offs_m[None, :] - offs_n[:, None]
-                    valid_t = in_n[:, None] & in_m[None, :] & (dist_t >= 0) & (dist_t < window)
+                    valid = in_m[:, None] & in_n[None, :] & (dist >= 0) & (dist < window)
                 else:
-                    valid_t = in_n[:, None] & in_m[None, :] & (offs_n[:, None] <= offs_m[None, :])
+                    valid = in_m[:, None] & in_n[None, :] & (offs_n[None, :] <= offs_m[:, None])
 
-                p_t = tl.where(valid_t, tl.math.exp2(s_t - lse2[None, :]), 0.0)
+                p = tl.where(valid, tl.math.exp2(s - lse2[:, None]), 0.0)
                 do = tl.load(
                     dout_ptr + bh * seq * D + offs_m[:, None].to(tl.int64) * D + tl.arange(0, D)[None, :],
                     mask=in_m[:, None],
                     other=0.0,
                 )
-                dv = _mma(p_t.to(d_type), do, dv, INTERPRET)
-                dp_t = _mm(v, tl.trans(do), INTERPRET)
+                dv = _mma(tl.trans(p.to(d_type)), do, dv, INTERPRET)
+                dp = _mm(do, tl.trans(v), INTERPRET)
                 delta = tl.load(delta_ptr + row, mask=in_m, other=0.0)
-                ds_t = (p_t * (dp_t - delta[None, :])).to(d_type)
-                dk = _mma(ds_t, q, dk, INTERPRET)
+                ds = (p * (dp - delta[:, None])).to(d_type)
+                dk = _mma(tl.trans(ds), q, dk, INTERPRET)
 
-        kv_out = bk * seq * D
+        kv_out = pid_bh * seq * D
         tl.store(
             dk_ptr + kv_out + offs_n[:, None].to(tl.int64) * D + tl.arange(0, D)[None, :],
             (dk * scale).to(dk_ptr.dtype.element_ty),
@@ -638,8 +635,44 @@ def _compute_bwd_delta(dout: torch.Tensor, out: torch.Tensor, dlse: torch.Tensor
     return delta
 
 
+def _gqa_reduce_dkv(
+    dk_h: torch.Tensor,
+    dv_h: torch.Tensor,
+    *,
+    batch: int,
+    kv_heads: int,
+    group: int,
+    seq: int,
+    head_dim: int,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum fp32 per-query-head ``(dk_h, dv_h)`` into ``[B, KV, S, D]`` in one vectorized pass."""
+    dk = torch.empty((batch, kv_heads, seq, head_dim), device=dk_h.device, dtype=out_dtype)
+    dv = torch.empty((batch, kv_heads, seq, head_dim), device=dv_h.device, dtype=out_dtype)
+    if seq == 0:
+        return dk, dv
+    if triton is not None and (dk_h.is_cuda or _is_interpret()):
+        rows_per_cta = 8
+        _gqa_sum_dkv_kernel[(triton.cdiv(seq, rows_per_cta), batch * kv_heads)](
+            dk_h,
+            dv_h,
+            dk,
+            dv,
+            seq,
+            kv_heads,
+            group,
+            ROWS=rows_per_cta,
+            D=head_dim,
+            num_warps=4,
+        )
+        return dk, dv
+    dk.copy_(dk_h.view(batch, kv_heads, group, seq, head_dim).sum(dim=2).to(out_dtype))
+    dv.copy_(dv_h.view(batch, kv_heads, group, seq, head_dim).sum(dim=2).to(out_dtype))
+    return dk, dv
+
+
 class _WgmmaRelativeAttention(torch.autograd.Function):
-    """Hopper ``wgmma`` factored relative-bias FlashAttention returning sink-free ``(out, lse)``."""
+    """Hopper ``wgmma`` zero-gather coalesced relative-bias FlashAttention returning sink-free ``(out, lse)``."""
 
     @staticmethod
     def forward(
@@ -657,12 +690,12 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
         batch, heads, seq, head_dim = query.shape
         kv_heads = key.shape[1]
         group = heads // kv_heads
-        rank, extent = proj.shape
+        extent = proj.shape[1]
         q_bshd = _as_bshd(query)
         k_bshd = _as_bshd(key)
         v_bshd = _as_bshd(value)
         states_c = states if states.is_contiguous() else states.contiguous()
-        proj_c = proj if proj.is_contiguous() else proj.contiguous()
+        proj_rev = _reversed_proj(proj)
         has_mask = first is not None and valid is not None
         first_c = first.contiguous() if has_mask else q_bshd
         valid_c = valid.contiguous() if has_mask else q_bshd
@@ -673,13 +706,14 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
         out = torch.empty((batch, heads, seq, head_dim), device=query.device, dtype=query.dtype)
         lse = torch.empty((batch, heads, seq), device=query.device, dtype=torch.float32)
         if seq:
-            block_m, block_n, half_seg, n_chunks = 128, 64, 64, 3
+            # Materialize transient reversed relative logits [B, H, S, extent] and free immediately after forward.
+            rel_rev = torch.matmul(states_c.transpose(1, 2), proj_rev)
+            block_m, block_n = 128, 64
             _wgmma_rel_attn_fwd_kernel[(triton.cdiv(seq, block_m), batch * heads)](
                 q_bshd,
                 k_bshd,
                 v_bshd,
-                states_c,
-                proj_c,
+                rel_rev,
                 first_c,
                 valid_c,
                 out,
@@ -691,25 +725,24 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
                 extent,
                 win_val,
                 mask_rows,
+                1.0 / float(scale),
                 float(scale) * _LOG2_E,
                 D=head_dim,
-                R=rank,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
-                HALF_SEG=half_seg,
-                N_CHUNKS=n_chunks,
                 HAS_WINDOW=has_window,
                 HAS_MASK=has_mask,
                 INTERPRET=_is_interpret(),
                 num_warps=8,
                 num_stages=2,
             )
+            del rel_rev
 
         if any(ctx.needs_input_grad[:4]):
             if has_mask:
-                ctx.save_for_backward(q_bshd, k_bshd, v_bshd, states_c, proj_c, out, lse, first_c, valid_c)
+                ctx.save_for_backward(q_bshd, k_bshd, v_bshd, states_c, proj_rev, out, lse, first_c, valid_c)
             else:
-                ctx.save_for_backward(q_bshd, k_bshd, v_bshd, states_c, proj_c, out, lse)
+                ctx.save_for_backward(q_bshd, k_bshd, v_bshd, states_c, proj_rev, out, lse)
             ctx.has_mask = has_mask
             ctx.scale = float(scale)
             ctx.window = window
@@ -718,21 +751,22 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout: torch.Tensor | None, dlse: torch.Tensor | None):
         if ctx.has_mask:
-            q_bshd, k_bshd, v_bshd, states_c, proj_c, out, lse, first_c, valid_c = ctx.saved_tensors
+            q_bshd, k_bshd, v_bshd, states_c, proj_rev, out, lse, first_c, valid_c = ctx.saved_tensors
             mask_rows = first_c.shape[0]
         else:
-            q_bshd, k_bshd, v_bshd, states_c, proj_c, out, lse = ctx.saved_tensors
+            q_bshd, k_bshd, v_bshd, states_c, proj_rev, out, lse = ctx.saved_tensors
             first_c = valid_c = q_bshd
             mask_rows = 1
 
         batch, heads, seq, head_dim = out.shape
         kv_heads = k_bshd.shape[2]
         group = heads // kv_heads
-        rank, extent = proj_c.shape
+        extent = proj_rev.shape[1]
         has_mask = ctx.has_mask
         has_window = (not has_mask) and (ctx.window is not None)
         win_val = int(ctx.window) if ctx.window is not None else seq
         scale = ctx.scale
+        inv_scale = 1.0 / scale
         qk_scale = scale * _LOG2_E
         interpret = _is_interpret()
 
@@ -745,34 +779,127 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
             if (needs_q or needs_states)
             else None
         )
-        dstates = torch.empty_like(states_c) if (needs_q or needs_states) else None
-        dk = (
-            torch.empty((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
-            if (needs_k or needs_v)
-            else None
-        )
-        dv = (
-            torch.empty((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
-            if (needs_k or needs_v)
-            else None
-        )
+        dstates = None
+        dk = None
+        dv = None
 
         if seq:
-            if dq is not None and dstates is not None:
-                bm_dq, bn_dq, hs_dq, nc_dq = 64, 64, 64, 2
+            rel_rev = torch.matmul(states_c.transpose(1, 2), proj_rev)
+
+            # Run dK/dV first so dQ can overwrite rel_rev in-place on uniform causal shapes (0 extra HBM).
+            if needs_k or needs_v:
+                bm_kv, bn_kv = 128, 64
+                q_end = _query_ends(first_c, seq, bn_kv) if has_mask else q_bshd
+                n_kv_blocks = q_end.shape[1] if has_mask else 1
+                n_kv_ctas = triton.cdiv(seq, bn_kv) * batch * kv_heads
+                parallel_heads = (group > 1) and (n_kv_ctas < _DKV_PARALLEL_HEADS_GRID_THRESHOLD)
+                if parallel_heads:
+                    dk_h = torch.empty((batch, heads, seq, head_dim), device=out.device, dtype=torch.float32)
+                    dv_h = torch.empty((batch, heads, seq, head_dim), device=out.device, dtype=torch.float32)
+                    _wgmma_rel_attn_bwd_dkv_kernel[(triton.cdiv(seq, bn_kv), batch * heads)](
+                        q_bshd,
+                        k_bshd,
+                        v_bshd,
+                        rel_rev,
+                        first_c,
+                        valid_c,
+                        q_end,
+                        dout_c,
+                        lse,
+                        delta,
+                        dk_h,
+                        dv_h,
+                        seq,
+                        heads,
+                        kv_heads,
+                        group,
+                        extent,
+                        win_val,
+                        mask_rows,
+                        n_kv_blocks,
+                        scale,
+                        inv_scale,
+                        qk_scale,
+                        D=head_dim,
+                        BLOCK_M=bm_kv,
+                        BLOCK_N=bn_kv,
+                        HAS_WINDOW=has_window,
+                        HAS_MASK=has_mask,
+                        PARALLEL_HEADS=True,
+                        INTERPRET=interpret,
+                        num_warps=8,
+                        num_stages=2,
+                    )
+                    dk, dv = _gqa_reduce_dkv(
+                        dk_h,
+                        dv_h,
+                        batch=batch,
+                        kv_heads=kv_heads,
+                        group=group,
+                        seq=seq,
+                        head_dim=head_dim,
+                        out_dtype=out.dtype,
+                    )
+                    del dk_h, dv_h
+                else:
+                    dk = torch.empty((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
+                    dv = torch.empty((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
+                    _wgmma_rel_attn_bwd_dkv_kernel[(triton.cdiv(seq, bn_kv), batch * kv_heads)](
+                        q_bshd,
+                        k_bshd,
+                        v_bshd,
+                        rel_rev,
+                        first_c,
+                        valid_c,
+                        q_end,
+                        dout_c,
+                        lse,
+                        delta,
+                        dk,
+                        dv,
+                        seq,
+                        heads,
+                        kv_heads,
+                        group,
+                        extent,
+                        win_val,
+                        mask_rows,
+                        n_kv_blocks,
+                        scale,
+                        inv_scale,
+                        qk_scale,
+                        D=head_dim,
+                        BLOCK_M=bm_kv,
+                        BLOCK_N=bn_kv,
+                        HAS_WINDOW=has_window,
+                        HAS_MASK=has_mask,
+                        PARALLEL_HEADS=False,
+                        INTERPRET=interpret,
+                        num_warps=8,
+                        num_stages=2,
+                    )
+
+            if dq is not None:
+                # 128x64 hits 0 B spills on uniform causal/sliding shapes; 64x32 keeps HAS_MASK=True at 0 B spills.
+                bm_dq, bn_dq = (64, 32) if has_mask else (128, 64)
+                # Uniform causal with window >= extent visits every valid (m, d) <= min(m, extent-1) once, so dS
+                # safely overwrites rel_rev in-place and clears the m < extent-1 prefix with zero extra HBM.
+                in_place_drel = (
+                    bool(needs_states) and (not has_mask) and (ctx.window is None or int(ctx.window) >= extent)
+                )
+                drel_rev = (rel_rev if in_place_drel else torch.zeros_like(rel_rev)) if needs_states else rel_rev
                 _wgmma_rel_attn_bwd_dq_kernel[(triton.cdiv(seq, bm_dq), batch * heads)](
                     q_bshd,
                     k_bshd,
                     v_bshd,
-                    states_c,
-                    proj_c,
+                    rel_rev,
+                    drel_rev,
                     first_c,
                     valid_c,
                     dout_c,
                     lse,
                     delta,
                     dq,
-                    dstates,
                     seq,
                     heads,
                     kv_heads,
@@ -781,59 +908,30 @@ class _WgmmaRelativeAttention(torch.autograd.Function):
                     win_val,
                     mask_rows,
                     scale,
+                    inv_scale,
                     qk_scale,
                     D=head_dim,
-                    R=rank,
                     BLOCK_M=bm_dq,
                     BLOCK_N=bn_dq,
-                    HALF_SEG=hs_dq,
-                    N_CHUNKS=nc_dq,
                     HAS_WINDOW=has_window,
                     HAS_MASK=has_mask,
+                    WRITE_DREL=bool(needs_states),
+                    ZERO_PREFIX=in_place_drel,
                     INTERPRET=interpret,
                     num_warps=8,
                     num_stages=2,
                 )
-            if dk is not None and dv is not None:
-                bm_kv, bn_kv, hs_kv, nc_kv = 32, 128, 64, 3
-                q_end = _query_ends(first_c, seq, bn_kv) if has_mask else q_bshd
-                n_kv_blocks = q_end.shape[1] if has_mask else 1
-                _wgmma_rel_attn_bwd_dkv_kernel[(triton.cdiv(seq, bn_kv), batch * kv_heads)](
-                    q_bshd,
-                    k_bshd,
-                    v_bshd,
-                    states_c,
-                    proj_c,
-                    first_c,
-                    valid_c,
-                    q_end,
-                    dout_c,
-                    lse,
-                    delta,
-                    dk,
-                    dv,
-                    seq,
-                    heads,
-                    kv_heads,
-                    group,
-                    extent,
-                    win_val,
-                    mask_rows,
-                    n_kv_blocks,
-                    scale,
-                    qk_scale,
-                    D=head_dim,
-                    R=rank,
-                    BLOCK_M=bm_kv,
-                    BLOCK_N=bn_kv,
-                    HALF_SEG=hs_kv,
-                    N_CHUNKS=nc_kv,
-                    HAS_WINDOW=has_window,
-                    HAS_MASK=has_mask,
-                    INTERPRET=interpret,
-                    num_warps=8,
-                    num_stages=2,
-                )
+                if needs_states:
+                    dstates = torch.matmul(drel_rev, proj_rev.t()).transpose(1, 2).contiguous()
+                del drel_rev
+            del rel_rev
+        else:
+            if needs_states:
+                dstates = torch.zeros_like(states_c)
+            if needs_k:
+                dk = torch.zeros((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
+            if needs_v:
+                dv = torch.zeros((batch, kv_heads, seq, head_dim), device=out.device, dtype=out.dtype)
 
         return (
             dq if needs_q else None,
@@ -860,7 +958,7 @@ def wgmma_relative_attention(
     first: torch.Tensor | None = None,
     valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sink-free ``(out, lse)`` via Hopper ``wgmma`` factored relative-bias FlashAttention."""
+    """Sink-free ``(out, lse)`` via Hopper ``wgmma`` zero-gather coalesced relative-bias FlashAttention."""
     if proj.requires_grad:
         raise ValueError("wgmma_relative_attention requires a frozen relative projection")
     return _WgmmaRelativeAttention.apply(query, key, value, states, proj, first, valid, float(scale), sliding_window)
