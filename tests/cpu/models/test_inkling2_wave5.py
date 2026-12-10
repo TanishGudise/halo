@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 
 import pytest
@@ -164,6 +165,8 @@ def test_wave5_kernels_triton_interpret_exact_parity():
 @pytest.mark.parametrize("sp", [2, 4, 8, 16])
 @pytest.mark.parametrize("qp", [1, 4])
 def test_native_bf16_attention_residual_builds_sm90a_zero_spills(sp: int, qp: int):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
     blk = ar._columns(sp, qp)
     sig_f = {
         "blocks_ptr": "*bf16",
@@ -174,16 +177,21 @@ def test_native_bf16_attention_residual_builds_sm90a_zero_spills(sp: int, qp: in
         "weight_ptr": "*fp32",
         "n_finished": "i32",
         "n_queries": "i32",
-        "hidden": "i32",
+        "hidden_units": "i32",
         "eps": "fp32",
         "scale": "fp32",
         "STACK_PAD": "constexpr",
         "QUERY_PAD": "constexpr",
         "BLOCK": "constexpr",
+        "STRIDE_SCALE": "constexpr",
     }
+    attrs_f = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig_f.values()) if ty.startswith("*")}
     ptx_f = triton.compile(
         ASTSource(
-            fn=ar._residual_fwd_kernel, signature=sig_f, constexprs={"STACK_PAD": sp, "QUERY_PAD": qp, "BLOCK": blk}
+            fn=ar._residual_fwd_kernel,
+            signature=sig_f,
+            constexprs={"STACK_PAD": sp, "QUERY_PAD": qp, "BLOCK": blk, "STRIDE_SCALE": 8},
+            attrs=attrs_f,
         ),
         target=GPUTarget("cuda", 90, 32),
     ).asm["ptx"]
@@ -199,42 +207,50 @@ def test_native_bf16_attention_residual_builds_sm90a_zero_spills(sp: int, qp: in
         "dscore_ptr": "*fp32",
         "n_finished": "i32",
         "n_queries": "i32",
-        "hidden": "i32",
+        "hidden_units": "i32",
         "scale": "fp32",
         "STACK_PAD": "constexpr",
         "QUERY_PAD": "constexpr",
         "BLOCK": "constexpr",
         "STORE_DSCORE": "constexpr",
+        "STRIDE_SCALE": "constexpr",
     }
+    attrs_b = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig_b.values()) if ty.startswith("*")}
     ptx_b = triton.compile(
         ASTSource(
             fn=ar._residual_bwd_kernel,
             signature=sig_b,
-            constexprs={"STACK_PAD": sp, "QUERY_PAD": qp, "BLOCK": blk, "STORE_DSCORE": False},
+            constexprs={"STACK_PAD": sp, "QUERY_PAD": qp, "BLOCK": blk, "STORE_DSCORE": False, "STRIDE_SCALE": 8},
+            attrs=attrs_b,
         ),
         target=GPUTarget("cuda", 90, 32),
     ).asm["ptx"]
     assert re.search(r"^\.target sm_90a", ptx_f, re.M) and re.search(r"^\.target sm_90a", ptx_b, re.M)
     assert "ld.local" not in ptx_f and "st.local" not in ptx_f
     assert "ld.local" not in ptx_b and "st.local" not in ptx_b
+    assert ".v4.b32" in ptx_f and ".v4.b32" in ptx_b
 
 
 @pytest.mark.parametrize("has_res,out_ty", [(False, "*fp32"), (True, "*fp32"), (True, "*bf16")])
 def test_short_conv_add_builds_sm90a_zero_spills(has_res: bool, out_ty: str):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
     sig_f = {
         "x_ptr": "*bf16",
         "w_ptr": "*bf16",
         "res_ptr": "*bf16" if out_ty == "*fp32" else "*fp32",
         "out_ptr": out_ty,
         "seq_len": "i32",
-        "hidden_size": "i32",
+        "hidden_units": "i32",
         "inv_scale": "fp32",
         "K": "constexpr",
         "BLOCK_T": "constexpr",
         "BLOCK_D": "constexpr",
         "HAS_RESIDUAL": "constexpr",
         "X_DTYPE": "constexpr",
+        "STRIDE_SCALE": "constexpr",
     }
+    attrs_f = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig_f.values()) if ty.startswith("*")}
     ptx_f = triton.compile(
         ASTSource(
             fn=iconv._short_conv_add_fwd_kernel,
@@ -245,7 +261,9 @@ def test_short_conv_add_builds_sm90a_zero_spills(has_res: bool, out_ty: str):
                 "BLOCK_D": iconv._SHORT_BLOCK_D,
                 "HAS_RESIDUAL": has_res,
                 "X_DTYPE": tl.bfloat16,
+                "STRIDE_SCALE": 8,
             },
+            attrs=attrs_f,
         ),
         target=GPUTarget("cuda", 90, 32),
     ).asm["ptx"]
@@ -255,7 +273,7 @@ def test_short_conv_add_builds_sm90a_zero_spills(has_res: bool, out_ty: str):
         "dx_ptr": "*bf16",
         "dres_ptr": "*bf16" if out_ty == "*fp32" else "*fp32",
         "seq_len": "i32",
-        "hidden_size": "i32",
+        "hidden_units": "i32",
         "inv_scale": "fp32",
         "K": "constexpr",
         "BLOCK_T": "constexpr",
@@ -263,7 +281,9 @@ def test_short_conv_add_builds_sm90a_zero_spills(has_res: bool, out_ty: str):
         "NEED_DX": "constexpr",
         "WRITE_DRES": "constexpr",
         "X_DTYPE": "constexpr",
+        "STRIDE_SCALE": "constexpr",
     }
+    attrs_b = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig_b.values()) if ty.startswith("*")}
     ptx_b = triton.compile(
         ASTSource(
             fn=iconv._short_conv_add_bwd_kernel,
@@ -275,15 +295,20 @@ def test_short_conv_add_builds_sm90a_zero_spills(has_res: bool, out_ty: str):
                 "NEED_DX": True,
                 "WRITE_DRES": has_res,
                 "X_DTYPE": tl.bfloat16,
+                "STRIDE_SCALE": 8,
             },
+            attrs=attrs_b,
         ),
         target=GPUTarget("cuda", 90, 32),
     ).asm["ptx"]
     assert "ld.local" not in ptx_f and "st.local" not in ptx_f
     assert "ld.local" not in ptx_b and "st.local" not in ptx_b
+    assert ".v4.b32" in ptx_f and ".v4.b32" in ptx_b
 
 
 def test_rms_norm_cast_and_block128_softcapped_glu_build_sm90a_zero_spills():
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("PTX compilation requires real Triton JIT (not TRITON_INTERPRET=1)")
     # RMSNorm -> bf16 (H=2304 -> BLOCK_SIZE=4096, num_warps=8)
     for fn, sig in (
         (

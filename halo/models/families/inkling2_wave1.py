@@ -41,10 +41,11 @@ logger = logging.getLogger(__name__)
 _LABEL_IGNORE_INDEX = -100
 _DEFAULT_FLCE_CHUNK_TOKENS = 2048
 _DEFAULT_GRAPH_MAX_TOKENS = 4096
-# Headroom left under the plan's predicted peak. Refit on the c71753a6 gate (HF job 6b17a656), the model below predicts
-# each point 1 to 5 GiB over its measured peak, so 10 GiB plans every point under 130 GiB and keeps its measured peak
-# near 125, with the allocator's reserve (1.3 GiB over allocated there) inside the rest.
-_DEFAULT_GC_SAFETY_GIB = 10.0
+# Headroom left under the plan's predicted peak. Refit on the c71753a6 and b813ae8c H200 gates, the model below predicts
+# each large point 4 to 8 GiB over its measured peak, so 5.5 GiB plans every point under 134.3 GiB and keeps measured
+# peaks near 126-129 GiB (with 10-14 GiB real HBM headroom on H200 139.8 GiB) while adding +4-5 SAC calls on 16k-20k
+# shapes and +2 uncheckpointed calls on 8192x1.
+_DEFAULT_GC_SAFETY_GIB = 5.5
 # Memory model of one Inkling-2-Mini training step on one GPU: what is allocated, plus the fixed scratch, plus per 1k
 # tokens the checkpointed cost, each uncheckpointed call's activations, each selective call's kept matmuls and each
 # checkpointed call's kept attention; the graphs' private pools reserve their own share on top. Fit on the c71753a6

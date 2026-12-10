@@ -616,10 +616,10 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "w_ptr": "*bf16",
                 "out_ptr": "*bf16",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "inv_scale": "fp32",
             },
-            {"K": 4, "BLOCK_T": 32, "BLOCK_D": 128},
+            {"K": 4, "BLOCK_T": inkling2_conv._SHORT_BLOCK_T, "BLOCK_D": 128, "STRIDE_SCALE": 8},
             4,
         ),
         (
@@ -630,10 +630,10 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "w_ptr": "*bf16",
                 "dx_ptr": "*bf16",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "inv_scale": "fp32",
             },
-            {"K": 4, "BLOCK_T": 32, "BLOCK_D": 128},
+            {"K": 4, "BLOCK_T": inkling2_conv._SHORT_BLOCK_T, "BLOCK_D": 128, "STRIDE_SCALE": 8},
             4,
         ),
         (
@@ -645,12 +645,12 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "static_w_ptr": "*bf16",
                 "out_ptr": "*bf16",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "num_heads": "i32",
-                "head_dim": "i32",
+                "head_dim_units": "i32",
                 "inv_scale": "fp32",
             },
-            {"K": 4, "BLOCK_T": 32, "BLOCK_C": 128},
+            {"K": 4, "BLOCK_T": inkling2_conv._DYN_BLOCK_T, "BLOCK_C": 128, "STRIDE_SCALE": 8},
             4,
         ),
         (
@@ -664,12 +664,19 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "dx_ptr": "*bf16",
                 "d_dyn_w_ptr": "*bf16",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "num_heads": "i32",
-                "head_dim": "i32",
+                "head_dim_units": "i32",
                 "inv_scale": "fp32",
             },
-            {"K": 4, "BLOCK_T": 32, "BLOCK_C": 128, "NEED_DX": True, "NEED_DYN_GRAD": True},
+            {
+                "K": 4,
+                "BLOCK_T": inkling2_conv._DYN_BLOCK_T,
+                "BLOCK_C": 128,
+                "NEED_DX": True,
+                "NEED_DYN_GRAD": True,
+                "STRIDE_SCALE": 8,
+            },
             4,
         ),
         # inkling2_ops.py (10 kernels, exercising key constexpr variants)
@@ -784,13 +791,20 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
-                "head_dim": "i32",
+                "head_dim_units": "i32",
                 "pos_rows": "i32",
                 "threshold": "fp32",
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"ROWS": 16, "BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            {
+                "ROWS": 8,
+                "BLOCK_D": 128,
+                "HAS_SCALE": True,
+                "HAS_LOG_SCALE": True,
+                "STRIDE_SCALE": 8,
+                "EXACT_D": True,
+            },
             4,
         ),
         (
@@ -805,13 +819,20 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
-                "head_dim": "i32",
+                "head_dim_units": "i32",
                 "pos_rows": "i32",
                 "threshold": "fp32",
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"ROWS": 128, "BLOCK_D": 16, "HAS_SCALE": False, "HAS_LOG_SCALE": False},
+            {
+                "ROWS": 64,
+                "BLOCK_D": 16,
+                "HAS_SCALE": False,
+                "HAS_LOG_SCALE": False,
+                "STRIDE_SCALE": 8,
+                "EXACT_D": True,
+            },
             4,
         ),
         (
@@ -827,20 +848,33 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "n_rows": "i32",
                 "seq_len": "i32",
                 "num_heads": "i32",
-                "head_dim": "i32",
+                "head_dim_units": "i32",
                 "pos_rows": "i32",
                 "threshold": "fp32",
                 "log_alpha": "fp32",
                 "log_n_floor": "fp32",
             },
-            {"ROWS": 16, "BLOCK_D": 128, "HAS_SCALE": True, "HAS_LOG_SCALE": True},
+            {
+                "ROWS": 8,
+                "BLOCK_D": 128,
+                "HAS_SCALE": True,
+                "HAS_LOG_SCALE": True,
+                "STRIDE_SCALE": 8,
+                "EXACT_D": True,
+            },
             4,
         ),
         (
             "sigmoid_gate_mul_fwd",
             inkling2_ops._sigmoid_gate_mul_fwd_kernel,
-            {"attn_ptr": "*bf16", "gate_ptr": "*bf16", "out_ptr": "*bf16", "width": "i32", "gate_stride": "i32"},
-            {"BLOCK": 256},
+            {
+                "attn_ptr": "*bf16",
+                "gate_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "width_units": "i32",
+                "gate_stride_units": "i32",
+            },
+            {"BLOCK": 1024, "STRIDE_SCALE": 8},
             4,
         ),
         (
@@ -852,10 +886,10 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "gate_ptr": "*bf16",
                 "d_attn_ptr": "*bf16",
                 "d_gate_ptr": "*bf16",
-                "width": "i32",
-                "gate_stride": "i32",
+                "width_units": "i32",
+                "gate_stride_units": "i32",
             },
-            {"BLOCK": 256},
+            {"BLOCK": 1024, "STRIDE_SCALE": 8},
             4,
         ),
         (
@@ -1012,10 +1046,17 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "res_ptr": "*bf16",
                 "out_ptr": "*fp32",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "inv_scale": "fp32",
             },
-            {"K": 4, "BLOCK_T": 32, "BLOCK_D": 128, "HAS_RESIDUAL": True, "X_DTYPE": triton.language.bfloat16},
+            {
+                "K": 4,
+                "BLOCK_T": inkling2_conv._SHORT_BLOCK_T,
+                "BLOCK_D": 128,
+                "HAS_RESIDUAL": True,
+                "X_DTYPE": triton.language.bfloat16,
+                "STRIDE_SCALE": 8,
+            },
             4,
         ),
         (
@@ -1027,16 +1068,17 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "dx_ptr": "*bf16",
                 "dres_ptr": "*bf16",
                 "seq_len": "i32",
-                "hidden_size": "i32",
+                "hidden_units": "i32",
                 "inv_scale": "fp32",
             },
             {
                 "K": 4,
-                "BLOCK_T": 32,
+                "BLOCK_T": inkling2_conv._SHORT_BLOCK_T,
                 "BLOCK_D": 128,
                 "NEED_DX": True,
                 "WRITE_DRES": True,
                 "X_DTYPE": triton.language.bfloat16,
+                "STRIDE_SCALE": 8,
             },
             4,
         ),
@@ -1130,13 +1172,28 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
 
     target = GPUTarget("cuda", 90, 32)
     for name, fn, sig, consts, num_warps in specs:
+        attrs = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig.values()) if ty.startswith("*")}
         ptx = triton.compile(
-            tc.ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+            tc.ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs),
+            target=target,
+            options={"num_warps": num_warps},
         ).asm["ptx"]
         assert ptx and ".visible .entry" in ptx, f"{name} produced empty sm_90 PTX"
         if name.startswith(("dual_rms", "message_gate", "l2_clip", "sigmoid_")):
             assert not re.search(r"rsqrt\.approx", ptx), f"{name} sm_90 emitted rsqrt.approx"
             assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} sm_90 spilled to local memory"
+        if name in (
+            "short_conv_fwd",
+            "short_conv_bwd_dx",
+            "short_conv_add_fwd",
+            "short_conv_add_bwd",
+            "l2_clip_fwd_scaled_log",
+            "l2_clip_bwd_scaled_log",
+            "sigmoid_gate_mul_fwd",
+            "sigmoid_gate_mul_bwd",
+        ):
+            assert re.search(r"ld\.global[^\n]*\.v4\.b32", ptx), f"{name} sm_90 did not emit 128-bit v4.b32 loads"
+            assert re.search(r"st\.global[^\n]*\.v4\.b32", ptx), f"{name} sm_90 did not emit 128-bit v4.b32 stores"
 
 
 if __name__ == "__main__":

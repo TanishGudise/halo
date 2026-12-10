@@ -9,9 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-_SHORT_BLOCK_T = 32
+_SHORT_BLOCK_T = 16
 _SHORT_BLOCK_D = 128
-_DYN_BLOCK_T = 32
+_DYN_BLOCK_T = 16
 _TORCH_TO_TRITON_DTYPE = {
     torch.bfloat16: tl.bfloat16,
     torch.float16: tl.float16,
@@ -19,24 +19,26 @@ _TORCH_TO_TRITON_DTYPE = {
 }
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "inv_scale"])
 def _short_conv_fwd_kernel(
     x_ptr,
     w_ptr,
     out_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     t_mask = t_offs < seq_len
     d_mask = d_offs < hidden_size
     b_off = pid_b * seq_len * hidden_size
@@ -56,27 +58,34 @@ def _short_conv_fwd_kernel(
 
     out = acc * inv_scale
     out_mask = t_mask[:, None] & d_mask[None, :]
-    tl.store(out_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :], out, mask=out_mask)
+    tl.store(
+        out_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :],
+        out,
+        mask=out_mask,
+        eviction_policy="evict_first",
+    )
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "inv_scale"])
 def _short_conv_bwd_dx_kernel(
     dy_ptr,
     w_ptr,
     dx_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     t_mask = t_offs < seq_len
     d_mask = d_offs < hidden_size
     b_off = pid_b * seq_len * hidden_size
@@ -95,30 +104,38 @@ def _short_conv_bwd_dx_kernel(
 
     dx = acc * inv_scale
     out_mask = t_mask[:, None] & d_mask[None, :]
-    tl.store(dx_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :], dx, mask=out_mask)
+    tl.store(
+        dx_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :],
+        dx,
+        mask=out_mask,
+        eviction_policy="evict_first",
+    )
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "num_heads", "head_dim", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "num_heads", "head_dim_units", "inv_scale"])
 def _dynamic_short_conv_fwd_kernel(
     x_ptr,
     dyn_w_ptr,
     static_w_ptr,
     out_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     num_heads,
-    head_dim,
+    head_dim_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_h = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
+    head_dim = head_dim_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    c_offs = tl.arange(0, BLOCK_C).to(tl.int64)
+    c_offs = tl.arange(0, BLOCK_C)
     t_mask = t_offs < seq_len
     c_mask = c_offs < head_dim
     d_offs = pid_h * head_dim + c_offs
@@ -143,10 +160,15 @@ def _dynamic_short_conv_fwd_kernel(
 
     out = acc * inv_scale
     out_mask = t_mask[:, None] & c_mask[None, :]
-    tl.store(out_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :], out, mask=out_mask)
+    tl.store(
+        out_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :],
+        out,
+        mask=out_mask,
+        eviction_policy="evict_first",
+    )
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "num_heads", "head_dim", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "num_heads", "head_dim_units", "inv_scale"])
 def _dynamic_short_conv_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -155,22 +177,25 @@ def _dynamic_short_conv_bwd_kernel(
     dx_ptr,
     d_dyn_w_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     num_heads,
-    head_dim,
+    head_dim_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DYN_GRAD: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_h = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
+    head_dim = head_dim_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    c_offs = tl.arange(0, BLOCK_C).to(tl.int64)
+    c_offs = tl.arange(0, BLOCK_C)
     t_mask = t_offs < seq_len
     c_mask = c_offs < head_dim
     d_offs = pid_h * head_dim + c_offs
@@ -211,7 +236,12 @@ def _dynamic_short_conv_bwd_kernel(
             dx_acc += dy_dst * w_eff
 
     if NEED_DX:
-        tl.store(dx_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :], dx_acc * inv_scale, mask=cur_mask)
+        tl.store(
+            dx_ptr + b_off + t_offs[:, None] * hidden_size + d_offs[None, :],
+            dx_acc * inv_scale,
+            mask=cur_mask,
+            eviction_policy="evict_first",
+        )
 
 
 class _FusedShortConv(torch.autograd.Function):
@@ -224,6 +254,7 @@ class _FusedShortConv(torch.autograd.Function):
         batch_size, seq_len, hidden_size = x_c.shape
         kernel_size = int(w_c.shape[1])
         inv_scale = 1.0 / math.sqrt(kernel_size + 1)
+        stride_scale = 8 if hidden_size % 8 == 0 else 1
 
         out = torch.empty_like(x_c)
         if batch_size > 0 and seq_len > 0 and hidden_size > 0:
@@ -233,15 +264,17 @@ class _FusedShortConv(torch.autograd.Function):
                 w_c,
                 out,
                 seq_len,
-                hidden_size,
+                hidden_size // stride_scale,
                 inv_scale,
                 K=kernel_size,
                 BLOCK_T=_SHORT_BLOCK_T,
                 BLOCK_D=_SHORT_BLOCK_D,
+                STRIDE_SCALE=stride_scale,
             )
 
         ctx.kernel_size = kernel_size
         ctx.inv_scale = inv_scale
+        ctx.stride_scale = stride_scale
         ctx.save_x = bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(x_c if ctx.save_x else None, w_c)
         return out
@@ -253,6 +286,7 @@ class _FusedShortConv(torch.autograd.Function):
         batch_size, seq_len, hidden_size = dy.shape
         kernel_size = ctx.kernel_size
         inv_scale = ctx.inv_scale
+        stride_scale = ctx.stride_scale
 
         dx = None
         if ctx.needs_input_grad[0]:
@@ -264,11 +298,12 @@ class _FusedShortConv(torch.autograd.Function):
                     w_c,
                     dx,
                     seq_len,
-                    hidden_size,
+                    hidden_size // stride_scale,
                     inv_scale,
                     K=kernel_size,
                     BLOCK_T=_SHORT_BLOCK_T,
                     BLOCK_D=_SHORT_BLOCK_D,
+                    STRIDE_SCALE=stride_scale,
                 )
 
         dw = None
@@ -297,6 +332,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         head_dim = hidden_size // num_heads
         block_c = triton.next_power_of_2(head_dim)
         inv_scale = 1.0 / math.sqrt(2 * kernel_size + 1)
+        stride_scale = 8 if (hidden_size % 8 == 0 and head_dim % 8 == 0) else 1
 
         out = torch.empty_like(x_c)
         if batch_size > 0 and seq_len > 0 and hidden_size > 0:
@@ -307,13 +343,14 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 static_c,
                 out,
                 seq_len,
-                hidden_size,
+                hidden_size // stride_scale,
                 num_heads,
-                head_dim,
+                head_dim // stride_scale,
                 inv_scale,
                 K=kernel_size,
                 BLOCK_T=_DYN_BLOCK_T,
                 BLOCK_C=block_c,
+                STRIDE_SCALE=stride_scale,
             )
 
         ctx.num_heads = num_heads
@@ -321,6 +358,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         ctx.kernel_size = kernel_size
         ctx.block_c = block_c
         ctx.inv_scale = inv_scale
+        ctx.stride_scale = stride_scale
         need_x = bool(ctx.needs_input_grad[1] or ctx.needs_input_grad[2])
         ctx.save_for_backward(x_c if need_x else None, dyn_c, static_c)
         return out
@@ -335,6 +373,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         kernel_size = ctx.kernel_size
         block_c = ctx.block_c
         inv_scale = ctx.inv_scale
+        stride_scale = ctx.stride_scale
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_ddyn = bool(ctx.needs_input_grad[1])
@@ -351,15 +390,16 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 dx if dx is not None else dy,
                 d_dyn if d_dyn is not None else dyn_c,
                 seq_len,
-                hidden_size,
+                hidden_size // stride_scale,
                 num_heads,
-                head_dim,
+                head_dim // stride_scale,
                 inv_scale,
                 K=kernel_size,
                 BLOCK_T=_DYN_BLOCK_T,
                 BLOCK_C=block_c,
                 NEED_DX=need_dx,
                 NEED_DYN_GRAD=need_ddyn,
+                STRIDE_SCALE=stride_scale,
             )
 
         d_static = None
@@ -387,28 +427,30 @@ def fused_dynamic_short_conv(
     return _FusedDynamicShortConv.apply(hidden_states, dynamic_weights, static_weight)
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "inv_scale"])
 def _short_conv_add_fwd_kernel(
     x_ptr,
     w_ptr,
     res_ptr,
     out_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     X_DTYPE: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     """Causal depthwise short conv rounded to ``X_DTYPE`` + optional fp32 residual add, stored directly to ``out_ptr``."""
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     t_mask = t_offs < seq_len
     d_mask = d_offs < hidden_size
     b_off = pid_b * seq_len * hidden_size
@@ -430,21 +472,21 @@ def _short_conv_add_fwd_kernel(
     out_mask = t_mask[:, None] & d_mask[None, :]
     out_offs = b_off + t_offs[:, None] * hidden_size + d_offs[None, :]
     if HAS_RESIDUAL:
-        res = tl.load(res_ptr + out_offs, mask=out_mask, other=0.0).to(tl.float32)
+        res = tl.load(res_ptr + out_offs, mask=out_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         val = res + conv_rounded
     else:
         val = conv_rounded
-    tl.store(out_ptr + out_offs, val.to(out_ptr.dtype.element_ty), mask=out_mask)
+    tl.store(out_ptr + out_offs, val.to(out_ptr.dtype.element_ty), mask=out_mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["seq_len", "hidden_size", "inv_scale"])
+@triton.jit(do_not_specialize=["seq_len", "hidden_units", "inv_scale"])
 def _short_conv_add_bwd_kernel(
     dy_ptr,
     w_ptr,
     dx_ptr,
     dres_ptr,
     seq_len,
-    hidden_size,
+    hidden_units,
     inv_scale,
     K: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -452,13 +494,15 @@ def _short_conv_add_bwd_kernel(
     NEED_DX: tl.constexpr,
     WRITE_DRES: tl.constexpr,
     X_DTYPE: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
 
+    hidden_size = hidden_units * STRIDE_SCALE
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     t_mask = t_offs < seq_len
     d_mask = d_offs < hidden_size
     b_off = pid_b * seq_len * hidden_size
@@ -467,7 +511,12 @@ def _short_conv_add_bwd_kernel(
 
     if WRITE_DRES:
         dy_cur = tl.load(dy_ptr + out_offs, mask=out_mask, other=0.0).to(tl.float32)
-        tl.store(dres_ptr + out_offs, dy_cur.to(dres_ptr.dtype.element_ty), mask=out_mask)
+        tl.store(
+            dres_ptr + out_offs,
+            dy_cur.to(dres_ptr.dtype.element_ty),
+            mask=out_mask,
+            eviction_policy="evict_first",
+        )
 
     if NEED_DX:
         acc = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
@@ -484,7 +533,12 @@ def _short_conv_add_bwd_kernel(
                 .to(tl.float32)
             )
             acc += dy_dst * w_lag[None, :]
-        tl.store(dx_ptr + out_offs, (acc * inv_scale).to(dx_ptr.dtype.element_ty), mask=out_mask)
+        tl.store(
+            dx_ptr + out_offs,
+            (acc * inv_scale).to(dx_ptr.dtype.element_ty),
+            mask=out_mask,
+            eviction_policy="evict_first",
+        )
 
 
 class _FusedShortConvAdd(torch.autograd.Function):
@@ -505,6 +559,7 @@ class _FusedShortConvAdd(torch.autograd.Function):
         batch_size, seq_len, hidden_size = x_c.shape
         kernel_size = int(w_c.shape[1])
         inv_scale = 1.0 / math.sqrt(kernel_size + 1)
+        stride_scale = 8 if hidden_size % 8 == 0 else 1
 
         out = torch.empty((batch_size, seq_len, hidden_size), device=x_c.device, dtype=out_dtype)
         if batch_size > 0 and seq_len > 0 and hidden_size > 0:
@@ -515,17 +570,19 @@ class _FusedShortConvAdd(torch.autograd.Function):
                 res_c,
                 out,
                 seq_len,
-                hidden_size,
+                hidden_size // stride_scale,
                 inv_scale,
                 K=kernel_size,
                 BLOCK_T=_SHORT_BLOCK_T,
                 BLOCK_D=_SHORT_BLOCK_D,
                 HAS_RESIDUAL=has_res,
                 X_DTYPE=_TORCH_TO_TRITON_DTYPE[x_c.dtype],
+                STRIDE_SCALE=stride_scale,
             )
 
         ctx.kernel_size = kernel_size
         ctx.inv_scale = inv_scale
+        ctx.stride_scale = stride_scale
         ctx.x_dtype = x_c.dtype
         ctx.res_dtype = residual.dtype if has_res else None
         ctx.save_for_backward(x_c if ctx.needs_input_grad[1] else None, w_c)
@@ -538,6 +595,7 @@ class _FusedShortConvAdd(torch.autograd.Function):
         batch_size, seq_len, hidden_size = dy.shape
         kernel_size = ctx.kernel_size
         inv_scale = ctx.inv_scale
+        stride_scale = ctx.stride_scale
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_dres = bool(ctx.res_dtype is not None and ctx.needs_input_grad[2])
@@ -559,7 +617,7 @@ class _FusedShortConvAdd(torch.autograd.Function):
                 dx if dx is not None else dy,
                 dres if write_dres else dy,
                 seq_len,
-                hidden_size,
+                hidden_size // stride_scale,
                 inv_scale,
                 K=kernel_size,
                 BLOCK_T=_SHORT_BLOCK_T,
@@ -567,6 +625,7 @@ class _FusedShortConvAdd(torch.autograd.Function):
                 NEED_DX=need_dx,
                 WRITE_DRES=write_dres,
                 X_DTYPE=_TORCH_TO_TRITON_DTYPE[ctx.x_dtype],
+                STRIDE_SCALE=stride_scale,
             )
 
         dw = None

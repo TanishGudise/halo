@@ -10,12 +10,13 @@ import triton.language as tl
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _ELEM_BLOCK = 256
 _MSG_GATE_BLOCK = 1024
+_GATE_BLOCK = 1024
 _NORM_BLOCK = 256
 _DUAL_NORM_SINGLE_PASS_MAX_H = 4096
-# Elements one L2Clip program covers: rows of a head each, so a 16-wide head takes 128 rows a program and a 128-wide one
-# 16. One row a program launched 491,520 programs of 16 or 128 elements at 4096x5 on the H200, 5 to 40 times off its
-# bandwidth.
-_L2_CLIP_TILE = 2048
+# Elements one L2Clip program covers: rows of a head each, so a 16-wide head takes 64 rows a program and a 128-wide one
+# 8. At 2048 elements (16 rows x 128), live x/v/sc/g/dv fp32 tiles overflowed the 255-reg RF and spilled 124-280 B/CTA
+# on sm_90a; 1024 elements eliminates all spills while keeping 128-bit v4.b32 streaming loads/stores.
+_L2_CLIP_TILE = 1024
 
 
 def _strided_rows(tensor: torch.Tensor) -> torch.Tensor:
@@ -343,7 +344,7 @@ def fused_message_gate_mix(
         "n_rows",
         "seq_len",
         "num_heads",
-        "head_dim",
+        "head_dim_units",
         "pos_rows",
         "threshold",
         "log_alpha",
@@ -359,7 +360,7 @@ def _l2_clip_fwd_kernel(
     n_rows,
     seq_len,
     num_heads,
-    head_dim,
+    head_dim_units,
     pos_rows,
     threshold,
     log_alpha,
@@ -368,19 +369,27 @@ def _l2_clip_fwd_kernel(
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+    EXACT_D: tl.constexpr = False,
 ):
     """``ROWS`` heads a program, each normalized on its own: a head's sum of squares reduces along its row only."""
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
+    head_dim = head_dim_units * STRIDE_SCALE
     h = rows % num_heads
     tok = rows // num_heads
     b = tok // seq_len
     s = tok % seq_len
 
-    d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
-    mask = row_mask[:, None] & (d_offs < head_dim)[None, :]
+    d_offs = tl.arange(0, BLOCK_D)
+    mask = row_mask[:, None] if EXACT_D else (row_mask[:, None] & (d_offs < head_dim)[None, :])
 
-    x = tl.load(x_ptr + rows[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(
+        x_ptr + rows[:, None] * head_dim + d_offs[None, :],
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
     if HAS_SCALE:
         sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
         v = x * sc
@@ -398,7 +407,12 @@ def _l2_clip_fwd_kernel(
         tau = 1.0 + log_alpha * tl.log(tl.maximum(tl.div_rn(pos + 1.0, log_n_floor), 1.0))
         y = y * tau[:, None]
 
-    tl.store(out_ptr + rows[:, None] * head_dim + d_offs[None, :], y, mask=mask)
+    tl.store(
+        out_ptr + rows[:, None] * head_dim + d_offs[None, :],
+        y,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit(
@@ -406,7 +420,7 @@ def _l2_clip_fwd_kernel(
         "n_rows",
         "seq_len",
         "num_heads",
-        "head_dim",
+        "head_dim_units",
         "pos_rows",
         "threshold",
         "log_alpha",
@@ -423,7 +437,7 @@ def _l2_clip_bwd_dx_kernel(
     n_rows,
     seq_len,
     num_heads,
-    head_dim,
+    head_dim_units,
     pos_rows,
     threshold,
     log_alpha,
@@ -432,19 +446,22 @@ def _l2_clip_bwd_dx_kernel(
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+    EXACT_D: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
+    head_dim = head_dim_units * STRIDE_SCALE
     h = rows % num_heads
     tok = rows // num_heads
     b = tok // seq_len
     s = tok % seq_len
 
-    d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
-    mask = row_mask[:, None] & (d_offs < head_dim)[None, :]
+    d_offs = tl.arange(0, BLOCK_D)
+    mask = row_mask[:, None] if EXACT_D else (row_mask[:, None] & (d_offs < head_dim)[None, :])
     offs = rows[:, None] * head_dim + d_offs[None, :]
 
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if HAS_LOG_SCALE:
         pos_b = b * (pos_rows > 1).to(tl.int64)
         pos = tl.load(pos_ptr + pos_b * seq_len + s, mask=row_mask, other=0).to(tl.float32)
@@ -453,7 +470,7 @@ def _l2_clip_bwd_dx_kernel(
     else:
         g = dy
 
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if HAS_SCALE:
         sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
         v = x * sc
@@ -470,7 +487,7 @@ def _l2_clip_bwd_dx_kernel(
     dv = tl.where(clipped[:, None], dv_clipped, g)
 
     dx = dv * sc if HAS_SCALE else dv
-    tl.store(dx_ptr + offs, dx, mask=mask)
+    tl.store(dx_ptr + offs, dx, mask=mask, eviction_policy="evict_first")
 
 
 class _FusedL2Clip(torch.autograd.Function):
@@ -489,6 +506,8 @@ class _FusedL2Clip(torch.autograd.Function):
         n_rows = batch_size * seq_len * num_heads
         block_d = triton.next_power_of_2(head_dim)
         rows_per_program = max(1, _L2_CLIP_TILE // block_d)
+        stride_scale = 8 if head_dim % 8 == 0 else 1
+        exact_d = head_dim == block_d
         has_scale = scale is not None
         has_log_scale = position_ids is not None and log_alpha != 0.0
         scale_c = scale.contiguous() if has_scale else x_c
@@ -507,7 +526,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 n_rows,
                 seq_len,
                 num_heads,
-                head_dim,
+                head_dim // stride_scale,
                 pos_rows,
                 float(threshold),
                 float(log_alpha),
@@ -516,6 +535,8 @@ class _FusedL2Clip(torch.autograd.Function):
                 BLOCK_D=block_d,
                 HAS_SCALE=has_scale,
                 HAS_LOG_SCALE=has_log_scale,
+                STRIDE_SCALE=stride_scale,
+                EXACT_D=exact_d,
             )
 
         ctx.has_scale = has_scale
@@ -525,6 +546,8 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.log_n_floor = float(log_n_floor)
         ctx.block_d = block_d
         ctx.rows_per_program = rows_per_program
+        ctx.stride_scale = stride_scale
+        ctx.exact_d = exact_d
         ctx.pos_rows = pos_rows
         ctx.save_for_backward(x_c, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
         return out
@@ -550,7 +573,7 @@ class _FusedL2Clip(torch.autograd.Function):
                     n_rows,
                     seq_len,
                     num_heads,
-                    head_dim,
+                    head_dim // ctx.stride_scale,
                     ctx.pos_rows,
                     ctx.threshold,
                     ctx.log_alpha,
@@ -559,6 +582,8 @@ class _FusedL2Clip(torch.autograd.Function):
                     BLOCK_D=ctx.block_d,
                     HAS_SCALE=ctx.has_scale,
                     HAS_LOG_SCALE=ctx.has_log_scale,
+                    STRIDE_SCALE=ctx.stride_scale,
+                    EXACT_D=ctx.exact_d,
                 )
 
         d_scale = None
@@ -597,37 +622,54 @@ def fused_l2_clip(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["width", "gate_stride"])
-def _sigmoid_gate_mul_fwd_kernel(attn_ptr, gate_ptr, out_ptr, width, gate_stride, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["width_units", "gate_stride_units"])
+def _sigmoid_gate_mul_fwd_kernel(
+    attn_ptr,
+    gate_ptr,
+    out_ptr,
+    width_units,
+    gate_stride_units,
+    BLOCK: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    width = width_units * STRIDE_SCALE
+    gate_stride = gate_stride_units * STRIDE_SCALE
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < width
-    a = tl.load(attn_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row * width + cols, a * tl.sigmoid(g), mask=mask)
+    a = tl.load(attn_ptr + row * width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    tl.store(out_ptr + row * width + cols, a * tl.sigmoid(g), mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["width", "gate_stride"])
+@triton.jit(do_not_specialize=["width_units", "gate_stride_units"])
 def _sigmoid_gate_mul_bwd_kernel(
     dout_ptr,
     attn_ptr,
     gate_ptr,
     d_attn_ptr,
     d_gate_ptr,
-    width,
-    gate_stride,
+    width_units,
+    gate_stride_units,
     BLOCK: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    width = width_units * STRIDE_SCALE
+    gate_stride = gate_stride_units * STRIDE_SCALE
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < width
     offs = row * width + cols
-    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    a = tl.load(attn_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    a = tl.load(attn_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
     s = tl.sigmoid(g)
-    tl.store(d_attn_ptr + offs, dout * s, mask=mask)
-    tl.store(d_gate_ptr + offs, dout * a * s * (1.0 - s), mask=mask)
+    tl.store(d_attn_ptr + offs, dout * s, mask=mask, eviction_policy="evict_first")
+    tl.store(d_gate_ptr + offs, dout * a * s * (1.0 - s), mask=mask, eviction_policy="evict_first")
 
 
 class _FusedSigmoidGateMul(torch.autograd.Function):
@@ -639,11 +681,28 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         g_2d = _strided_rows(gate_logits)
         out = torch.empty_like(a_2d)
         n_rows = a_2d.shape[0]
+        gate_stride = g_2d.stride(0)
+        stride_scale = (
+            8
+            if (width % 8 == 0 and gate_stride % 8 == 0 and a_2d.data_ptr() % 16 == 0 and g_2d.data_ptr() % 16 == 0)
+            else 1
+        )
+        block = _GATE_BLOCK if width >= _GATE_BLOCK else _ELEM_BLOCK
         if n_rows > 0 and width > 0:
-            grid = (n_rows, triton.cdiv(width, _ELEM_BLOCK))
-            _sigmoid_gate_mul_fwd_kernel[grid](a_2d, g_2d, out, width, g_2d.stride(0), BLOCK=_ELEM_BLOCK)
+            grid = (n_rows, triton.cdiv(width, block))
+            _sigmoid_gate_mul_fwd_kernel[grid](
+                a_2d,
+                g_2d,
+                out,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                BLOCK=block,
+                STRIDE_SCALE=stride_scale,
+            )
         ctx.save_for_backward(a_2d, g_2d)
         ctx.shapes = (attn_output.shape, gate_logits.shape)
+        ctx.stride_scale = stride_scale
+        ctx.block = block
         return out.view(attn_output.shape)
 
     @staticmethod
@@ -653,9 +712,21 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         dout = grad_out.contiguous().view(n_rows, width)
         d_a = torch.empty_like(a_2d)
         d_g = torch.empty((n_rows, width), device=g_2d.device, dtype=g_2d.dtype)
+        gate_stride = g_2d.stride(0)
+        stride_scale = ctx.stride_scale if dout.data_ptr() % 16 == 0 else 1
         if n_rows > 0 and width > 0:
-            grid = (n_rows, triton.cdiv(width, _ELEM_BLOCK))
-            _sigmoid_gate_mul_bwd_kernel[grid](dout, a_2d, g_2d, d_a, d_g, width, g_2d.stride(0), BLOCK=_ELEM_BLOCK)
+            grid = (n_rows, triton.cdiv(width, ctx.block))
+            _sigmoid_gate_mul_bwd_kernel[grid](
+                dout,
+                a_2d,
+                g_2d,
+                d_a,
+                d_g,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                BLOCK=ctx.block,
+                STRIDE_SCALE=stride_scale,
+            )
         attn_shape, gate_shape = ctx.shapes
         return d_a.view(attn_shape), d_g.view(gate_shape)
 

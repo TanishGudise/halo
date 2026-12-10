@@ -89,23 +89,25 @@ def interpreted_kernel_mismatches() -> list[str]:
     gradient is stored in (the comment where it is set). Stack widths 1 to 9 (every compiled padding: 2, 4, 8, 16), 1, 3 and 4 queries, a width off the tile, and
     the query gradient on and off. Call with ``TRITON_INTERPRET=1`` set before the kernels are imported."""
     found = []
-    for finished, n_queries, dtype, trained in (
-        (0, 1, torch.float32, False),
-        (1, 3, torch.float32, True),
-        (2, 1, torch.float32, False),
-        (3, 4, torch.bfloat16, True),
-        (4, 4, torch.float32, True),
-        (8, 1, torch.float32, False),
-        (4, 3, torch.bfloat16, False),
+    for finished, n_queries, dtype, trained, width in (
+        (0, 1, torch.float32, False, HIDDEN + 3),
+        (1, 3, torch.float32, True, HIDDEN + 3),
+        (2, 1, torch.float32, False, HIDDEN + 3),
+        (3, 4, torch.bfloat16, True, HIDDEN + 3),
+        (4, 4, torch.float32, True, HIDDEN + 3),
+        (8, 1, torch.float32, False, HIDDEN + 3),
+        (4, 3, torch.bfloat16, False, HIDDEN + 3),
+        (3, 4, torch.bfloat16, True, HIDDEN + 8),
+        (4, 1, torch.float32, False, HIDDEN + 8),
     ):
-        blocks, partial, queries, dout = _draw(finished, n_queries, hidden=HIDDEN + 3, seed=finished)
+        blocks, partial, queries, dout = _draw(finished, n_queries, hidden=width, seed=finished)
         leaves = [t.clone().requires_grad_() for t in (blocks, partial, queries)]
         out = _eager(*leaves)
         out.backward(dout)
         reference = (out.detach(), *(leaf.grad for leaf in leaves))
         inputs = [blocks.to(dtype), partial.to(dtype), queries.float()]
         inputs = [t.detach().requires_grad_(trained or index < 2) for index, t in enumerate(inputs)]
-        got = kernels.attention_residual(inputs[0], inputs[1], inputs[2], EPS, (HIDDEN + 3) ** -0.5)
+        got = kernels.attention_residual(inputs[0], inputs[1], inputs[2], EPS, width**-0.5)
         got.backward(dout.float())
         results = (got.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad if trained else None)
         # bf16 inputs are rounded before the kernel sees them: hold that case to a bf16 eager run instead.
@@ -283,21 +285,33 @@ def test_every_stack_padding_compiles_to_sm90_ptx_without_spills(stack_pad):
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
 
     pointers = {"blocks_ptr": "*bf16", "partial_ptr": "*fp32", "query_ptr": "*fp32"}
-    counts = {"n_finished": "i32", "n_queries": "i32", "hidden": "i32"}
+    counts = {"n_finished": "i32", "n_queries": "i32", "hidden_units": "i32"}
     forward = {**pointers, "out_ptr": "*fp32", "rstd_ptr": "*fp32", "weight_ptr": "*fp32", **counts}
     forward.update(eps="fp32", scale="fp32")
     backward = {**pointers, "grad_ptr": "*fp32", "rstd_ptr": "*fp32", "weight_ptr": "*fp32"}
     backward.update(dblocks_ptr="*bf16", dpartial_ptr="*fp32", dscore_ptr="*fp32", **counts, scale="fp32")
     for query_pad in (1, 4):
-        tiles = {"STACK_PAD": stack_pad, "QUERY_PAD": query_pad, "BLOCK": kernels._columns(stack_pad, query_pad)}
+        tiles = {
+            "STACK_PAD": stack_pad,
+            "QUERY_PAD": query_pad,
+            "BLOCK": kernels._columns(stack_pad, query_pad),
+            "STRIDE_SCALE": 8,
+        }
         for name, fn, signature, constexprs in (
             ("fwd", kernels._residual_fwd_kernel, forward, tiles),
             ("bwd", kernels._residual_bwd_kernel, backward, {**tiles, "STORE_DSCORE": True}),
         ):
-            source = tc.ASTSource(fn=fn, signature=signature, constexprs=constexprs)
+            attrs = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(signature.values()) if ty.startswith("*")}
+            source = tc.ASTSource(fn=fn, signature=signature, constexprs=constexprs, attrs=attrs)
             ptx = triton.compile(source, target=GPUTarget("cuda", 90, 32), options={"num_warps": 4}).asm["ptx"]
             assert ".visible .entry" in ptx, (name, stack_pad, query_pad)
             assert not re.search(r"(?:ld|st)\.local", ptx), f"{name} spilled at stack {stack_pad}, queries {query_pad}"
+            assert re.search(r"ld\.global[^\n]*\.v4\.b32", ptx), (
+                f"{name} did not vectorize loads to v4.b32 at stack {stack_pad}, queries {query_pad}"
+            )
+            assert not re.search(r"(?:ld|st)\.global[^\n]*\.b16", ptx), (
+                f"{name} emitted scalar b16 global ops at stack {stack_pad}, queries {query_pad}"
+            )
 
 
 if __name__ == "__main__":
