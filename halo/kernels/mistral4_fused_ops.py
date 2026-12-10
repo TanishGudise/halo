@@ -632,6 +632,29 @@ def _mistral4_mla_k_rot_bwd_kernel(
         tl.store(dk_rot_ptr + kr_base + half + offs_r, dk2, mask=mask_r)
 
 
+def _heads_view(batch: int, seq_len: int, n_heads: int, head_dim: int, like: torch.Tensor) -> torch.Tensor:
+    """An empty ``[B, H, S, D]`` output. Where ``D`` is a multiple of 16 it is a view of ``[B, S, H, D]`` storage, the
+    layout the flash attention wrapper transposes it back to, so its ``.contiguous()`` copies nothing. Every stride
+    the kernels take stays a multiple of 16 either way, so they compile and compute as for a contiguous output."""
+    if head_dim % 16:
+        return torch.empty((batch, n_heads, seq_len, head_dim), device=like.device, dtype=like.dtype)
+    return torch.empty((batch, seq_len, n_heads, head_dim), device=like.device, dtype=like.dtype).transpose(1, 2)
+
+
+def _strided_as_contiguous(t: torch.Tensor, ndim_strides: int) -> torch.Tensor:
+    """``t`` itself where a kernel reading it by its leading strides compiles as for ``t.contiguous()``: unit last
+    stride, 16-aligned start and leading strides that are multiples of 16 (the contiguous copy's own, since every
+    caller's last dimension is a multiple of 16). Anything else is copied, as before."""
+    if (
+        t.stride(-1) == 1
+        and t.data_ptr() % 16 == 0
+        and all(t.stride(i) % 16 == 0 for i in range(ndim_strides))
+        and t.shape[-1] % 16 == 0
+    ):
+        return t
+    return t.contiguous()
+
+
 class _FusedMistral4MLAQRoPEScale(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -650,7 +673,7 @@ class _FusedMistral4MLAQRoPEScale(torch.autograd.Function):
         cos_c = cos.contiguous()
         sin_c = sin.contiguous()
         batch, seq_len, n_heads, qk_dim = q_c.shape
-        out = torch.empty((batch, n_heads, seq_len, qk_dim), device=q_c.device, dtype=q_c.dtype)
+        out = _heads_view(batch, seq_len, n_heads, qk_dim, q_c)
 
         has_scale = llama4_beta is not None and orig_max_pos is not None and float(llama4_beta) != 0.0
         if has_scale:
@@ -704,7 +727,7 @@ class _FusedMistral4MLAQRoPEScale(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         cos_c, sin_c, pos_c = ctx.saved_tensors
-        do_c = grad_out.contiguous()
+        do_c = _strided_as_contiguous(grad_out, 3)
         batch, seq_len, n_heads, qk_dim = ctx.q_shape
         dq = torch.empty((batch, seq_len, n_heads, qk_dim), device=do_c.device, dtype=do_c.dtype)
         has_scale = ctx.has_scale
@@ -755,14 +778,12 @@ class _FusedMistral4MLAKRoPEExpand(torch.autograd.Function):
         rope_interleave: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         kv_c = kv_b.contiguous()
-        kr_c = k_rot.contiguous()
+        kr_c = _strided_as_contiguous(k_rot, 2)
         cos_c = cos.contiguous()
         sin_c = sin.contiguous()
         batch, seq_len, n_heads, _ = kv_c.shape
-        k_out = torch.empty(
-            (batch, n_heads, seq_len, qk_nope_head_dim + qk_rope_head_dim), device=kv_c.device, dtype=kv_c.dtype
-        )
-        v_out = torch.empty((batch, n_heads, seq_len, v_head_dim), device=kv_c.device, dtype=kv_c.dtype)
+        k_out = _heads_view(batch, seq_len, n_heads, qk_nope_head_dim + qk_rope_head_dim, kv_c)
+        v_out = _heads_view(batch, seq_len, n_heads, v_head_dim, kv_c)
 
         if batch * seq_len * n_heads > 0:
             _mistral4_mla_k_rope_expand_fwd_kernel[(batch * seq_len, n_heads)](
@@ -808,8 +829,8 @@ class _FusedMistral4MLAKRoPEExpand(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_k: torch.Tensor, grad_v: torch.Tensor):
         cos_c, sin_c = ctx.saved_tensors
-        dk_c = grad_k.contiguous()
-        dv_c = grad_v.contiguous()
+        dk_c = _strided_as_contiguous(grad_k, 3)
+        dv_c = _strided_as_contiguous(grad_v, 3)
         batch, seq_len, n_heads, kv_dim = ctx.kv_shape
         dkv_b = torch.empty((batch, seq_len, n_heads, kv_dim), device=dk_c.device, dtype=dk_c.dtype)
         dk_rot = torch.empty((batch, seq_len, ctx.qk_rope_head_dim), device=dk_c.device, dtype=ctx.kr_dtype)

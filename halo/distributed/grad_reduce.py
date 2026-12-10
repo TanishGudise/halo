@@ -55,6 +55,45 @@ def reduce_grad(
         grad.copy_(t)
 
 
+class PendingGradReduce(NamedTuple):
+    """An in-place gradient all-reduce issued by :func:`start_grad_reduce` and not yet waited on."""
+
+    grad: torch.Tensor
+    work: dist.Work
+    divisor: float | None
+    stream: torch.cuda.Stream | None
+
+
+def start_grad_reduce(
+    grad: torch.Tensor,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> PendingGradReduce | None:
+    """Issue :func:`reduce_grad`'s all-reduce without waiting on it, where it reduces ``grad`` itself (contiguous and
+    no fp32 upcast, so no buffer outlives the call); None, issuing nothing, otherwise. :func:`finish_grad_reduce`
+    then waits on the current stream of this call and divides, so the result is reduce_grad's to the bit."""
+    if not grad.is_contiguous() or (fp32 and grad.dtype != torch.float32):
+        return None
+    stream = torch.cuda.current_stream(grad.device) if grad.is_cuda else None
+    work = dist.all_reduce(grad, op=op, group=group, async_op=True)
+    return PendingGradReduce(grad, work, divisor, stream)
+
+
+def finish_grad_reduce(pending: PendingGradReduce) -> None:
+    """Wait on ``pending`` and divide, on the stream it was issued from, as :func:`reduce_grad` does after its own
+    synchronous all-reduce."""
+    if pending.stream is None:
+        pending.work.wait()
+        _scale_and_write_back(pending.grad, pending.grad, pending.divisor)
+        return
+    with torch.cuda.stream(pending.stream):
+        pending.work.wait()
+        _scale_and_write_back(pending.grad, pending.grad, pending.divisor)
+
+
 class SumAcrossGroup(torch.autograd.Function):
     """In-place SUM all-reduce in forward, identity backward, for a partial output each rank of ``group`` holds a share
     of (a rowwise TP linear's, expert-TP's combined MoE output). Hand it a tensor nothing else reads."""
