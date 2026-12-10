@@ -74,6 +74,9 @@ rollout_max_episode_tokens: 12288
 # prompt 3,072 + sampled 12,288 + observations 16 x 3,500 + framing ~1,024 + tools ~1,500 = ~73.9k worst case; the
 # recipe's 73,728 leaves such a row out as a zero-weight row, which the smoke reports (sampling/rows_over_cap_frac).
 max_train_row_tokens: 73728
+# Log-probs in vocab chunks, as bugfix_rl/budget/PLAN.md:110 sets: the full-logits loss forward ran GPU 0 out of
+# memory at Arm B step 22 (76.7 GiB allocated) on a long packed round. Same log-probs, bounded memory.
+use_chunked_grpo_logprobs: true
 request_timeout: 180.0
 # A stuck sandbox can stall a whole step; 10 minutes covers 16 turns plus both grades at the A14 screen's pace.
 episode_timeout: 600.0
