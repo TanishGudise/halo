@@ -6,8 +6,10 @@ checkpointing bit for bit.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
+import threading
 from typing import Any
 
 import torch
@@ -118,8 +120,28 @@ def sac_policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
     return CheckpointPolicy.PREFER_RECOMPUTE
 
 
+_sac_state = threading.local()
+
+
+def is_sac_active() -> bool:
+    """True while a selective-checkpoint save or recompute pass is active on this thread."""
+    return bool(getattr(_sac_state, "active", False))
+
+
+@contextlib.contextmanager
+def _sac_active_scope(inner):
+    prev = getattr(_sac_state, "active", False)
+    _sac_state.active = True
+    try:
+        with inner:
+            yield
+    finally:
+        _sac_state.active = prev
+
+
 def _context_fn():
-    return create_selective_checkpoint_contexts(sac_policy)
+    save_ctx, recompute_ctx = create_selective_checkpoint_contexts(sac_policy)
+    return _sac_active_scope(save_ctx), _sac_active_scope(recompute_ctx)
 
 
 _sac_checkpoint = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=False, context_fn=_context_fn))

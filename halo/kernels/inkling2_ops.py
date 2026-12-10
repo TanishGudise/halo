@@ -108,6 +108,7 @@ def _dual_rms_norm_cat_bwd_kernel(
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr = False,
+    ACCUMULATE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     in_base = row * HIDDEN_SIZE
@@ -130,8 +131,17 @@ def _dual_rms_norm_cat_bwd_kernel(
         mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         scale_h = tl.sum(gh * hv, axis=0) * rstd_h * rstd_h * inv_n
         scale_m = tl.sum(gm * mv, axis=0) * rstd_m * rstd_m * inv_n
-        tl.store(dh_ptr + in_base + cols, rstd_h * (gh - hv * scale_h), mask=mask, eviction_policy="evict_first")
-        tl.store(dm_ptr + in_base + cols, rstd_m * (gm - mv * scale_m), mask=mask, eviction_policy="evict_first")
+        dh_val = rstd_h * (gh - hv * scale_h)
+        dm_val = rstd_m * (gm - mv * scale_m)
+        if ACCUMULATE:
+            dh_val += tl.load(dh_ptr + in_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dm_val += tl.load(dm_ptr + in_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        tl.store(dh_ptr + in_base + cols, dh_val, mask=mask, eviction_policy="evict_first")
+        tl.store(dm_ptr + in_base + cols, dm_val, mask=mask, eviction_policy="evict_first")
         return
 
     dot_h = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -156,8 +166,13 @@ def _dual_rms_norm_cat_bwd_kernel(
         gm = tl.load(dout_ptr + out_base + HIDDEN_SIZE + cols, mask=mask, other=0.0).to(tl.float32)
         hv = tl.load(h_ptr + h_base + cols, mask=mask, other=0.0).to(tl.float32)
         mv = tl.load(m_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(dh_ptr + in_base + cols, rstd_h * (gh - hv * scale_h), mask=mask)
-        tl.store(dm_ptr + in_base + cols, rstd_m * (gm - mv * scale_m), mask=mask)
+        dh_val = rstd_h * (gh - hv * scale_h)
+        dm_val = rstd_m * (gm - mv * scale_m)
+        if ACCUMULATE:
+            dh_val += tl.load(dh_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+            dm_val += tl.load(dm_ptr + in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dh_ptr + in_base + cols, dh_val, mask=mask)
+        tl.store(dm_ptr + in_base + cols, dm_val, mask=mask)
 
 
 def _dual_norm_launch_cfg(hidden_size: int) -> tuple[int, bool, int]:
@@ -334,9 +349,210 @@ def fused_message_gate_mix(
     return _FusedMessageGateMix.apply(raw_gates, hidden_states, message)
 
 
+class _FusedMessageGate(torch.autograd.Function):
+    """Single-autograd ``MessageGate``: fuses ``dual_rms_norm_cat``, ``down_proj``, packed ``forget/message`` GEMM, and
+    ``message_gate_mix`` so backward accumulates ``dh``/``dm`` in-place inside ``_dual_rms_norm_cat_bwd_kernel`` without
+    duplicate-input ``aten::add`` kernels or extra gradient allocations."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        message: torch.Tensor,
+        down_weight: torch.Tensor,
+        packed_gate_weight: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hidden_size = orig_shape[-1]
+        h_2d = _strided_rows(hidden_states)
+        m_2d = _strided_rows(message)
+        n_rows = h_2d.shape[0]
+        down_dtype = down_weight.dtype
+        gate_dtype = packed_gate_weight.dtype
+
+        normed_cat = torch.empty((n_rows, 2 * hidden_size), device=h_2d.device, dtype=down_dtype)
+        rstd_h = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
+        rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
+        if n_rows > 0 and hidden_size > 0:
+            block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
+                h_2d, m_2d, normed_cat, rstd_h, rstd_m, float(eps), h_2d.stride(0), m_2d.stride(0),
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
+            )  # fmt: skip
+
+        # Use torch.mm so SAC's TorchDispatchMode sees contraction K = 2*H >= 2048 and saves gate_hidden.
+        gate_hidden = torch.mm(normed_cat, down_weight.t())
+        gate_in = gate_hidden if gate_hidden.dtype == gate_dtype else gate_hidden.to(gate_dtype)
+        raw_gates = torch.mm(gate_in, packed_gate_weight.t())
+
+        out = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=torch.float32)
+        if n_rows > 0 and hidden_size > 0:
+            mix_block = _MSG_GATE_BLOCK if hidden_size >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+            grid = (n_rows, triton.cdiv(hidden_size, mix_block))
+            _message_gate_mix_fwd_kernel[grid](
+                raw_gates, h_2d, m_2d, out, hidden_size, h_2d.stride(0), m_2d.stride(0), BLOCK_H=mix_block, num_warps=4
+            )
+
+        need_down_w = bool(ctx.needs_input_grad[2])
+        need_gate_w = bool(ctx.needs_input_grad[3])
+        ctx.orig_shape = orig_shape
+        ctx.save_for_backward(
+            h_2d,
+            m_2d,
+            rstd_h,
+            rstd_m,
+            raw_gates,
+            down_weight,
+            packed_gate_weight,
+            normed_cat if need_down_w else None,
+            gate_in if need_gate_w else None,
+        )
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        h_2d, m_2d, rstd_h, rstd_m, raw_gates, down_w, gate_w, normed_cat, gate_in = ctx.saved_tensors
+        n_rows, hidden_size = h_2d.shape
+        dout = grad_out.contiguous().view(n_rows, hidden_size)
+        dg = torch.empty_like(raw_gates)
+        dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
+        dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
+        if n_rows > 0 and hidden_size > 0:
+            mix_block = _MSG_GATE_BLOCK if hidden_size >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+            grid = (n_rows, triton.cdiv(hidden_size, mix_block))
+            _message_gate_mix_bwd_kernel[grid](
+                dout, raw_gates, h_2d, m_2d, dg, dh, dm, hidden_size, h_2d.stride(0), m_2d.stride(0),
+                BLOCK_H=mix_block, num_warps=4,
+            )  # fmt: skip
+
+        d_gate_w = torch.mm(dg.t(), gate_in) if ctx.needs_input_grad[3] else None
+        d_gate_in = torch.mm(dg, gate_w)
+        d_gate_h = d_gate_in if d_gate_in.dtype == down_w.dtype else d_gate_in.to(down_w.dtype)
+        d_down_w = torch.mm(d_gate_h.t(), normed_cat) if ctx.needs_input_grad[2] else None
+        d_normed_cat = torch.mm(d_gate_h, down_w)
+
+        if n_rows > 0 and hidden_size > 0:
+            block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
+                d_normed_cat, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0), m_2d.stride(0),
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, ACCUMULATE=True,
+                num_warps=num_warps,
+            )  # fmt: skip
+
+        return (
+            dh.view(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
+            dm.view(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
+            d_down_w,
+            d_gate_w,
+            None,
+        )
+
+
+def fused_message_gate(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    down_weight: torch.Tensor,
+    packed_gate_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Single-autograd fused ``MessageGate`` avoiding duplicate-input ``aten::add`` in backward."""
+    return _FusedMessageGate.apply(hidden_states, message, down_weight, packed_gate_weight, eps)
+
+
+@triton.jit(do_not_specialize=["hidden_units"])
+def _stack4_last2_kernel(
+    g0_ptr,
+    g1_ptr,
+    g2_ptr,
+    g3_ptr,
+    out_ptr,
+    hidden_units,
+    BLOCK_H: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Interleave four ``[N, H]`` tensors into ``[N, 4, H]`` in one 128-bit ``v4.b32`` streaming pass."""
+    row = tl.program_id(0).to(tl.int64)
+    lane = tl.program_id(1).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+    cols = tl.program_id(2).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = cols < hidden
+    in_offs = row * hidden + cols
+    out_offs = (row * 4 + lane) * hidden + cols
+    if lane == 0:
+        val = tl.load(g0_ptr + in_offs, mask=mask, other=0.0, eviction_policy="evict_first")
+    elif lane == 1:
+        val = tl.load(g1_ptr + in_offs, mask=mask, other=0.0, eviction_policy="evict_first")
+    elif lane == 2:
+        val = tl.load(g2_ptr + in_offs, mask=mask, other=0.0, eviction_policy="evict_first")
+    else:
+        val = tl.load(g3_ptr + in_offs, mask=mask, other=0.0, eviction_policy="evict_first")
+    tl.store(out_ptr + out_offs, val, mask=mask, eviction_policy="evict_first")
+
+
+class _FastUnbind4(torch.autograd.Function):
+    """Zero-copy ``messages.unbind(-2)`` on ``[..., 4, H]`` with a 128-bit ``v4.b32`` Triton backward stack."""
+
+    @staticmethod
+    def forward(ctx, messages: torch.Tensor):
+        ctx.orig_shape = messages.shape
+        ctx.dtype = messages.dtype
+        ctx.device = messages.device
+        return messages.unbind(-2)
+
+    @staticmethod
+    def backward(
+        ctx, g0: torch.Tensor | None, g1: torch.Tensor | None, g2: torch.Tensor | None, g3: torch.Tensor | None
+    ):
+        shape = ctx.orig_shape
+        lead = shape[:-2]
+        hidden = shape[-1]
+        slice_shape = (*lead, hidden)
+        grads = [
+            torch.zeros(slice_shape, device=ctx.device, dtype=ctx.dtype) if g is None else g.contiguous()
+            for g in (g0, g1, g2, g3)
+        ]
+        n_rows = grads[0].numel() // hidden if hidden > 0 else 0
+        if (
+            grads[0].is_cuda
+            and n_rows > 0
+            and hidden > 0
+            and hidden % 8 == 0
+            and all(g.dtype == ctx.dtype and g.data_ptr() % 16 == 0 for g in grads)
+        ):
+            out = torch.empty((n_rows, 4, hidden), device=ctx.device, dtype=ctx.dtype)
+            block_h = _MSG_GATE_BLOCK if hidden >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+            grid = (n_rows, 4, triton.cdiv(hidden, block_h))
+            _stack4_last2_kernel[grid](
+                grads[0], grads[1], grads[2], grads[3], out, hidden // 8, BLOCK_H=block_h, STRIDE_SCALE=8, num_warps=4
+            )
+            return out.view(shape)
+        return torch.stack(grads, dim=-2)
+
+
+def fast_unbind4(messages: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``messages.unbind(-2)`` on ``[..., 4, H]`` with a fused 128-bit Triton backward stack on CUDA."""
+    return _FastUnbind4.apply(messages)
+
+
 # ---------------------------------------------------------------------------
 # P4: Fused L2Clip / ScaledL2Clip / LogScaledL2Clip
 # ---------------------------------------------------------------------------
+
+
+def _strided_4d_heads(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Return ``(t, tok_stride)`` for a ``[B, S, H, D]`` tensor whose rows are evenly strided per token (e.g., packed
+    Q/Rel slices stay zero-copy), copying only when no such view exists."""
+    batch_size, seq_len, num_heads, head_dim = tensor.shape
+    if (
+        tensor.ndim == 4
+        and tensor.stride(3) == 1
+        and tensor.stride(2) == head_dim
+        and (batch_size <= 1 or tensor.stride(0) == seq_len * tensor.stride(1))
+    ):
+        return tensor, int(tensor.stride(1))
+    contig = tensor.contiguous()
+    return contig, num_heads * head_dim
 
 
 @triton.jit(
@@ -345,6 +561,7 @@ def fused_message_gate_mix(
         "seq_len",
         "num_heads",
         "head_dim_units",
+        "x_tok_stride_units",
         "pos_rows",
         "threshold",
         "log_alpha",
@@ -361,6 +578,7 @@ def _l2_clip_fwd_kernel(
     seq_len,
     num_heads,
     head_dim_units,
+    x_tok_stride_units,
     pos_rows,
     threshold,
     log_alpha,
@@ -376,6 +594,7 @@ def _l2_clip_fwd_kernel(
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
     head_dim = head_dim_units * STRIDE_SCALE
+    x_tok_stride = x_tok_stride_units * STRIDE_SCALE
     h = rows % num_heads
     tok = rows // num_heads
     b = tok // seq_len
@@ -383,9 +602,10 @@ def _l2_clip_fwd_kernel(
 
     d_offs = tl.arange(0, BLOCK_D)
     mask = row_mask[:, None] if EXACT_D else (row_mask[:, None] & (d_offs < head_dim)[None, :])
+    x_offs = tok[:, None] * x_tok_stride + h[:, None] * head_dim + d_offs[None, :]
 
     x = tl.load(
-        x_ptr + rows[:, None] * head_dim + d_offs[None, :],
+        x_ptr + x_offs,
         mask=mask,
         other=0.0,
         eviction_policy="evict_first",
@@ -421,6 +641,7 @@ def _l2_clip_fwd_kernel(
         "seq_len",
         "num_heads",
         "head_dim_units",
+        "x_tok_stride_units",
         "pos_rows",
         "threshold",
         "log_alpha",
@@ -438,6 +659,7 @@ def _l2_clip_bwd_dx_kernel(
     seq_len,
     num_heads,
     head_dim_units,
+    x_tok_stride_units,
     pos_rows,
     threshold,
     log_alpha,
@@ -452,6 +674,7 @@ def _l2_clip_bwd_dx_kernel(
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
     head_dim = head_dim_units * STRIDE_SCALE
+    x_tok_stride = x_tok_stride_units * STRIDE_SCALE
     h = rows % num_heads
     tok = rows // num_heads
     b = tok // seq_len
@@ -460,6 +683,7 @@ def _l2_clip_bwd_dx_kernel(
     d_offs = tl.arange(0, BLOCK_D)
     mask = row_mask[:, None] if EXACT_D else (row_mask[:, None] & (d_offs < head_dim)[None, :])
     offs = rows[:, None] * head_dim + d_offs[None, :]
+    x_offs = tok[:, None] * x_tok_stride + h[:, None] * head_dim + d_offs[None, :]
 
     dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if HAS_LOG_SCALE:
@@ -470,7 +694,7 @@ def _l2_clip_bwd_dx_kernel(
     else:
         g = dy
 
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x = tl.load(x_ptr + x_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if HAS_SCALE:
         sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
         v = x * sc
@@ -501,24 +725,24 @@ class _FusedL2Clip(torch.autograd.Function):
         log_alpha: float,
         log_n_floor: float,
     ) -> torch.Tensor:
-        x_c = x.contiguous()
-        batch_size, seq_len, num_heads, head_dim = x_c.shape
+        x_s, x_tok_stride = _strided_4d_heads(x)
+        batch_size, seq_len, num_heads, head_dim = x_s.shape
         n_rows = batch_size * seq_len * num_heads
         block_d = triton.next_power_of_2(head_dim)
         rows_per_program = max(1, _L2_CLIP_TILE // block_d)
-        stride_scale = 8 if head_dim % 8 == 0 else 1
+        stride_scale = 8 if (head_dim % 8 == 0 and x_tok_stride % 8 == 0 and x_s.data_ptr() % 16 == 0) else 1
         exact_d = head_dim == block_d
         has_scale = scale is not None
         has_log_scale = position_ids is not None and log_alpha != 0.0
-        scale_c = scale.contiguous() if has_scale else x_c
-        pos_c = position_ids.contiguous() if has_log_scale else x_c
+        scale_c = scale.contiguous() if has_scale else x_s
+        pos_c = position_ids.contiguous() if has_log_scale else x_s
         pos_rows = int(position_ids.shape[0]) if has_log_scale else 1
 
-        out = torch.empty_like(x_c)
-        norms = torch.empty((n_rows,), device=x_c.device, dtype=torch.float32)
+        out = torch.empty((batch_size, seq_len, num_heads, head_dim), device=x_s.device, dtype=x_s.dtype)
+        norms = torch.empty((n_rows,), device=x_s.device, dtype=torch.float32)
         if n_rows > 0 and head_dim > 0:
             _l2_clip_fwd_kernel[(triton.cdiv(n_rows, rows_per_program),)](
-                x_c,
+                x_s,
                 scale_c,
                 pos_c,
                 out,
@@ -527,6 +751,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 seq_len,
                 num_heads,
                 head_dim // stride_scale,
+                x_tok_stride // stride_scale,
                 pos_rows,
                 float(threshold),
                 float(log_alpha),
@@ -547,17 +772,19 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.block_d = block_d
         ctx.rows_per_program = rows_per_program
         ctx.stride_scale = stride_scale
+        ctx.x_tok_stride = x_tok_stride
         ctx.exact_d = exact_d
         ctx.pos_rows = pos_rows
-        ctx.save_for_backward(x_c, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
+        ctx.save_for_backward(x_s, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_c, scale_c, pos_c, norms = ctx.saved_tensors
+        x_s, scale_c, pos_c, norms = ctx.saved_tensors
         dy = grad_out.contiguous()
         batch_size, seq_len, num_heads, head_dim = dy.shape
         n_rows = batch_size * seq_len * num_heads
+        stride_scale = ctx.stride_scale if dy.data_ptr() % 16 == 0 else 1
 
         dx = None
         if ctx.needs_input_grad[0]:
@@ -565,7 +792,7 @@ class _FusedL2Clip(torch.autograd.Function):
             if n_rows > 0 and head_dim > 0:
                 _l2_clip_bwd_dx_kernel[(triton.cdiv(n_rows, ctx.rows_per_program),)](
                     dy,
-                    x_c,
+                    x_s,
                     scale_c if ctx.has_scale else dy,
                     pos_c if ctx.has_log_scale else dy,
                     norms,
@@ -573,7 +800,8 @@ class _FusedL2Clip(torch.autograd.Function):
                     n_rows,
                     seq_len,
                     num_heads,
-                    head_dim // ctx.stride_scale,
+                    head_dim // stride_scale,
+                    ctx.x_tok_stride // stride_scale,
                     ctx.pos_rows,
                     ctx.threshold,
                     ctx.log_alpha,
@@ -582,7 +810,7 @@ class _FusedL2Clip(torch.autograd.Function):
                     BLOCK_D=ctx.block_d,
                     HAS_SCALE=ctx.has_scale,
                     HAS_LOG_SCALE=ctx.has_log_scale,
-                    STRIDE_SCALE=ctx.stride_scale,
+                    STRIDE_SCALE=stride_scale,
                     EXACT_D=ctx.exact_d,
                 )
 
@@ -592,14 +820,14 @@ class _FusedL2Clip(torch.autograd.Function):
             if ctx.has_log_scale:
                 tau = 1.0 + ctx.log_alpha * torch.log(((pos_c + 1).float() / ctx.log_n_floor).clamp(min=1.0))
                 g = g * tau[..., None, None]
-            v = x_c.float() * scale_c.float()
+            v = x_s.float() * scale_c.float()
             r = norms.view(batch_size, seq_len, num_heads, 1)
             ratio = ctx.threshold / (r + 1e-6)
             clipped = ratio < 1.0
             dot = (g * v).sum(dim=-1, keepdim=True)
             denom = (r * (r + 1e-6)).clamp(min=1e-12)
             dv = torch.where(clipped, ratio * g - (ratio / denom) * dot * v, g)
-            d_scale = (dv * x_c.float()).sum(dim=(0, 1)).to(scale_c.dtype)
+            d_scale = (dv * x_s.float()).sum(dim=(0, 1)).to(scale_c.dtype)
 
         return dx, d_scale, None, None, None, None
 
@@ -784,6 +1012,381 @@ def fused_lora_scaled_addmm(
     return _FusedLoraScaledAddmm.apply(base_out, h_a, lora_b_weight, scaling)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "total_w_units",
+        "w0_u",
+        "w1_u",
+        "w2_u",
+        "w3_u",
+        "w4_u",
+        "w5_u",
+        "o1_u",
+        "o2_u",
+        "o3_u",
+        "o4_u",
+        "o5_u",
+        "b1",
+        "b2",
+        "b3",
+        "b4",
+        "b5",
+    ]
+)
+def _pack_last_dim_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    out_ptr,
+    total_w_units,
+    w0_u,
+    w1_u,
+    w2_u,
+    w3_u,
+    w4_u,
+    w5_u,
+    o1_u,
+    o2_u,
+    o3_u,
+    o4_u,
+    o5_u,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    BLOCK: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+    NUM_SLICES: tl.constexpr = 6,
+):
+    """Pack 4 or 6 contiguous ``[N, w_i]`` tensors into ``[N, sum(w_i)]`` in one 128-bit ``v4.b32`` launch."""
+    row = tl.program_id(0).to(tl.int64)
+    pid_b = tl.program_id(1)
+    total_w = total_w_units * STRIDE_SCALE
+    out_row = out_ptr + row * total_w
+    if pid_b < b1:
+        w = w0_u * STRIDE_SCALE
+        cols = pid_b.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p0 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + cols, val, mask=mask, eviction_policy="evict_first")
+    elif pid_b < b2:
+        w = w1_u * STRIDE_SCALE
+        off = o1_u * STRIDE_SCALE
+        cols = (pid_b - b1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p1 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + off + cols, val, mask=mask, eviction_policy="evict_first")
+    elif pid_b < b3:
+        w = w2_u * STRIDE_SCALE
+        off = o2_u * STRIDE_SCALE
+        cols = (pid_b - b2).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p2 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + off + cols, val, mask=mask, eviction_policy="evict_first")
+    elif NUM_SLICES == 4 or pid_b < b4:
+        w = w3_u * STRIDE_SCALE
+        off = o3_u * STRIDE_SCALE
+        cols = (pid_b - b3).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p3 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + off + cols, val, mask=mask, eviction_policy="evict_first")
+    elif pid_b < b5:
+        w = w4_u * STRIDE_SCALE
+        off = o4_u * STRIDE_SCALE
+        cols = (pid_b - b4).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p4 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + off + cols, val, mask=mask, eviction_policy="evict_first")
+    else:
+        w = w5_u * STRIDE_SCALE
+        off = o5_u * STRIDE_SCALE
+        cols = (pid_b - b5).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < w
+        val = tl.load(p5 + row * w + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_row + off + cols, val, mask=mask, eviction_policy="evict_first")
+
+
+def _pack_last_dim_fast(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """Fast 128-bit ``v4.b32`` concatenation along dim -1 for 4 or 6 contiguous 2D CUDA tensors, else ``torch.cat``."""
+    num = len(tensors)
+    if num not in (4, 6):
+        return torch.cat(tensors, dim=-1)
+    n_rows = tensors[0].shape[0]
+    dtype = tensors[0].dtype
+    widths = [t.shape[1] for t in tensors]
+    if not (
+        tensors[0].is_cuda
+        and n_rows > 0
+        and all(
+            t.dtype == dtype and t.is_contiguous() and w > 0 and w % 8 == 0 and t.data_ptr() % 16 == 0
+            for t, w in zip(tensors, widths, strict=True)
+        )
+    ):
+        return torch.cat(tensors, dim=-1)
+
+    total_w = sum(widths)
+    out = torch.empty((n_rows, total_w), device=tensors[0].device, dtype=dtype)
+    block = _GATE_BLOCK
+    offs = [0]
+    for w in widths[:-1]:
+        offs.append(offs[-1] + w)
+    blks = [triton.cdiv(w, block) for w in widths]
+    b_pref = [0]
+    for b in blks:
+        b_pref.append(b_pref[-1] + b)
+    total_blks = b_pref[-1]
+
+    p = tensors + [tensors[0]] * (6 - num)
+    wu = [w // 8 for w in widths] + [0] * (6 - num)
+    ou = [o // 8 for o in offs] + [0] * (6 - num)
+    bp = b_pref + [total_blks] * (7 - len(b_pref))
+    _pack_last_dim_kernel[(n_rows, total_blks)](
+        p[0], p[1], p[2], p[3], p[4], p[5], out,
+        total_w // 8,
+        wu[0], wu[1], wu[2], wu[3], wu[4], wu[5],
+        ou[1], ou[2], ou[3], ou[4], ou[5],
+        bp[1], bp[2], bp[3], bp[4], bp[5],
+        BLOCK=block, STRIDE_SCALE=8, NUM_SLICES=num, num_warps=4,
+    )  # fmt: skip
+    return out
+
+
+class _FusedLoraLinear(torch.autograd.Function):
+    """Zero-copy ``F.linear(x, base_w) + scaling * F.linear(F.linear(x, lora_a), lora_b)`` using in-place ``addmm_``.
+    SAC-safe: when selective checkpointing is active with ``x.shape[-1] >= SAC_MIN_CONTRACTION`` (so SAC caches
+    ``base_2d`` and forbids mutating it), uses out-of-place ``torch.addmm`` while keeping fused ``d_x.addmm_`` bwd."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_weight: torch.Tensor,
+        lora_a_weight: torch.Tensor,
+        lora_b_weight: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        from halo.models.families.inkling2_sac import SAC_MIN_CONTRACTION, is_sac_active  # noqa: PLC0415
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        base_2d = torch.mm(x_2d, base_weight.t())
+        a_in = x_2d if x_2d.dtype == lora_a_weight.dtype else x_2d.to(lora_a_weight.dtype)
+        h_a = torch.mm(a_in, lora_a_weight.t())
+
+        h_a_b = h_a if h_a.dtype == base_2d.dtype else h_a.to(base_2d.dtype)
+        b_w = lora_b_weight if lora_b_weight.dtype == base_2d.dtype else lora_b_weight.to(base_2d.dtype)
+        sac_cached = is_sac_active() and x_2d.shape[-1] >= SAC_MIN_CONTRACTION
+        if sac_cached:
+            out_2d = torch.addmm(base_2d, h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+        else:
+            out_2d = base_2d.addmm_(h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+
+        ctx.scaling = float(scaling)
+        ctx.orig_shape = orig_shape
+        ctx.save_for_backward(x_2d, base_weight, lora_a_weight, lora_b_weight, h_a)
+        return out_2d.view(*orig_shape[:-1], base_weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, base_w, lora_a, lora_b, h_a = ctx.saved_tensors
+        g_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        scaling = ctx.scaling
+
+        d_x = torch.mm(g_2d, base_w) if ctx.needs_input_grad[0] else None
+        b_g = lora_b if lora_b.dtype == g_2d.dtype else lora_b.to(g_2d.dtype)
+        d_h_a = torch.mm(g_2d, b_g).mul_(scaling)
+        if d_x is not None:
+            d_x.addmm_(
+                d_h_a if d_h_a.dtype == d_x.dtype else d_h_a.to(d_x.dtype),
+                lora_a if lora_a.dtype == d_x.dtype else lora_a.to(d_x.dtype),
+                beta=1.0,
+                alpha=1.0,
+            )
+            d_x = d_x.view(ctx.orig_shape)
+        d_a = None
+        if ctx.needs_input_grad[2]:
+            d_h_a_a = d_h_a if d_h_a.dtype == lora_a.dtype else d_h_a.to(lora_a.dtype)
+            x_a = x_2d if x_2d.dtype == lora_a.dtype else x_2d.to(lora_a.dtype)
+            d_a = torch.mm(d_h_a_a.t(), x_a)
+        d_b = None
+        if ctx.needs_input_grad[3]:
+            g_b = g_2d if g_2d.dtype == lora_b.dtype else g_2d.to(lora_b.dtype)
+            h_b = h_a if h_a.dtype == lora_b.dtype else h_a.to(lora_b.dtype)
+            d_b = torch.mm(g_b.t(), h_b).mul_(scaling)
+        return d_x, None, d_a, d_b, None
+
+
+def fused_lora_linear(
+    x: torch.Tensor,
+    base_weight: torch.Tensor,
+    lora_a_weight: torch.Tensor,
+    lora_b_weight: torch.Tensor,
+    scaling: float,
+) -> torch.Tensor:
+    """Zero-copy frozen-base + LoRA linear using in-place ``addmm_`` forward and fused ``d_x.addmm_`` backward."""
+    return _FusedLoraLinear.apply(x, base_weight, lora_a_weight, lora_b_weight, scaling)
+
+
+class _FusedPackedBaseWithLora(torch.autograd.Function):
+    """Zero-copy packed frozen base GEMM + packed LoRA-A GEMM + in-place column-slice LoRA-B ``addmm_``, with a
+    128-bit ``v4.b32`` Triton backward gradient packer replacing PyTorch's ``SplitWithSizesBackward0``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        packed_base_w: torch.Tensor,
+        sizes: tuple[int, ...],
+        lora_indices: tuple[int, ...],
+        scalings: tuple[float, ...],
+        *lora_ab: torch.Tensor,
+    ):
+        from halo.models.families.inkling2_sac import SAC_MIN_CONTRACTION, is_sac_active  # noqa: PLC0415
+
+        n_lora = len(lora_indices)
+        lora_a_list = lora_ab[:n_lora]
+        lora_b_list = lora_ab[n_lora:]
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        packed_2d = torch.mm(x_2d, packed_base_w.t())
+
+        packed_a = torch.cat(lora_a_list, dim=0)
+        a_in = x_2d if x_2d.dtype == packed_a.dtype else x_2d.to(packed_a.dtype)
+        h_a_all = torch.mm(a_in, packed_a.t())
+
+        offsets = [0]
+        for sz in sizes:
+            offsets.append(offsets[-1] + sz)
+        ranks = [w.shape[0] for w in lora_a_list]
+        r_offs = [0]
+        for r in ranks:
+            r_offs.append(r_offs[-1] + r)
+
+        sac_cached = is_sac_active() and x_2d.shape[-1] >= SAC_MIN_CONTRACTION
+        lead = orig_shape[:-1]
+        if not sac_cached:
+            for slot, idx in enumerate(lora_indices):
+                c0, c1 = offsets[idx], offsets[idx + 1]
+                r0, r1 = r_offs[slot], r_offs[slot + 1]
+                h_a_i = h_a_all[:, r0:r1]
+                if h_a_i.dtype != packed_2d.dtype:
+                    h_a_i = h_a_i.to(packed_2d.dtype)
+                b_w = lora_b_list[slot]
+                if b_w.dtype != packed_2d.dtype:
+                    b_w = b_w.to(packed_2d.dtype)
+                packed_2d[:, c0:c1].addmm_(h_a_i, b_w.t(), beta=1.0, alpha=float(scalings[slot]))
+            outputs = packed_2d.view(*lead, offsets[-1]).split(sizes, dim=-1)
+        else:
+            out_list = list(packed_2d.view(*lead, offsets[-1]).split(sizes, dim=-1))
+            for slot, idx in enumerate(lora_indices):
+                c0, c1 = offsets[idx], offsets[idx + 1]
+                r0, r1 = r_offs[slot], r_offs[slot + 1]
+                h_a_i = h_a_all[:, r0:r1]
+                if h_a_i.dtype != packed_2d.dtype:
+                    h_a_i = h_a_i.to(packed_2d.dtype)
+                b_w = lora_b_list[slot]
+                if b_w.dtype != packed_2d.dtype:
+                    b_w = b_w.to(packed_2d.dtype)
+                out_list[idx] = torch.addmm(
+                    packed_2d[:, c0:c1], h_a_i, b_w.t(), beta=1.0, alpha=float(scalings[slot])
+                ).view(*lead, sizes[idx])
+            outputs = tuple(out_list)
+
+        ctx.orig_shape = orig_shape
+        ctx.sizes = sizes
+        ctx.lora_indices = lora_indices
+        ctx.scalings = scalings
+        ctx.ranks = tuple(ranks)
+        ctx.save_for_backward(x_2d, packed_base_w, packed_a, h_a_all, *lora_b_list)
+        return outputs
+
+    @staticmethod
+    def backward(ctx, *grad_outs: torch.Tensor | None):
+        x_2d, packed_base_w, packed_a, h_a_all, *lora_b_list = ctx.saved_tensors
+        n_rows = x_2d.shape[0]
+        sizes = ctx.sizes
+        lora_indices = ctx.lora_indices
+        scalings = ctx.scalings
+        ranks = ctx.ranks
+        n_lora = len(lora_indices)
+
+        g_list: list[torch.Tensor] = []
+        for g, sz in zip(grad_outs, sizes, strict=True):
+            if g is None:
+                g_list.append(torch.zeros((n_rows, sz), device=x_2d.device, dtype=packed_base_w.dtype))
+            else:
+                g_list.append(g.contiguous().view(n_rows, sz))
+
+        d_x = None
+        if ctx.needs_input_grad[0]:
+            d_packed = _pack_last_dim_fast(g_list)
+            d_x = torch.mm(d_packed, packed_base_w)
+
+        r_offs = [0]
+        for r in ranks:
+            r_offs.append(r_offs[-1] + r)
+
+        d_h_a_list: list[torch.Tensor] = []
+        d_b_grads: list[torch.Tensor | None] = [None] * n_lora
+        any_d_a = any(ctx.needs_input_grad[5 + slot] for slot in range(n_lora))
+        need_d_h_a = (d_x is not None) or any_d_a
+
+        for slot, idx in enumerate(lora_indices):
+            g_i = g_list[idx]
+            b_w = lora_b_list[slot]
+            sc = float(scalings[slot])
+            if need_d_h_a:
+                b_g = b_w if b_w.dtype == g_i.dtype else b_w.to(g_i.dtype)
+                d_h_a_list.append(torch.mm(g_i, b_g).mul_(sc))
+            if ctx.needs_input_grad[5 + n_lora + slot]:
+                r0, r1 = r_offs[slot], r_offs[slot + 1]
+                g_b = g_i if g_i.dtype == b_w.dtype else g_i.to(b_w.dtype)
+                h_i = h_a_all[:, r0:r1]
+                if h_i.dtype != b_w.dtype:
+                    h_i = h_i.to(b_w.dtype)
+                d_b_grads[slot] = torch.mm(g_b.t(), h_i).mul_(sc)
+
+        d_a_grads: list[torch.Tensor | None] = [None] * n_lora
+        if need_d_h_a and d_h_a_list:
+            d_h_a_all = torch.cat(d_h_a_list, dim=-1)
+            if d_x is not None:
+                d_x.addmm_(
+                    d_h_a_all if d_h_a_all.dtype == d_x.dtype else d_h_a_all.to(d_x.dtype),
+                    packed_a if packed_a.dtype == d_x.dtype else packed_a.to(d_x.dtype),
+                    beta=1.0,
+                    alpha=1.0,
+                )
+            if any_d_a:
+                d_h_a_a = d_h_a_all if d_h_a_all.dtype == packed_a.dtype else d_h_a_all.to(packed_a.dtype)
+                x_a = x_2d if x_2d.dtype == packed_a.dtype else x_2d.to(packed_a.dtype)
+                d_a_all = torch.mm(d_h_a_a.t(), x_a)
+                for slot, d_a_i in enumerate(d_a_all.split(ranks, dim=0)):
+                    if ctx.needs_input_grad[5 + slot]:
+                        d_a_grads[slot] = d_a_i
+
+        if d_x is not None:
+            d_x = d_x.view(ctx.orig_shape)
+        return (d_x, None, None, None, None, *d_a_grads, *d_b_grads)
+
+
+def fused_packed_base_with_lora(
+    x: torch.Tensor,
+    packed_base_w: torch.Tensor,
+    sizes: tuple[int, ...],
+    lora_indices: tuple[int, ...],
+    scalings: tuple[float, ...],
+    lora_a_list: list[torch.Tensor],
+    lora_b_list: list[torch.Tensor],
+) -> tuple[torch.Tensor, ...]:
+    """Zero-copy packed frozen base + in-place LoRA ``addmm_`` with fast 128-bit ``v4.b32`` backward packing."""
+    return _FusedPackedBaseWithLora.apply(x, packed_base_w, sizes, lora_indices, scalings, *lora_a_list, *lora_b_list)
+
+
 # ---------------------------------------------------------------------------
 # P5: Fused Sigmoid Top-K Router Renorm + Atomic-Free Backward
 # ---------------------------------------------------------------------------
@@ -898,6 +1501,262 @@ def fused_sigmoid_topk_renorm(
 ) -> torch.Tensor:
     """``sigmoid(logits).gather(1, idx)`` renormalized by ``sum + 1e-20`` and scaled by ``routed_scaling_factor``."""
     return _FusedSigmoidTopKRenorm.apply(logits, topk_indices, routed_scaling_factor)
+
+
+# ---------------------------------------------------------------------------
+# Wave 8 (W8-3): BF16-input IEEE-FP32 Router GEMM + Fused TopK-Renorm + Sparse Frozen-Weight Backward
+# ---------------------------------------------------------------------------
+
+_ROUTER_MAX_EXPERTS = 256
+_ROUTER_MAX_TOPK = 16
+
+
+@triton.jit(do_not_specialize=["n_rows", "num_experts", "hidden_units"])
+def _bf16_router_logits_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    logits_ptr,
+    n_rows,
+    num_experts,
+    hidden_units,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Exact IEEE-FP32 ``x @ w.T`` reading ``x`` directly in bf16/fp16 (zero ``[N, H]`` fp32 copy)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    m_mask = offs_m < n_rows
+    n_mask = offs_n < num_experts
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, hidden, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < hidden
+        x_tile = tl.load(
+            x_ptr + offs_m[:, None] * hidden + offs_k[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        w_tile = tl.load(
+            w_ptr + offs_n[:, None] * hidden + offs_k[None, :],
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.dot(x_tile, tl.trans(w_tile), acc, input_precision="ieee")
+
+    tl.store(
+        logits_ptr + offs_m[:, None] * num_experts + offs_n[None, :],
+        acc,
+        mask=m_mask[:, None] & n_mask[None, :],
+        eviction_policy="evict_first",
+    )
+
+
+@triton.jit(do_not_specialize=["num_experts", "routed_scaling_factor"])
+def _fused_sigmoid_bias_topk_renorm_fwd_kernel(
+    logits_ptr,
+    bias_ptr,
+    indices_ptr,
+    weights_ptr,
+    num_experts,
+    routed_scaling_factor,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    E_PAD: tl.constexpr,
+    NORM_EPS: tl.constexpr,
+):
+    """Fused ``sigmoid(logits) + bias -> topk -> renorm * scale`` in one register pass (exact lowest-index tie break)."""
+    row = tl.program_id(0).to(tl.int64)
+    e_offs = tl.arange(0, E_PAD)
+    e_mask = e_offs < num_experts
+    z = tl.load(logits_ptr + row * num_experts + e_offs, mask=e_mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    b = tl.load(bias_ptr + e_offs, mask=e_mask, other=0.0).to(tl.float32)
+    s = tl.sigmoid(z)
+    sb = tl.where(e_mask, s + b, float("-inf"))
+
+    k_offs = tl.arange(0, K_PAD)
+    picked_s = tl.zeros((K_PAD,), dtype=tl.float32)
+    picked_idx = tl.zeros((K_PAD,), dtype=tl.int64)
+    for k in tl.static_range(TOP_K):
+        idx = tl.argmax(sb, axis=0)
+        pick = e_offs == idx
+        s_val = tl.sum(tl.where(pick, s, 0.0), axis=0)
+        sb = tl.where(pick, float("-inf"), sb)
+        k_pick = k_offs == k
+        picked_s = tl.where(k_pick, s_val, picked_s)
+        picked_idx = tl.where(k_pick, idx.to(tl.int64), picked_idx)
+
+    k_mask = k_offs < TOP_K
+    denom = tl.sum(tl.where(k_mask, picked_s, 0.0), axis=0) + NORM_EPS
+    w = tl.div_rn(picked_s, denom) * routed_scaling_factor
+    tl.store(indices_ptr + row * TOP_K + k_offs, picked_idx, mask=k_mask)
+    tl.store(weights_ptr + row * TOP_K + k_offs, w, mask=k_mask)
+
+
+@triton.jit(do_not_specialize=["num_experts", "hidden_units", "routed_scaling_factor"])
+def _sparse_router_bwd_dx_kernel(
+    d_weights_ptr,
+    logits_ptr,
+    indices_ptr,
+    w_ptr,
+    dx_ptr,
+    num_experts,
+    hidden_units,
+    routed_scaling_factor,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    NORM_EPS: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Sparse router backward for frozen weights: computes ``dz`` over ``TOP_K`` experts and accumulates
+    ``sum_k dz_k * w[idx_k, :]`` directly into ``dx`` (16x fewer FLOPs than dense GEMM, zero ``d_logits`` / fp32 copy)."""
+    row = tl.program_id(0).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+
+    k = tl.arange(0, K_PAD).to(tl.int64)
+    k_mask = k < TOP_K
+    idx = tl.load(indices_ptr + row * TOP_K + k, mask=k_mask, other=0).to(tl.int64)
+    z = tl.load(logits_ptr + row * num_experts + idx, mask=k_mask, other=0.0).to(tl.float32)
+    dw = tl.load(d_weights_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32)
+
+    s = tl.where(k_mask, tl.sigmoid(z), 0.0)
+    denom = tl.sum(s, axis=0) + NORM_EPS
+    inv_denom = tl.div_rn(1.0, denom)
+    dot = tl.sum(dw * s, axis=0)
+    ds = (routed_scaling_factor * inv_denom) * (dw - dot * inv_denom)
+    dz = tl.where(k_mask, ds * s * (1.0 - s), 0.0)
+
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for j in tl.static_range(TOP_K):
+        j_mask = k == j
+        idx_j = tl.sum(tl.where(j_mask, idx, 0), axis=0)
+        dz_j = tl.sum(tl.where(j_mask, dz, 0.0), axis=0)
+        w_row = tl.load(w_ptr + idx_j * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+        acc += dz_j * w_row
+
+    tl.store(
+        dx_ptr + row * hidden + cols,
+        acc.to(dx_ptr.dtype.element_ty),
+        mask=col_mask,
+        eviction_policy="evict_first",
+    )
+
+
+class _FusedBf16Router(torch.autograd.Function):
+    """BF16-input exact IEEE-FP32 router GEMM + fused sigmoid-bias-topk-renorm + sparse frozen-weight backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+    ):
+        orig_shape = hidden_states.shape
+        hidden_dim = orig_shape[-1]
+        x_2d = hidden_states.contiguous().view(-1, hidden_dim)
+        w_c = weight.contiguous()
+        b_c = bias.contiguous()
+        n_rows = x_2d.shape[0]
+        num_experts = w_c.shape[0]
+        k_pad = triton.next_power_of_2(top_k)
+        e_pad = triton.next_power_of_2(num_experts)
+        stride_scale = 8 if (hidden_dim % 8 == 0 and x_2d.data_ptr() % 16 == 0 and w_c.data_ptr() % 16 == 0) else 1
+
+        logits = torch.empty((n_rows, num_experts), device=x_2d.device, dtype=torch.float32)
+        indices = torch.empty((n_rows, top_k), device=x_2d.device, dtype=torch.int64)
+        weights = torch.empty((n_rows, top_k), device=x_2d.device, dtype=torch.float32)
+        if n_rows > 0 and hidden_dim > 0:
+            grid_gemm = (triton.cdiv(n_rows, 32), triton.cdiv(num_experts, 64))
+            _bf16_router_logits_fwd_kernel[grid_gemm](
+                x_2d, w_c, logits, n_rows, num_experts, hidden_dim // stride_scale,
+                BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, STRIDE_SCALE=stride_scale, num_warps=4,
+            )  # fmt: skip
+            _fused_sigmoid_bias_topk_renorm_fwd_kernel[(n_rows,)](
+                logits, b_c, indices, weights, num_experts, float(routed_scaling_factor),
+                TOP_K=top_k, K_PAD=k_pad, E_PAD=e_pad, NORM_EPS=_TOPK_WEIGHT_NORM_EPS, num_warps=4,
+            )  # fmt: skip
+
+        ctx.orig_shape = orig_shape
+        ctx.in_dtype = x_2d.dtype
+        ctx.top_k = top_k
+        ctx.k_pad = k_pad
+        ctx.routed_scaling_factor = float(routed_scaling_factor)
+        ctx.mark_non_differentiable(indices)
+        ctx.save_for_backward(
+            x_2d if ctx.needs_input_grad[1] else None,
+            w_c,
+            logits,
+            indices,
+        )
+        return logits, weights, indices
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor | None, grad_weights: torch.Tensor | None, _grad_indices):
+        x_2d, w_c, logits, indices = ctx.saved_tensors
+        n_rows, num_experts = logits.shape
+        hidden_dim = w_c.shape[1]
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+
+        # Fast sparse path when router weight is frozen and aux-loss grad_logits is absent (Inkling-2-Mini LoRA).
+        if need_dx and not need_dw and grad_logits is None and grad_weights is not None:
+            dw = grad_weights.contiguous()
+            dx = torch.empty((n_rows, hidden_dim), device=w_c.device, dtype=ctx.in_dtype)
+            if n_rows > 0 and hidden_dim > 0:
+                stride_scale = 8 if (hidden_dim % 8 == 0 and w_c.data_ptr() % 16 == 0) else 1
+                block_h = _MSG_GATE_BLOCK if hidden_dim >= _MSG_GATE_BLOCK else _ELEM_BLOCK
+                grid = (n_rows, triton.cdiv(hidden_dim, block_h))
+                _sparse_router_bwd_dx_kernel[grid](
+                    dw, logits, indices, w_c, dx, num_experts, hidden_dim // stride_scale,
+                    ctx.routed_scaling_factor,
+                    TOP_K=ctx.top_k, K_PAD=ctx.k_pad, BLOCK_H=block_h,
+                    NORM_EPS=_TOPK_WEIGHT_NORM_EPS, STRIDE_SCALE=stride_scale, num_warps=4,
+                )  # fmt: skip
+            return dx.view(ctx.orig_shape), None, None, None, None
+
+        d_logits = (
+            grad_logits.contiguous().float()
+            if grad_logits is not None
+            else torch.zeros((n_rows, num_experts), device=logits.device, dtype=torch.float32)
+        )
+        if grad_weights is not None and n_rows > 0:
+            dw = grad_weights.contiguous()
+            d_logits_w = torch.zeros((n_rows, num_experts), device=logits.device, dtype=torch.float32)
+            _sigmoid_topk_renorm_bwd_kernel[(n_rows,)](
+                dw, logits, indices, d_logits_w, num_experts, ctx.routed_scaling_factor,
+                TOP_K=ctx.top_k, K_PAD=ctx.k_pad, NORM_EPS=_TOPK_WEIGHT_NORM_EPS,
+            )  # fmt: skip
+            d_logits = d_logits + d_logits_w if grad_logits is not None else d_logits_w
+
+        d_x = torch.mm(d_logits, w_c.float()).to(ctx.in_dtype).view(ctx.orig_shape) if need_dx else None
+        d_w = torch.mm(d_logits.t(), x_2d.float()).to(w_c.dtype) if need_dw else None
+        return d_x, d_w, None, None, None
+
+
+def fused_bf16_router(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    top_k: int,
+    routed_scaling_factor: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused BF16-input exact IEEE-FP32 router GEMM + sigmoid-bias-topk-renorm + sparse frozen-weight backward."""
+    return _FusedBf16Router.apply(hidden_states, weight, bias, top_k, routed_scaling_factor)
 
 
 # ---------------------------------------------------------------------------

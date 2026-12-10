@@ -16,10 +16,16 @@ from halo.env import env_flag
 from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv, fused_short_conv_add
 from halo.kernels.inkling2_ops import (
     _RMS_NORM_CAST_MAX_COLS,
+    _ROUTER_MAX_EXPERTS,
+    _ROUTER_MAX_TOPK,
+    fast_unbind4,
+    fused_bf16_router,
     fused_dual_rms_norm_cat,
     fused_l2_clip,
-    fused_lora_scaled_addmm,
+    fused_lora_linear,
+    fused_message_gate,
     fused_message_gate_mix,
+    fused_packed_base_with_lora,
     fused_rms_norm_cast,
     fused_sigmoid_gate_mul,
     fused_sigmoid_topk_renorm,
@@ -231,11 +237,20 @@ def try_fused_message_gate(
         and _is_plain_tensor(module.down_proj.weight)
     ):
         return None
-    normed_cat = fused_dual_rms_norm_cat(hidden_states, message, float(module.norm.eps), module.down_proj.weight.dtype)
-    gate_hidden = module.down_proj(normed_cat)
     packed_w = _cached_packed_weights(
         module, "_wave2_packed_gate_w", (module.forget_gate_proj.weight, module.message_gate_proj.weight)
     )
+    if type(module.down_proj) is nn.Linear and module.down_proj.bias is None:
+        _log_once(
+            "fused_message_gate",
+            "[inkling2] fused single-autograd MessageGate active (hidden=%d, rank=%d, gate_dtype=%s)",
+            hidden_states.shape[-1],
+            module.down_proj.weight.shape[0],
+            packed_w.dtype,
+        )
+        return fused_message_gate(hidden_states, message, module.down_proj.weight, packed_w, float(module.norm.eps))
+    normed_cat = fused_dual_rms_norm_cat(hidden_states, message, float(module.norm.eps), module.down_proj.weight.dtype)
+    gate_hidden = module.down_proj(normed_cat)
     raw_gates = F.linear(gate_hidden.to(packed_w.dtype), packed_w)
     _log_once(
         "fused_message_gate",
@@ -297,11 +312,9 @@ def wrap_log_scaled_l2_clip_forward(upstream):
 
 
 def _apply_single_spec(x: torch.Tensor, spec: _LinearSpec) -> torch.Tensor:
-    base = F.linear(x, spec.base_weight)
     if spec.lora_a is None or spec.lora_b is None:
-        return base
-    h_a = F.linear(x, spec.lora_a)
-    return fused_lora_scaled_addmm(base, h_a, spec.lora_b, spec.scaling)
+        return F.linear(x, spec.base_weight)
+    return fused_lora_linear(x, spec.base_weight, spec.lora_a, spec.lora_b, spec.scaling)
 
 
 def _packed_project_group(
@@ -310,28 +323,19 @@ def _packed_project_group(
     x: torch.Tensor,
     specs: tuple[_LinearSpec, ...],
 ) -> tuple[torch.Tensor, ...]:
-    """Run one packed frozen base GEMM, one packed LoRA-A GEMM, and per-output fused LoRA-B ``addmm``."""
+    """Run one packed frozen base GEMM, one packed LoRA-A GEMM, and zero-copy in-place LoRA-B ``addmm_``."""
     base_weights = tuple(spec.base_weight for spec in specs)
     packed_base_w = _cached_packed_weights(owner, cache_attr, base_weights)
-    packed_base = F.linear(x, packed_base_w)
-    sizes = [w.shape[0] for w in base_weights]
-    base_slices = list(packed_base.split(sizes, dim=-1))
+    sizes = tuple(w.shape[0] for w in base_weights)
 
-    lora_indices = [i for i, spec in enumerate(specs) if spec.lora_a is not None and spec.lora_b is not None]
+    lora_indices = tuple(i for i, spec in enumerate(specs) if spec.lora_a is not None and spec.lora_b is not None)
     if not lora_indices:
-        return tuple(base_slices)
+        return F.linear(x, packed_base_w).split(sizes, dim=-1)
 
-    # Concatenate trainable lora_A weights live (tiny [K*r, H] tensor) so autograd reaches every lora_A.
     lora_a_weights = [specs[i].lora_a for i in lora_indices]
-    packed_a = torch.cat(lora_a_weights, dim=0)
-    h_a_all = F.linear(x, packed_a)
-    ranks = [w.shape[0] for w in lora_a_weights]
-    h_a_slices = h_a_all.split(ranks, dim=-1)
-
-    for idx, h_a in zip(lora_indices, h_a_slices, strict=True):
-        spec = specs[idx]
-        base_slices[idx] = fused_lora_scaled_addmm(base_slices[idx], h_a, spec.lora_b, spec.scaling)
-    return tuple(base_slices)
+    lora_b_weights = [specs[i].lora_b for i in lora_indices]
+    scalings = tuple(float(specs[i].scaling) for i in lora_indices)
+    return fused_packed_base_with_lora(x, packed_base_w, sizes, lora_indices, scalings, lora_a_weights, lora_b_weights)
 
 
 def _compute_rel_bias_from_projected(
@@ -572,9 +576,29 @@ def wrap_full_attention_forward(upstream, eager_attention_forward):
 def try_fused_router(
     module: nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Fused sigmoid top-k renorm + sparse backward on CUDA for non-EP ``Inkling2[Loop]TopKRouter``."""
+    """Fused BF16-input IEEE-FP32 router + sigmoid-bias-topk-renorm + sparse backward on CUDA for non-EP routers."""
     if not (fused_router_enabled() and hidden_states.is_cuda):
         return None
+    if (
+        module.score_fn is torch.sigmoid
+        and _is_plain_tensor(module.weight)
+        and _is_plain_tensor(module.e_score_correction_bias)
+        and module.weight.shape[0] <= _ROUTER_MAX_EXPERTS
+        and module.top_k <= _ROUTER_MAX_TOPK
+    ):
+        _log_once(
+            "fused_router",
+            "[inkling2] fused BF16-input IEEE-FP32 router + sigmoid-topk-renorm active (E=%d, top_k=%d)",
+            module.weight.shape[0],
+            module.top_k,
+        )
+        return fused_bf16_router(
+            hidden_states,
+            module.weight,
+            module.e_score_correction_bias,
+            int(module.top_k),
+            float(module.routed_scaling_factor),
+        )
     flat = hidden_states.float().reshape(-1, module.hidden_dim)
     logits = F.linear(flat, module.weight.float())
     with torch.no_grad():
@@ -661,7 +685,7 @@ def try_fused_decoder_layer_forward(
         else:
             q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
         if messages is not None:
-            q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+            q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
             q_in = layer.q_message_gate(q_in, q_msg)
             k_in = layer.k_message_gate(k_in, k_msg)
             v_in = layer.v_message_gate(v_in, v_msg)
@@ -678,7 +702,7 @@ def try_fused_decoder_layer_forward(
             if messages is None:
                 q_norm = k_norm = v_norm = _norm_to_dtype(layer.input_layernorm, hidden_states, dtype)
             else:
-                q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+                q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
                 q_norm = _norm_to_dtype(layer.input_layernorm, layer.q_message_gate(hidden_states, q_msg), dtype)
                 k_norm = _norm_to_dtype(layer.input_layernorm, layer.k_message_gate(hidden_states, k_msg), dtype)
                 v_norm = _norm_to_dtype(layer.input_layernorm, layer.v_message_gate(hidden_states, v_msg), dtype)
