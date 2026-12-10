@@ -117,6 +117,22 @@ def _call_text(call: dict[str, Any]) -> str:
     return f"{fn.get('name', '')}{args if isinstance(args, str) else json.dumps(args)}"
 
 
+def unparseable_calls(messages: list[dict[str, Any]]) -> list[str]:
+    """Names of tool calls whose string arguments are not valid JSON (a teacher's output cut mid-argument, e.g. two
+    OpenRouter boltons rows' edit_file): the env would refuse such a call, so SFT must never teach it."""
+    bad = []
+    for msg in messages:
+        for call in msg.get("tool_calls") or []:
+            fn = call.get("function", call)
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    json.loads(args)
+                except json.JSONDecodeError:
+                    bad.append(str(fn.get("name")))
+    return bad
+
+
 def estimate_lengths(messages: list[dict[str, Any]]) -> dict[str, int]:
     """Character-based token estimates (host mode)."""
     per_turn = [
@@ -185,7 +201,11 @@ def fits(lengths: dict[str, int], caps: dict[str, int]) -> list[str]:
 
 
 def select_task_pool(
-    a14: dict[str, Any], sft_task_ids: set[str], train_ids: set[str] | None, min_pool: int
+    a14: dict[str, Any],
+    sft_task_ids: set[str],
+    train_ids: set[str] | None,
+    min_pool: int,
+    include_sft: bool = False,
 ) -> dict[str, Any]:
     hardened, weak = a14.get("hardened") or {}, a14.get("weak") or {}
     mixed = sorted({t for t, c in hardened.items() if 1 <= c <= 7} | {t for t, c in weak.items() if 1 <= c <= 7})
@@ -194,7 +214,8 @@ def select_task_pool(
         if outside:
             raise ValueError(f"A14 pool names {len(outside)} tasks outside the train split: {outside[:5]}")
     without_sft = [t for t in mixed if t not in sft_task_ids]
-    excluded = len(without_sft) >= min_pool
+    # include_sft: a GRPO run that starts from the base model, not the SFT warm start, has no reason to skip them.
+    excluded = not include_sft and len(without_sft) >= min_pool
     pool = without_sft if excluded else mixed
     return {
         "rule": "A14.5 base screen: weak (training reward) or hardened solves 1-7 of 8",
@@ -301,6 +322,9 @@ def align(args: argparse.Namespace) -> dict[str, Any]:
                 if messages[first_user].get("content") != want:
                     stats["user_prompt_replaced"] += 1
                     messages[first_user] = {**messages[first_user], "content": want}
+        if unparseable_calls(messages):
+            drop_reasons.update(["unparseable_tool_arguments"])
+            continue
         lengths = counter.lengths(messages) if counter else estimate_lengths(messages)
         reasons = fits(lengths, caps)
         if reasons:
@@ -342,7 +366,9 @@ def align(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.a14_survivors is not None:
         a14 = json.loads(args.a14_survivors.read_text(encoding="utf-8"))
-        pool = select_task_pool(a14, {r["task_id"] for r in kept}, train_ids, args.min_pool)
+        pool = select_task_pool(
+            a14, {r["task_id"] for r in kept}, train_ids, args.min_pool, include_sft=args.pool_includes_sft
+        )
         report["grpo_pool"] = {k: v for k, v in pool.items() if k != "pool"} | {"size": len(pool["pool"])}
         if args.pool_out:
             args.pool_out.parent.mkdir(parents=True, exist_ok=True)
@@ -375,6 +401,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tokenizer", default="Qwen/Qwen3-4B-Instruct-2507")
     p.add_argument("--sft-out", type=Path, default=None)
     p.add_argument("--pool-out", type=Path, default=None)
+    p.add_argument(
+        "--pool-includes-sft",
+        action="store_true",
+        help="keep the SFT tasks in the GRPO pool (a run that starts from the base model)",
+    )
     p.add_argument("--report", type=Path, default=None)
     return p.parse_args(argv)
 

@@ -16,8 +16,12 @@
 # Shape: 2 prompts x 8 samples = 16 episodes per step (the branch's A3.4 guard shape), prefetching one round ahead.
 
 # --- Model ---
-model_name_or_path: /vol/ft-moonshot/checkpoints/sft-warmstart-merged
-attn_implementation: null
+# Base start, no SFT warm start: the 38-row warm start (89% of its assistant turns bare tool calls) took the policy
+# to 39 tokens/turn and 0/32 passes (smoke run 7); from base the smoke passed 17/64 (run 9).
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+# FA3, as bugfix_rl/train.sh sets ATTN_IMPL on Hopper: null resolved to SDPA with cuDNN off and step 1 never finished
+# in 8 minutes (smoke run 8); on FA3 a step took 270 s (run 9).
+attn_implementation: flash_attention_3
 seed: 1234
 
 # --- Environment (Modal sandboxes, weak visible-pytest reward) ---
@@ -74,12 +78,13 @@ request_timeout: 180.0
 # A stuck sandbox can stall a whole step; 10 minutes covers 16 turns plus both grades at the A14 screen's pace.
 episode_timeout: 600.0
 rollout_actor_budget: 8
-max_concurrent_rollouts: 32
+# 16 in flight, one step's episodes: run 9's prefetched step took 270 s, with 0 White Circle rate-limit retries.
+max_concurrent_rollouts: 16
 enable_prefetch: true
 prefetch_depth: 1
 
-# --- Dataset: rows from `python -m bugfix_rl.env.dataset` over the Stage 0b pool (20 tasks with 1-7 of 8 base
-# solves in the A14.5 screen, none of them an SFT task) ---
+# --- Dataset: rows from `python -m bugfix_rl.env.dataset` over the Stage 0b pool (all 30 tasks with 1-7 of 8 base
+# solves in the A14.5 screen, the 12 SFT tasks included; none is an eval task) ---
 dataset:
   - /vol/ft-moonshot/data/train_rows.jsonl
 max_prompt_length: 3072
@@ -87,7 +92,7 @@ max_prompt_length: 3072
 # --- GRPO ---
 num_generations: 8
 loss_type: dapo
-# KL to the SFT checkpoint: with a PEFT adapter the reference is the adapter-disabled policy, so no second copy.
+# KL to the base model: with a PEFT adapter the reference is the adapter-disabled policy, so no second copy.
 beta: 0.02
 scale_rewards: batch
 drop_degenerate_groups: false

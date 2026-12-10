@@ -387,6 +387,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Additional live White Circle API requests (Stage 2B + Stage 3).",
     )
+    p.add_argument(
+        "--provider-telemetry",
+        type=Path,
+        default=None,
+        help="stage0_provider_telemetry.json: its openrouter/nebius totals replace the manifest- and judge-derived "
+        "counts, and its White Circle events scored set the White Circle request count (5 events a request).",
+    )
     p.add_argument("--checkpoint", default="", help="HF checkpoint repo id or URL.")
     p.add_argument("--dataset", default="", help="HF training dataset repo id or URL.")
     p.add_argument("--eval-data", default="", help="HF held-out eval dataset repo id or URL.")
@@ -421,11 +428,37 @@ def main(argv: list[str] | None = None) -> int:
     repeats = min(len(a["seeds"]) for a in arms)
     points = build_points(raw_summaries["Base"], raw_summaries[args.shipped_arm])
     verifier_table = build_verifier_table(nebius, include_5_policy_diagnostic=True)
+    overrides: dict[str, dict[str, Any]] = {}
+    wc_events = 0
+    if args.provider_telemetry:
+        telemetry = json.loads(args.provider_telemetry.read_text(encoding="utf-8"))
+        for entry in telemetry.get("providers") or []:
+            if entry.get("service") in ("openrouter", "nebius"):
+                overrides[entry["service"]] = {
+                    k: entry[k]
+                    for k in (
+                        "model",
+                        "purpose",
+                        "requests",
+                        "generated_training_data",
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "cost_usd",
+                    )
+                    if k in entry
+                }
+        wc_events = int((telemetry.get("training_pool") or {}).get("white_circle_4policy_events_scored") or 0)
     providers = build_providers(
         stage0_manifest=stage0,
         nebius_judge_data=nebius,
+        openrouter_override=overrides.get("openrouter"),
+        nebius_override=overrides.get("nebius"),
         wc_extra_requests=args.wc_extra_requests,
     )
+    if wc_events:
+        for entry in providers:
+            if entry["service"] == "white-circle":
+                entry["requests"] = math.ceil(wc_events / 5) + args.wc_extra_requests
     finetune = {
         "checkpoint": args.checkpoint,
         "dataset": args.dataset,
