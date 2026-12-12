@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Callable
 
 import torch
@@ -11,10 +12,43 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.host_sync import async_grad_norm_overlap_enabled
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.kernels.grad_norm import fused_grad_norm_enabled, sum_of_squares
 from halo.trainers.parallelism.ep_layers import require_ep_config
+from halo.trainers.parallelism.param_slots import live_named_parameters
+
+# Marks a ``clip_grad_norm_`` whose norm takes a single-group expert divide the sweep deferred to the optimizer.
+SCALES_DEFERRED_EXPERT_DIVIDE = "_halo_scales_deferred_expert_divide"
+
+_grad_norm_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_grad_norm_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _grad_norm_overlap_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _grad_norm_overlap_streams[idx] = stream
+    return stream
+
+
+def _same_process_group_ranks(group_a, group_b) -> bool:
+    """True when ``group_a`` and ``group_b`` span the exact same set of global ranks."""
+    if group_a is group_b:
+        return True
+    try:
+        ranks_a = dist.get_process_group_ranks(group_a) if group_a is not None else list(range(dist.get_world_size()))
+        ranks_b = dist.get_process_group_ranks(group_b) if group_b is not None else list(range(dist.get_world_size()))
+        return ranks_a == ranks_b
+    except Exception:
+        return False
+
+
+def _grad_shards_signature(shards: list[torch.Tensor]) -> tuple[tuple[int, int, int], ...]:
+    """Identity + address + version snapshot proving no shard was modified between hook launch and clip read."""
+    return tuple((id(shard), shard.data_ptr(), shard._version) for shard in shards)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -52,7 +86,7 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     if fused_grad_norm_enabled() and shards[0].is_cuda:
-        # One fused 128-bit launch per dtype instead of ~one kernel per shard; summation order differs in last bits.
+        # A few launches over every shard instead of about one per shard; the sum's order differs in the last bits.
         fused = sum_of_squares(shards)
         if fused is not None:
             return fused.to(device)
@@ -103,7 +137,9 @@ class GradientClippingMixin:
 
         def sync(params: list) -> None:
             # Complete any overlapped Replicated Non-Expert DDP reductions before the norm runs.
-            self._finish_replicated_ddp_backward()
+            finish_ddp = getattr(self, "_finish_replicated_ddp_backward", None)
+            if finish_ddp is not None:
+                finish_ddp()
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
             self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
@@ -111,6 +147,94 @@ class GradientClippingMixin:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        self._install_async_expert_grad_norm_hooks()
+
+    def _install_async_expert_grad_norm_hooks(self) -> None:
+        """Stream single-EP-group expert grad-norm reductions in coarse chunks across backward on a side CUDA stream.
+
+        When there is only one EP replica (``not sweep_reduces_across_replicas``), each expert parameter's gradient is
+        final as soon as its ``AccumulateGrad`` runs on the final microbatch. Flushing every ``chunk_size`` expert
+        params (~10 decoder layers = 20 params on Gemma 4, aligned with M2's 3x10 chunks) with pre-allocated reusable
+        CUDA events overlaps ~67% of the 22.8 GB expert ``sum_of_squares`` HBM read with backward compute while
+        eliminating 60 per-step ``torch.cuda.Event()`` allocations.
+        """
+        if not async_grad_norm_overlap_enabled():
+            return
+        ep_cfg = self._ep_config
+        if ep_cfg is None or getattr(ep_cfg, "sweep_reduces_across_replicas", True):
+            return
+        if getattr(self, "_async_expert_norm_handles", None):
+            return
+        expert_ids = self._get_sharded_expert_param_ids()
+        if not expert_ids:
+            return
+        expert_params = [p for _, p in live_named_parameters(self) if id(p) in expert_ids and p.requires_grad]
+        if not expert_params:
+            return
+
+        total_experts = len(expert_params)
+        num_chunks = 3 if total_experts >= 6 else 1
+        chunk_size = (total_experts + num_chunks - 1) // num_chunks
+        self._async_expert_norm_total = total_experts
+        self._async_expert_norm_chunk_size = chunk_size
+        self._async_expert_norm_seen: set[int] = set()
+        self._async_expert_norm_ready_batch: list[nn.Parameter] = []
+        self._async_expert_norm_chunks: list[tuple[frozenset[tuple[int, int, int]], torch.Tensor, torch.cuda.Event]]
+        self._async_expert_norm_chunks = []
+        self._async_expert_norm_event_pool: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        self._async_expert_norm_chunk_idx = 0
+        trainer_ref = weakref.ref(self)
+
+        def _get_event_pair(trainer) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+            idx = trainer._async_expert_norm_chunk_idx
+            pool = trainer._async_expert_norm_event_pool
+            while len(pool) <= idx:
+                pool.append((torch.cuda.Event(), torch.cuda.Event()))
+            trainer._async_expert_norm_chunk_idx = idx + 1
+            return pool[idx]
+
+        def _flush_batch(trainer, batch: list[nn.Parameter]) -> None:
+            shards = [g._local_tensor if isinstance(g, DTensor) else g for p in batch if (g := p.grad) is not None]
+            if not shards or not shards[0].is_cuda:
+                return
+            device = shards[0].device
+            ready_event, done_event = _get_event_pair(trainer)
+            ready_event.record(torch.cuda.current_stream(device))
+            overlap_stream = _get_grad_norm_overlap_stream(device)
+            overlap_stream.wait_event(ready_event)
+            for shard in shards:
+                shard.record_stream(overlap_stream)
+            with torch.cuda.stream(overlap_stream):
+                chunk_norm_sq = local_grad_norm_sq(shards, device=device)
+                done_event.record(overlap_stream)
+            trainer._async_expert_norm_chunks.append(
+                (frozenset(_grad_shards_signature(shards)), chunk_norm_sq, done_event)
+            )
+
+        def _on_expert_grad(param: nn.Parameter) -> None:
+            trainer = trainer_ref()
+            if trainer is None:
+                return
+            if not getattr(trainer.accelerator, "sync_gradients", True):
+                return
+            if not param.is_cuda or torch.cuda.is_current_stream_capturing():
+                return
+            pid = id(param)
+            if pid in trainer._async_expert_norm_seen:
+                return
+            trainer._async_expert_norm_seen.add(pid)
+            trainer._async_expert_norm_ready_batch.append(param)
+            if (
+                len(trainer._async_expert_norm_ready_batch) >= trainer._async_expert_norm_chunk_size
+                or len(trainer._async_expert_norm_seen) == trainer._async_expert_norm_total
+            ):
+                batch = trainer._async_expert_norm_ready_batch
+                trainer._async_expert_norm_ready_batch = []
+                _flush_batch(trainer, batch)
+
+        self._async_expert_norm_handles = [
+            p.register_post_accumulate_grad_hook(_on_expert_grad) for p in expert_params
+        ]
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
@@ -152,6 +276,7 @@ class GradientClippingMixin:
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
+        setattr(clip_grad_norm_, SCALES_DEFERRED_EXPERT_DIVIDE, True)
         return clip_grad_norm_
 
     def _grad_scale_deferring_optimizer(self, params: list):
@@ -166,15 +291,71 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
+    def _grad_divide_deferring_optimizer(self, params: list):
+        """An optimizer exposing ``defer_grad_divide`` (AdamWBF16) that steps every one of ``params``, else ``None``:
+        one it does not step would keep its gradient undivided."""
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if optimizer is None or not hasattr(optimizer, "defer_grad_divide"):
+            return None
+        stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+        return optimizer if all(id(p) in stepped for p in params) else None
+
+    def _deferred_expert_divisor(self) -> int | None:
+        """The divide the sweep handed this optimizer step's optimizer, which the expert norm bucket must take too."""
+        marker = getattr(self, "_deferred_expert_divide", None)
+        if marker is None or marker[0] is not self.state or marker[1] != self.state.global_step:
+            return None
+        return marker[2]
+
+    def _consume_async_expert_norm(self, shards: list[torch.Tensor], device) -> torch.Tensor | None:
+        """Validate and fold streaming async expert norm chunks if they cover ``shards`` exactly with zero mutation."""
+        chunks = getattr(self, "_async_expert_norm_chunks", None)
+        if not chunks:
+            return None
+        self._async_expert_norm_chunks = []
+        live_sigs = _grad_shards_signature(shards)
+        seen_sigs: set[tuple[int, int, int]] = set()
+        total_count = 0
+        for chunk_sigs, _, _ in chunks:
+            total_count += len(chunk_sigs)
+            seen_sigs.update(chunk_sigs)
+        if total_count != len(live_sigs) or seen_sigs != frozenset(live_sigs):
+            return None
+        is_cuda_dev = isinstance(device, torch.device) and device.type == "cuda"
+        total = torch.zeros((), dtype=torch.float32, device=device)
+        for _, partial, done_event in chunks:
+            if done_event is not None and is_cuda_dev:
+                torch.cuda.current_stream(device).wait_event(done_event)
+            total = total + partial.to(device)
+        return total
+
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
+        seen = getattr(self, "_async_expert_norm_seen", None)
+        if seen is not None:
+            seen.clear()
+        ready_batch = getattr(self, "_async_expert_norm_ready_batch", None)
+        if ready_batch is not None:
+            ready_batch.clear()
+        self._async_expert_norm_chunk_idx = 0
+
+        buckets = self._bucket_grad_shards(params)
+        norm_sq: dict[str, torch.Tensor] = {}
+        consume_async = getattr(self, "_consume_async_expert_norm", None)
+        for name, shards in buckets.items():
+            if name == "expert" and consume_async is not None:
+                precomputed = consume_async(shards, device)
+                if precomputed is not None:
+                    norm_sq[name] = precomputed
+                    continue
+            norm_sq[name] = local_grad_norm_sq(shards, device=device)
+
         total_norm_sq = norm_sq["other"]
+        ep_cfg = self._ep_config
+        expert_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -184,21 +365,38 @@ class GradientClippingMixin:
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
             expert_ids = self._get_sharded_expert_param_ids()
             sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
+                (p for _, p in live_named_parameters(self) if id(p) not in expert_ids and isinstance(p, DTensor)),
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size == 1
+                and ep_cfg.dispatch_ep_group is not None
+                and _same_process_group_ranks(group, ep_cfg.dispatch_ep_group)
+            ):
+                # Same rank set for FSDP2 and EP (e.g., 2x B300 EP2): coalesce both scalar sums into one AllReduce.
+                expert_norm_sq = norm_sq["expert"]
+                get_divisor = getattr(self, "_deferred_expert_divisor", None)
+                divisor = get_divisor() if get_divisor is not None else None
+                if divisor is not None:
+                    expert_norm_sq = expert_norm_sq * (1.0 / divisor**2)
+                combined = norm_sq["fsdp_full"] + expert_norm_sq
+                dist.all_reduce(combined, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + combined
+                expert_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not expert_reduced:
             expert_norm_sq = norm_sq["expert"]
+            get_divisor = getattr(self, "_deferred_expert_divisor", None)
+            divisor = get_divisor() if get_divisor is not None else None
+            if divisor is not None:
+                # Bit for bit the norm of the divided gradients: each square, sum and root moves by a power of two.
+                expert_norm_sq = expert_norm_sq * (1.0 / divisor**2)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

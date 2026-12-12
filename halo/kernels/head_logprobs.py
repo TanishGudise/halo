@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 import triton
 import triton.language as tl
 
@@ -504,6 +505,30 @@ def _logprobs_forward(
     return logprobs, log_z, entropy
 
 
+def _should_compact_zero_grad_rows(
+    use_fast: bool,
+    n_rows: int,
+    targets: torch.Tensor,
+    low_rank: Sequence[LowRankDelta],
+    hidden: torch.Tensor,
+) -> bool:
+    """Whether ``_logprobs_backward`` should compact out exact-zero gradient rows via ``torch.nonzero``.
+
+    Disabled on multi-rank runs (``world_size > 1``): ``torch.nonzero`` introduces a mid-backward host sync and
+    per-rank active-row imbalance (the 8-rank step waits on ``max_rank(n_active)``), negating DAPO compaction gains
+    while the 128-bit Triton tiles and single-tile BF16 ``direct_dw`` remain active with zero host syncs.
+    """
+    if not (
+        use_fast
+        and targets.dim() == 1
+        and not low_rank
+        and n_rows >= _COMPACT_MIN_ROWS
+        and not (hidden.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        return False
+    return not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1)
+
+
 def _logprobs_backward(
     hidden, weight, targets, bias, log_z, grad_logprobs, temperature, logit_scale, softcap, needs_grad, low_rank
 ):
@@ -524,8 +549,8 @@ def _logprobs_backward(
 
     grad_logprobs = grad_logprobs.to(torch.float32)
 
-    # Zero-grad row compaction: under GRPO / DAPO clamping, 30-45% of completion tokens carry exact 0.0 gradient
-    # and contribute identically zero to grad_hidden, grad_weight, and grad_bias.
+    # Zero-grad row compaction: under single-rank GRPO / DAPO clamping, completion tokens with exact 0.0 gradient
+    # contribute identically zero to grad_hidden, grad_weight, and grad_bias.
     compact_idx: torch.Tensor | None = None
     hidden_work, targets_work, log_z_work, grad_logprobs_work, n_work = (
         hidden,
@@ -534,13 +559,7 @@ def _logprobs_backward(
         grad_logprobs,
         n_rows,
     )
-    if (
-        use_fast
-        and targets.dim() == 1
-        and not low_rank
-        and n_rows >= _COMPACT_MIN_ROWS
-        and not (hidden.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
+    if _should_compact_zero_grad_rows(use_fast, n_rows, targets, low_rank, hidden):
         active_idx = torch.nonzero(grad_logprobs != 0, as_tuple=False).squeeze(1)
         n_active = active_idx.shape[0]
         if n_active == 0:

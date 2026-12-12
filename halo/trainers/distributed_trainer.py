@@ -84,6 +84,7 @@ from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.loop.train_mode import skipping_noop_train
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
@@ -536,6 +537,7 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._tail_param_slots = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -628,7 +630,9 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            # The inherited step opens with model.train(), a full module-tree walk while the GPU waits.
+            with skipping_noop_train(model):
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.

@@ -34,9 +34,9 @@ _DEFAULT_MAX_TOKENS = 8192
 # Handles up to +50% per-rank routing skew (1.5x average load on one EP rank across 16 local experts) with zero
 # host syncs while cutting saved MoE activation HBM by 25% vs 2.0x.
 _DEFAULT_CAP_FACTOR = 1.5
-# Quantize variable-length packed step lengths >= 512 up to multiples of 512 so PyTorch's caching allocator
-# reuses a handful of fixed-size MoE slabs across steps instead of fragmenting HBM and triggering cudaFree flushes.
-_SYNC_FREE_TOKEN_BUCKET = 512
+# Quantize variable-length packed step lengths >= 256 up to multiples of 256 so PyTorch's caching allocator
+# reuses a handful of fixed-size MoE slabs across steps while halving dead zero-row NVLink/permute padding vs 512.
+_SYNC_FREE_TOKEN_BUCKET = 256
 # Below this total global slot count, allocate exact upper bound G*K so tiny tests never overflow even at 100% skew.
 _SMALL_GLOBAL_SLOTS_EXACT = 4096
 # Calibrated per-layer MoE saved activation GiB per 1,000 tokens at cap_factor=2.0 on Nemotron-3.5-Lightning
@@ -228,7 +228,7 @@ class _SyncFreePackedAllGather(torch.autograd.Function):
             .contiguous()
             .view(torch.int16)
             .view(all_rows, *experts_pad.shape[1:])
-            .to(experts_pad.dtype)
+            .to(torch.int32)
         )
         ctx.mark_non_differentiable(all_experts)
         return all_x, all_weights, all_experts

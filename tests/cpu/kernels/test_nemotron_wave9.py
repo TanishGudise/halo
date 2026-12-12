@@ -86,15 +86,15 @@ def test_head_logprobs_zero_grad_row_compaction_exact(monkeypatch, zero_frac: fl
 
 
 def test_sync_free_token_bucketing_and_cap_factor(monkeypatch):
-    """512-token bucketing quantizes realistic step lengths without bloating tiny tests, and cap_factor=1.5 cuts HBM."""
+    """256-token bucketing quantizes realistic step lengths without bloating tiny tests, and cap_factor=1.5 cuts HBM."""
     monkeypatch.delenv("HALO_NEMOTRON_SYNC_FREE_EP_CAP_FACTOR", raising=False)
     assert nemotron_sync_free_ep_cap_factor() == 1.5
-    # Tiny test lengths (< 512) stay unbucketed.
+    # Tiny test lengths (< 256) stay unbucketed.
     assert bucket_sync_free_tokens(12, max_tokens=8192) == 12
-    assert bucket_sync_free_tokens(511, max_tokens=8192) == 511
-    # Realistic GRPO packed lengths quantize cleanly to multiples of 512 clamped at max_tokens.
-    assert bucket_sync_free_tokens(512, max_tokens=8192) == 512
-    assert bucket_sync_free_tokens(4317, max_tokens=8192) == 4608
+    assert bucket_sync_free_tokens(255, max_tokens=8192) == 255
+    # Realistic GRPO packed lengths quantize cleanly to multiples of 256 clamped at max_tokens.
+    assert bucket_sync_free_tokens(256, max_tokens=8192) == 256
+    assert bucket_sync_free_tokens(4317, max_tokens=8192) == 4352
     assert bucket_sync_free_tokens(4489, max_tokens=8192) == 4608
     assert bucket_sync_free_tokens(8000, max_tokens=8192) == 8192
     assert bucket_sync_free_tokens(9000, max_tokens=8192) == 9000

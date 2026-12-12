@@ -9,6 +9,7 @@ from halo.checkpoint.writing import (
     validate_checkpoint_write_threads,
     validate_checkpoint_writers_per_node,
 )
+from halo.distributed import host_sync
 from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
@@ -50,8 +51,10 @@ from halo.kernels.nemotron_fused_ops import (
     nemotron_fused_ops_enabled,
 )
 from halo.kernels.nemotron_ssd import (
+    NEMOTRON_SSD_CACHE_FWD_ENV,
     NEMOTRON_SSD_PRECISION_ENV,
     NEMOTRON_TRITON_SSD_ENV,
+    nemotron_ssd_cache_fwd_enabled,
     nemotron_ssd_precision,
     nemotron_triton_ssd_enabled,
 )
@@ -86,6 +89,9 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
         "HALO_GRAD_BUCKET_MB": GRAD_BUCKET_MB,
+        "HALO_CACHED_TAIL_SYNC": host_sync.CACHED_TAIL_SYNC,
+        host_sync.DEFER_EXPERT_DIVIDE_ENV: host_sync.DEFER_EXPERT_DIVIDE,
+        host_sync.ASYNC_GRAD_NORM_OVERLAP_ENV: host_sync.async_grad_norm_overlap_enabled(),
         FSDP2_LAYERS_PER_UNIT_ENV: fsdp2_layers_per_unit_override(),
         "HALO_CHECKPOINT_WRITE_THREADS": resolve_checkpoint_write_threads(),
         "HALO_CHECKPOINT_WRITERS_PER_NODE": resolve_checkpoint_writers_per_node(),
@@ -100,6 +106,7 @@ def rank_uniform_settings() -> dict[str, object]:
         FUSED_RESIDUAL_RMS_NORM_ENV: fused_residual_rms_norm_enabled(),
         NEMOTRON_TRITON_SSD_ENV: nemotron_triton_ssd_enabled(),
         NEMOTRON_SSD_PRECISION_ENV: nemotron_ssd_precision(),
+        NEMOTRON_SSD_CACHE_FWD_ENV: nemotron_ssd_cache_fwd_enabled(),
         NEMOTRON_FUSED_OPS_ENV: nemotron_fused_ops_enabled(),
         EP_SHARED_OVERLAP_BWD_ENV: ep_shared_overlap_bwd_enabled(),
         NEMOTRON_ADAPTIVE_GC_ENV: nemotron_adaptive_gc_enabled(),

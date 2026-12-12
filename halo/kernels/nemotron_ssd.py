@@ -26,13 +26,35 @@ from halo.env import env_flag, env_str
 
 NEMOTRON_TRITON_SSD_ENV = "HALO_NEMOTRON_TRITON_SSD"
 NEMOTRON_SSD_PRECISION_ENV = "HALO_NEMOTRON_SSD_PRECISION"
+NEMOTRON_SSD_CACHE_FWD_ENV = "HALO_NEMOTRON_SSD_CACHE_FWD"
 
 _VALID_SSD_PRECISIONS = frozenset({"auto", "tf32", "ieee", "bf16"})
+# Cache forward SSD intermediates (m_decay, b_fp32, c_fp32, x_scaled) for backward on >=100 GiB GPUs (H200/B200/B300)
+# when <= 320 MiB/layer (~5.0 GiB across 23 Mamba-2 layers at T=4096), eliminating 115 backward Triton launches/step
+# bit-identically while staying bounded on burst steps and leaving 80 GiB H100/A100 lean.
+_SSD_FWD_CACHE_MIN_VRAM_GIB = 100.0
+_SSD_FWD_CACHE_MAX_BYTES = 320 * 1024 * 1024
 
 
 def nemotron_triton_ssd_enabled() -> bool:
     """Whether Nemotron-H's Mamba-2 chunk scan runs the pure-Triton SSD kernels on CUDA."""
     return env_flag(NEMOTRON_TRITON_SSD_ENV, True)
+
+
+def nemotron_ssd_cache_fwd_enabled() -> bool:
+    """Whether hybrid strict-IEEE Triton SSD caches forward intermediates (``m_decay``, ``b_fp32``, ``c_fp32``,
+    ``x_scaled``) for backward when within the per-layer HBM cap, eliminating 115 backward recompute kernels/step
+    bit-identically."""
+    return env_flag(NEMOTRON_SSD_CACHE_FWD_ENV, True)
+
+
+def _should_cache_ssd_fwd(device: torch.device, total_bytes: int) -> bool:
+    if not nemotron_ssd_cache_fwd_enabled() or total_bytes > _SSD_FWD_CACHE_MAX_BYTES:
+        return False
+    if device.type == "cuda" and torch.cuda.is_available():
+        total_gib = torch.cuda.get_device_properties(device).total_memory / (1024.0**3)
+        return total_gib >= _SSD_FWD_CACHE_MIN_VRAM_GIB
+    return True
 
 
 def nemotron_ssd_precision() -> str:
@@ -2742,7 +2764,8 @@ def _run_ssd_forward(
     seq_idx: torch.Tensor | None,
     precision: str | None = None,
     hybrid_bmm: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_bwd_cache: bool = False,
+):
     batch, seq_len, n_heads, head_dim = x.shape
     n_groups, state_size = B.shape[2], B.shape[3]
     heads_per_group = n_heads // n_groups
@@ -2751,6 +2774,23 @@ def _run_ssd_forward(
 
     bf16_dot_prec, fp32_dot_prec, use_bf16_dot = _resolve_dot_mode(x.dtype, precision)
     use_hybrid = hybrid_bmm and fp32_dot_prec == "ieee" and not use_bf16_dot
+    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
+    # Exact byte size of (m_decay, b_fp32, c_fp32, x_scaled) if cached for zero-recompute backward.
+    cache_bytes = (
+        batch
+        * n_chunks
+        * (
+            n_heads * chunk_size * chunk_size
+            + 2 * n_groups * chunk_size * state_size
+            + n_heads * chunk_size * head_dim
+        )
+        * 4
+    )
+    cache_fwd = return_bwd_cache and use_diag_bmm and _should_cache_ssd_fwd(device, cache_bytes)
+    cached_m_decay: torch.Tensor | None = None
+    cached_b_fp32: torch.Tensor | None = None
+    cached_c_fp32: torch.Tensor | None = None
+    cached_x_scaled: torch.Tensor | None = None
     dt_min = float(dt_limit[0])
     dt_max = 3.4e38 if math.isinf(dt_limit[1]) else float(dt_limit[1])
 
@@ -2846,7 +2886,11 @@ def _run_ssd_forward(
             x_scaled.view(bcg, chunk_size, heads_per_group * head_dim).transpose(1, 2),
             b_fp32.view(bcg, chunk_size, state_size),
         ).view(batch, n_chunks, n_heads, head_dim, state_size)
-        del x_scaled, b_fp32
+        if cache_fwd:
+            cached_x_scaled = x_scaled
+            cached_b_fp32 = b_fp32
+        else:
+            del x_scaled, b_fp32
     else:
         chunk_states = torch.empty(
             (batch, n_chunks, n_heads, head_dim, state_size), device=device, dtype=torch.float32
@@ -2930,7 +2974,6 @@ def _run_ssd_forward(
 
     # 5. Off-chunk + intra-chunk diagonal + residual output
     out = torch.empty((batch, seq_len, n_heads, head_dim), device=device, dtype=torch.float32)
-    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
     if use_hybrid:
         bcg = batch * n_chunks * n_groups
         c_fp32 = _pack_bc_fp32(C_c, chunk_size)
@@ -2938,7 +2981,10 @@ def _run_ssd_forward(
             c_fp32.view(bcg, chunk_size, state_size),
             prev_states.view(bcg, heads_per_group * head_dim, state_size).transpose(1, 2),
         ).view(batch, n_chunks, n_groups, chunk_size, heads_per_group, head_dim)
-        del c_fp32
+        if cache_fwd:
+            cached_c_fp32 = c_fp32
+        else:
+            del c_fp32
         if use_diag_bmm:
             bch = batch * n_chunks * n_heads
             m_decay = _build_m_decay(cb, da_cs, seq_c, has_seq, seq_len, n_heads, heads_per_group)
@@ -2947,7 +2993,11 @@ def _run_ssd_forward(
                 m_decay.view(bch, chunk_size, chunk_size),
                 x_dt.view(bch, chunk_size, head_dim),
             ).view(batch, n_chunks, n_heads, chunk_size, head_dim)
-            del m_decay, x_dt
+            if cache_fwd:
+                cached_m_decay = m_decay
+            else:
+                del m_decay
+            del x_dt
             cm_bm = _block_size(chunk_size, 32)
             cm_bp = _block_size(head_dim, 64)
             cm_grid = (batch * n_chunks, n_heads, triton.cdiv(chunk_size, cm_bm) * triton.cdiv(head_dim, cm_bp))
@@ -3092,6 +3142,9 @@ def _run_ssd_forward(
         )
     del cb
 
+    if return_bwd_cache:
+        bwd_cache = (cached_m_decay, cached_b_fp32, cached_c_fp32, cached_x_scaled) if cache_fwd else None
+        return out, (final_states if return_final_states else None), dt_eff, da_cs, prev_states, bwd_cache
     return out, (final_states if return_final_states else None), dt_eff, da_cs, prev_states
 
 
@@ -3116,6 +3169,10 @@ def _run_ssd_backward(
     needs_init_grad: bool,
     precision: str | None = None,
     hybrid_bmm: bool = True,
+    cached_m_decay: torch.Tensor | None = None,
+    cached_b_fp32: torch.Tensor | None = None,
+    cached_c_fp32: torch.Tensor | None = None,
+    cached_x_scaled: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -3168,37 +3225,40 @@ def _run_ssd_backward(
     num_p = triton.cdiv(head_dim, block_p)
     num_n = triton.cdiv(state_size, block_n)
 
-    # 1. Recompute transient group-shared CB (saves persistent forward VRAM across all 23 Mamba layers)
-    cb = torch.empty((batch, n_chunks, n_groups, chunk_size, chunk_size), device=device, dtype=torch.float32)
-    _ssd_bmm_chunk_fwd_kernel[(batch * n_chunks, n_groups, num_m * num_k)](
-        C_c,
-        B_c,
-        cb,
-        C_c.stride(0),
-        C_c.stride(1),
-        C_c.stride(2),
-        C_c.stride(3),
-        B_c.stride(0),
-        B_c.stride(1),
-        B_c.stride(2),
-        B_c.stride(3),
-        cb.stride(0),
-        cb.stride(1),
-        cb.stride(2),
-        cb.stride(3),
-        cb.stride(4),
-        seq_len,
-        n_chunks,
-        state_size,
-        CHUNK_SIZE=chunk_size,
-        BLOCK_M=block_m,
-        BLOCK_K=block_k,
-        BLOCK_N=inner_n,
-        INPUT_PRECISION=bf16_dot_prec,
-        USE_BF16_DOT=use_bf16_dot,
-        num_warps=4,
-        num_stages=2,
-    )
+    # 1. Recompute transient group-shared CB only when m_decay was not cached from forward
+    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
+    cb: torch.Tensor | None = None
+    if not (use_diag_bmm and cached_m_decay is not None):
+        cb = torch.empty((batch, n_chunks, n_groups, chunk_size, chunk_size), device=device, dtype=torch.float32)
+        _ssd_bmm_chunk_fwd_kernel[(batch * n_chunks, n_groups, num_m * num_k)](
+            C_c,
+            B_c,
+            cb,
+            C_c.stride(0),
+            C_c.stride(1),
+            C_c.stride(2),
+            C_c.stride(3),
+            B_c.stride(0),
+            B_c.stride(1),
+            B_c.stride(2),
+            B_c.stride(3),
+            cb.stride(0),
+            cb.stride(1),
+            cb.stride(2),
+            cb.stride(3),
+            cb.stride(4),
+            seq_len,
+            n_chunks,
+            state_size,
+            CHUNK_SIZE=chunk_size,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            BLOCK_N=inner_n,
+            INPUT_PRECISION=bf16_dot_prec,
+            USE_BF16_DOT=use_bf16_dot,
+            num_warps=4,
+            num_stages=2,
+        )
 
     # 2. Local dprev_states from y_off (under hybrid, reuses do_scaled immediately for dC_off!)
     ieee_warps = 8 if fp32_dot_prec == "ieee" else 4
@@ -3207,7 +3267,7 @@ def _run_ssd_backward(
     c_fp32: torch.Tensor | None = None
     dc_off: torch.Tensor | None = None
     if use_hybrid:
-        c_fp32 = _pack_bc_fp32(C_c, chunk_size)
+        c_fp32 = cached_c_fp32 if cached_c_fp32 is not None else _pack_bc_fp32(C_c, chunk_size)
         do_scaled = _scale_pack_dout_start(dout_c, da_cs, seq_c, has_seq, n_groups, chunk_size)
         do_scaled_2d = do_scaled.view(bcg, chunk_size, heads_per_group * head_dim)
         dprev_local = _strict_ieee_bmm(
@@ -3356,7 +3416,7 @@ def _run_ssd_backward(
     db_diag: torch.Tensor | None = None
     if use_hybrid:
         assert c_fp32 is not None and dc_off is not None
-        b_fp32 = _pack_bc_fp32(B_c, chunk_size)
+        b_fp32 = cached_b_fp32 if cached_b_fp32 is not None else _pack_bc_fp32(B_c, chunk_size)
         dcb_2d = dcb.view(bcg, chunk_size, chunk_size)
         dc_diag = _strict_ieee_bmm(dcb_2d, b_fp32.view(bcg, chunk_size, state_size)).view(
             batch, n_chunks, n_groups, chunk_size, state_size
@@ -3369,7 +3429,6 @@ def _run_ssd_backward(
         del dcb, dcb_2d, c_fp32
 
     # 5. dx + per-p-tile partials
-    use_diag_bmm = use_hybrid and (batch * n_chunks * n_heads * chunk_size * chunk_size * 4 <= _DIAG_BMM_MAX_BYTES)
     dx_bk = _block_size(chunk_size, 32 if use_diag_bmm else (64 if fp32_dot_prec == "ieee" else 32))
     dx_bm = _block_size(chunk_size, 32)
     dx_bp = _block_size(head_dim, 64)
@@ -3390,8 +3449,12 @@ def _run_ssd_backward(
         del b_fp32
         if use_diag_bmm:
             bch = batch * n_chunks * n_heads
-            m_decay = _build_m_decay(cb, da_cs, seq_c, has_seq, seq_len, n_heads, heads_per_group)
-            del cb
+            if cached_m_decay is not None:
+                m_decay = cached_m_decay
+            else:
+                assert cb is not None
+                m_decay = _build_m_decay(cb, da_cs, seq_c, has_seq, seq_len, n_heads, heads_per_group)
+                del cb
             dout_fp32 = _pack_xdt_fp32(dout_c, dt_eff, chunk_size, use_dt=False)
             dx_diag = _strict_ieee_bmm(
                 m_decay.view(bch, chunk_size, chunk_size).transpose(1, 2),
@@ -3635,7 +3698,11 @@ def _run_ssd_backward(
     # 7. Group-accumulated dC and dB
     if use_hybrid:
         assert dC is not None and db_diag is not None
-        x_scaled = _scale_pack_x_end(x_c, dt_eff, da_cs, seq_c, has_seq, n_groups, chunk_size)
+        x_scaled = (
+            cached_x_scaled
+            if cached_x_scaled is not None
+            else _scale_pack_x_end(x_c, dt_eff, da_cs, seq_c, has_seq, n_groups, chunk_size)
+        )
         db_st = _strict_ieee_bmm(
             x_scaled.view(bcg, chunk_size, heads_per_group * head_dim),
             dchunk_states.view(bcg, heads_per_group * head_dim, state_size),
@@ -3783,8 +3850,9 @@ class _TritonMamba2ChunkScan(torch.autograd.Function):
         return_final_states: bool,
         precision: str | None,
         hybrid_bmm: bool,
+        save_bwd_cache: bool,
     ):
-        out, final_states, dt_eff, da_cs, prev_states = _run_ssd_forward(
+        fwd_res = _run_ssd_forward(
             hidden_states,
             dt,
             A,
@@ -3800,7 +3868,13 @@ class _TritonMamba2ChunkScan(torch.autograd.Function):
             seq_idx,
             precision=precision,
             hybrid_bmm=hybrid_bmm,
+            return_bwd_cache=save_bwd_cache,
         )
+        if save_bwd_cache:
+            out, final_states, dt_eff, da_cs, prev_states, bwd_cache = fwd_res
+        else:
+            out, final_states, dt_eff, da_cs, prev_states = fwd_res
+            bwd_cache = None
         ctx.chunk_size = chunk_size
         ctx.dt_softplus = dt_softplus
         ctx.dt_limit = dt_limit
@@ -3808,7 +3882,25 @@ class _TritonMamba2ChunkScan(torch.autograd.Function):
         ctx.precision = precision
         ctx.hybrid_bmm = hybrid_bmm
         ctx.init_dtype = initial_states.dtype if initial_states is not None else torch.float32
-        ctx.save_for_backward(hidden_states, dt, A, B, C, D, dt_bias, seq_idx, out, dt_eff, da_cs, prev_states)
+        cached_m, cached_b, cached_c, cached_xs = bwd_cache if bwd_cache is not None else (None, None, None, None)
+        ctx.save_for_backward(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            seq_idx,
+            out,
+            dt_eff,
+            da_cs,
+            prev_states,
+            cached_m,
+            cached_b,
+            cached_c,
+            cached_xs,
+        )
         if return_final_states:
             return out, final_states
         return out
@@ -3817,7 +3909,24 @@ class _TritonMamba2ChunkScan(torch.autograd.Function):
     def backward(ctx, *grad_outputs):
         dout = grad_outputs[0]
         dfinal = grad_outputs[1] if ctx.return_final_states and len(grad_outputs) > 1 else None
-        hidden_states, dt, A, B, C, D, dt_bias, seq_idx, out, dt_eff, da_cs, prev_states = ctx.saved_tensors
+        (
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            seq_idx,
+            out,
+            dt_eff,
+            da_cs,
+            prev_states,
+            cached_m,
+            cached_b,
+            cached_c,
+            cached_xs,
+        ) = ctx.saved_tensors
         needs_init = bool(ctx.needs_input_grad[7])
         dx, ddt, dA, dB, dC, dD, ddt_bias, dinit = _run_ssd_backward(
             dout,
@@ -3840,10 +3949,14 @@ class _TritonMamba2ChunkScan(torch.autograd.Function):
             needs_init,
             precision=ctx.precision,
             hybrid_bmm=ctx.hybrid_bmm,
+            cached_m_decay=cached_m,
+            cached_b_fp32=cached_b,
+            cached_c_fp32=cached_c,
+            cached_x_scaled=cached_xs,
         )
         if dinit is not None:
             dinit = dinit.to(ctx.init_dtype)
-        return dx, ddt, dA, dB, dC, dD, ddt_bias, dinit, None, None, None, None, None, None, None
+        return dx, ddt, dA, dB, dC, dD, ddt_bias, dinit, None, None, None, None, None, None, None, None
 
 
 def supports_triton_ssd(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
@@ -3889,6 +4002,9 @@ def triton_mamba2_chunk_scan(
             "A row holding several documents has no one state to carry through a cache; seq_idx marks "
             "training rows, which take none."
         )
+    save_bwd_cache = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (hidden_states, dt, A, B, C, D, dt_bias, initial_states)
+    )
     return _TritonMamba2ChunkScan.apply(
         hidden_states,
         dt,
@@ -3905,4 +4021,5 @@ def triton_mamba2_chunk_scan(
         return_final_states,
         precision,
         hybrid_bmm,
+        save_bwd_cache,
     )

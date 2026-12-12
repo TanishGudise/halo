@@ -365,8 +365,8 @@ def test_sync_free_packed_all_gather_single_collective_and_async_bwd(monkeypatch
     assert ("ag", 1) in waited and ("ag", 2) in waited
     assert torch.equal(all_x, x.detach().repeat(ep_size, 1))
     assert torch.equal(all_w, w.detach().repeat(ep_size, 1))
-    assert torch.equal(all_e, e.repeat(ep_size, 1))
-    assert all_e.dtype == torch.int64
+    assert torch.equal(all_e, e.repeat(ep_size, 1).to(torch.int32))
+    assert all_e.dtype == torch.int32
 
     gx = torch.randn_like(all_x)
     gw = torch.randn_like(all_w)
