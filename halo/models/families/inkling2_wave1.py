@@ -40,30 +40,24 @@ logger = logging.getLogger(__name__)
 
 _LABEL_IGNORE_INDEX = -100
 _DEFAULT_FLCE_CHUNK_TOKENS = 2048
-_DEFAULT_GRAPH_MAX_TOKENS = 4096
-# Headroom left under the plan's predicted peak. Refit on the c71753a6 and b813ae8c H200 gates, the model below predicts
-# each large point 4 to 8 GiB over its measured peak, so 5.5 GiB plans every point under 134.3 GiB and keeps measured
-# peaks near 126-129 GiB (with 10-14 GiB real HBM headroom on H200 139.8 GiB) while adding +4-5 SAC calls on 16k-20k
-# shapes and +2 uncheckpointed calls on 8192x1.
-_DEFAULT_GC_SAFETY_GIB = 5.5
-# Memory model of one Inkling-2-Mini training step on one GPU: what is allocated, plus the fixed scratch, plus per 1k
-# tokens the checkpointed cost, each uncheckpointed call's activations, each selective call's kept matmuls and each
-# checkpointed call's kept attention; the graphs' private pools reserve their own share on top. Fit on the c71753a6
-# gate (HF job 6b17a656, one H200, 139.8 GiB), every point at its final plan, with kept attention at the 16.9 KiB a
-# token a call measured there: 4096x5 peaked at 113.4 GiB allocated (12 selective, 48 kept), the 16,384-token points at
-# 114.4 (27 selective, 48 kept), 4096x1 at 115.2 (47 uncheckpointed, 1 selective and kept), and 1024x1 and 2048x1, every
-# call uncheckpointed and graphed, at 66.6 and 83.0, from 49.2-49.3 GiB allocated. With the scratch at 1.0 that gives
-# 1.68 GiB per 1k tokens checkpointed, 0.057 a selective call and 0.308 an uncheckpointed one, and each constant below
-# carries a few percent over its fit.
-# Saved activations of one uncheckpointed call per 1k tokens: 0.308 fit (Wave 4's copies and the fused sink epilogue
-# took it from 0.33-0.345).
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.32
-# What a step holds per 1k tokens with every call checkpointed: the 48 calls' inputs (hidden, block and message states)
-# and one call's recompute and backward: 1.68 fit.
-_CHECKPOINTED_GIB_PER_1K_TOK = 1.75
-# Kept matmul outputs of one call under selective checkpointing (``inkling2_sac.py``) per 1k tokens: 0.057 fit (57 KiB
-# per token measured on Mini's dims on CPU).
-_SAC_GIB_PER_1K_TOK_PER_CALL = 0.06
+_DEFAULT_GRAPH_MAX_TOKENS = 8192
+# Headroom left under the plan's predicted peak. Refit on the 71b1af03 H200 lock after Wave 9's three activation-HBM
+# cuts (frozen-weight zero-save in grouped_mm: -54 KiB/tok; deferred message_input inside decoder checkpoints: -0.844
+# GiB/1k on checkpointed steps; compact rank-64 gate_in save in _FusedMessageGate: -35.5 KiB/tok per looped call),
+# keeping measured H200 peaks near 129-134 GiB (+5.7 to +10 GiB real HBM headroom on 139.8 GiB) while unlocking 48/48
+# uncheckpointed unified CUDA graphs on 8192x1, 45+/48 SAC on 4096x5, 7-8 uncheckpointed calls on 16k shapes, and
+# 48/48 keep_attention + 17+ SAC on 32768x1.
+_DEFAULT_GC_SAFETY_GIB = 3.5
+# Memory model of one Inkling-2-Mini training step on one GPU, refit on 71b1af03 (139.8 GiB H200, 49.3 GiB base alloc,
+# 1.0 GiB scratch) + Wave 9 exact byte-level savings:
+# - Checkpointed step floor: 1.505 GiB/1k (71b1af03 at 32768x1) minus 0.844 GiB/1k (24 deferred fp32 message tensors)
+#   = 0.665 GiB/1k empirical -> 0.70 GiB/1k (+5.3% margin).
+# - Uncheckpointed call delta over checkpointed floor: 0.246 GiB/1k (71b1af03) - 0.0527 (grouped_mm zero-save) - 0.0173
+#   (_FusedMessageGate compact gate_in) + 0.0176 (messages live on uncheckpointed looped calls) = 0.194 -> 0.198 GiB/1k.
+# - Selective call kept matmuls (inkling2_sac.py): 0.056 empirical -> 0.057 GiB/1k.
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.198
+_CHECKPOINTED_GIB_PER_1K_TOK = 0.70
+_SAC_GIB_PER_1K_TOK_PER_CALL = 0.057
 # What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
 # ``kept_attention_gib_per_1k_tok`` (pessimistic until a call measures it, then the measurement plus 15%).
 _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL = KEEP_FIRST_GIB_PER_1K_TOK
@@ -72,9 +66,9 @@ _STEP_FIXED_GIB = 1.0
 # Reserved but unallocated in the per-call graphs' private pools: 10.3 GiB at 1,024 tokens, 16.3 at 2,048.
 _GRAPH_POOL_GIB = 4.3
 _GRAPH_POOL_GIB_PER_1K_TOK = 6.0
-# Single shared pool for unified whole-model 48-call capture reuses all transient scratch across calls, saving ~24 GiB
-# at 4,096 tokens and unlocking CUDA graphs on 4096x1 with ~17 GiB real headroom on H200.
-_UNIFIED_GRAPH_POOL_GIB = 4.5
+# Single shared pool for unified whole-model 48-call capture reuses all transient scratch across calls (measured
+# rsvd - alloc = 0.7 / 1.0 / 2.7 GiB at 1k / 2k / 4k tokens), unlocking unified capture through 8,192 tokens on H200.
+_UNIFIED_GRAPH_POOL_GIB = 3.5
 # Eager warmup calls per (call_idx, geometry) before capturing a whole-layer CUDA graph so FlexAttention,
 # attention_residual, causal_conv1d, grouped_mm, and crossing_taps/BlockMask caches are all populated first.
 _GRAPH_WARMUP_CALLS = 2
@@ -111,6 +105,19 @@ def _first_hooked_submodule(
     return None
 
 
+def _cached_mask_all_ones(attention_mask: torch.Tensor) -> bool | None:
+    """Return CPU-precomputed all-ones flag attached by ``DistributedSFTTrainer._prepare_inputs``, or ``None``."""
+    cached = getattr(attention_mask, "_halo_all_ones", None)
+    if (
+        cached is not None
+        and len(cached) == 3
+        and cached[0] == attention_mask.data_ptr()
+        and cached[1] == attention_mask._version
+    ):
+        return bool(cached[2])
+    return None
+
+
 def _attention_mask_is_unpadded(attention_mask: torch.Tensor | dict | None, batch_size: int, seq_len: int) -> bool:
     """True when ``attention_mask`` is absent, an all-None mask mapping, or an all-ones ``[batch, seq]`` tensor."""
     if attention_mask is None:
@@ -122,6 +129,9 @@ def _attention_mask_is_unpadded(attention_mask: torch.Tensor | dict | None, batc
         and attention_mask.ndim == 2
         and tuple(attention_mask.shape) == (batch_size, seq_len)
     ):
+        cached = _cached_mask_all_ones(attention_mask)
+        if cached is not None:
+            return cached
         return bool(attention_mask.all())
     return False
 
@@ -456,8 +466,24 @@ def fused_inkling2_lm_head_ce(
     if shift_targets.dtype != torch.long:
         shift_targets = shift_targets.to(torch.long)
 
-    valid_idx = (shift_targets != ignore_index).nonzero(as_tuple=True)[0]
-    n_valid = int(valid_idx.numel())
+    valid_idx: torch.Tensor | None = None
+    n_valid: int | None = None
+    if shift_labels is None and ignore_index == _LABEL_IGNORE_INDEX and labels is not None:
+        cached = getattr(labels, "_halo_shift_valid", None)
+        if (
+            cached is not None
+            and len(cached) == 5
+            and cached[0] == labels.data_ptr()
+            and cached[1] == labels._version
+            and cached[4] == shift_targets.numel()
+        ):
+            valid_idx, n_valid = cached[2], int(cached[3])
+            if valid_idx is not None and valid_idx.device != shift_hidden.device:
+                valid_idx = valid_idx.to(shift_hidden.device, non_blocking=True)
+
+    if n_valid is None:
+        valid_idx = (shift_targets != ignore_index).nonzero(as_tuple=True)[0]
+        n_valid = int(valid_idx.numel())
     if n_valid == 0:
         zero_loss = (hidden_states.sum() * 0.0).float()
         if lm_head_weight.requires_grad:
@@ -466,6 +492,7 @@ def fused_inkling2_lm_head_ce(
         return zero_loss, acc
 
     if n_valid < shift_targets.numel():
+        assert valid_idx is not None
         compact_hidden = shift_hidden.index_select(0, valid_idx).contiguous()
         compact_targets = shift_targets.index_select(0, valid_idx).contiguous()
     else:
@@ -1375,6 +1402,9 @@ class _StepPlan:
     unified_graph_eligible: bool = False
     unified_graph_state: _UnifiedModelGraphState | None = None
     per_layer_fallback_eligible: bool = False
+    checkpointing_enabled: bool = True
+    deferred_message: tuple[Any, nn.Module, torch.Tensor, torch.Tensor, int] | None = None
+    deferred_message_sentinel: torch.Tensor | None = None
 
     def next_call_idx(self) -> int:
         idx = self.call_idx
@@ -1385,6 +1415,35 @@ class _StepPlan:
 def _active_step_plan() -> _StepPlan | None:
     stack: list[_StepPlan] | None = getattr(_plan_state, "stack", None)
     return stack[-1] if stack else None
+
+
+def defer_message_input_if_checkpointed(
+    compute_fn,
+    module: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    loop_layer_idx: int,
+) -> torch.Tensor | None:
+    """Defer ``Inkling2LoopMessageAttentionResidual`` into the immediately following checkpointed decoder-layer call.
+
+    Returns a 0-byte sentinel tensor when deferred (avoiding keeping 24 x 36 KiB/tok = 0.844 GiB/1k of fp32 message
+    tensors live across checkpoint boundaries), else ``None`` so the caller computes messages immediately.
+    """
+    plan = _active_step_plan()
+    if (
+        plan is None
+        or not plan.checkpointing_enabled
+        or not torch.is_grad_enabled()
+        or not module.training
+        or plan.call_idx in plan.skip_gc_calls
+        or _has_hooks(module)
+        or _is_fsdp_module(module)
+    ):
+        return None
+    if plan.deferred_message_sentinel is None or plan.deferred_message_sentinel.device != block_states.device:
+        plan.deferred_message_sentinel = block_states.new_empty(0)
+    plan.deferred_message = (compute_fn, module, block_states, partial_block_states, loop_layer_idx)
+    return plan.deferred_message_sentinel
 
 
 def _build_step_plan(
@@ -1486,6 +1545,10 @@ def _build_step_plan(
         static_pos = _get_canonical_position_ids(device, seq_len)
         # Re-use static canonical [1, S] position_ids on warmup steps so BlockMask + crossing_taps caches attach to it.
         replacement_pos = static_pos
+    elif cache is None and not use_cache and position_ids is None:
+        # Reuse the cached canonical [1, S] position_ids on ungraphed shapes too so crossing_taps and _single_document
+        # hit their tensor-attribute cache on steps 2+ instead of running GPU nonzero()/all() syncs every step.
+        replacement_pos = _get_canonical_position_ids(device, seq_len)
 
     log_key = (
         n_tokens,
@@ -1530,6 +1593,9 @@ def _build_step_plan(
         unified_graph_eligible=unified_graph_eligible,
         unified_graph_state=_get_unified_graph_state(text_model) if unified_graph_eligible else None,
         per_layer_fallback_eligible=per_layer_eligible,
+        checkpointing_enabled=any(
+            getattr(layer, "gradient_checkpointing", False) for layer in getattr(text_model, "layers", ())
+        ),
     )
     return plan, replacement_pos
 
@@ -1595,6 +1661,17 @@ def wrap_text_model_forward(upstream):
                 plan.graph_eligible = True
                 plan.graph_state = _get_model_graph_state(self)
 
+        effective_attention_mask = attention_mask
+        if (
+            cache is None
+            and not use_cache
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and _cached_mask_all_ones(attention_mask) is True
+        ):
+            # CPU-verified all-ones mask is identical to None for causal masking and skips 3 GPU all() syncs.
+            effective_attention_mask = None
+
         stack = getattr(_plan_state, "stack", None)
         if stack is None:
             stack = _plan_state.stack = []
@@ -1603,7 +1680,7 @@ def wrap_text_model_forward(upstream):
             return upstream(
                 self,
                 input_ids=input_ids,
-                attention_mask=attention_mask,
+                attention_mask=effective_attention_mask,
                 position_ids=effective_position_ids,
                 cache=cache,
                 inputs_embeds=inputs_embeds,
@@ -1663,30 +1740,61 @@ def wrap_decoder_layer_with_wave1(inner_forward):
     def forward(self, *args, **kwargs):
         is_outermost = type(self).forward is forward
         plan = _active_step_plan() if (is_outermost and self.training and torch.is_grad_enabled()) else None
+        deferred_msg = None
+        if (
+            plan is not None
+            and plan.deferred_message is not None
+            and len(args) >= 3
+            and args[2] is plan.deferred_message_sentinel
+        ):
+            deferred_msg = plan.deferred_message
+            plan.deferred_message = None
+
         call_idx = plan.next_call_idx() if plan is not None else -1
 
         should_checkpoint = is_outermost and self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         if plan is None or _is_fsdp_module(self) or get_global_world_size() > 1:
+            if deferred_msg is not None:
+                compute_fn, msg_mod, prev_bs, prev_h, loop_layer_idx = deferred_msg
+                msgs = compute_fn(msg_mod, prev_bs, prev_h, loop_layer_idx)
+                args = (args[0], args[1], msgs, *args[3:])
             if should_checkpoint:
                 return _run_checkpointed(self, inner_forward, args, kwargs)
             return inner_forward(self, *args, **kwargs)
 
         skip_gc = call_idx in plan.skip_gc_calls
         if should_checkpoint and not skip_gc:
+            ckpt_fn = inner_forward
+            ckpt_args = args
+            if deferred_msg is not None:
+                compute_fn, msg_mod, prev_bs, prev_h, loop_layer_idx = deferred_msg
+
+                def _inner_with_deferred_msg(layer_self, h, bs, p_bs, p_h, *rest, **kw):
+                    msgs = compute_fn(msg_mod, p_bs, p_h, loop_layer_idx)
+                    return inner_forward(layer_self, h, bs, msgs, *rest, **kw)
+
+                ckpt_fn = _inner_with_deferred_msg
+                ckpt_args = (args[0], args[1], prev_bs, prev_h, *args[3:])
+
             stateful = _layer_has_stateful_moe_tracking(self)
             selective = call_idx in plan.sac_calls and not stateful
             keep_attention = call_idx in plan.keep_calls and not stateful
             if selective or keep_attention:
                 return run_sac_checkpointed(
                     self,
-                    inner_forward,
-                    args,
+                    ckpt_fn,
+                    ckpt_args,
                     kwargs,
                     selective=selective,
                     keep_attention=keep_attention,
                     full_attention=call_idx in plan.full_calls,
                 )
-            return _run_checkpointed(self, inner_forward, args, kwargs)
+            return _run_checkpointed(self, ckpt_fn, ckpt_args, kwargs)
+
+        if deferred_msg is not None:
+            compute_fn, msg_mod, prev_bs, prev_h, loop_layer_idx = deferred_msg
+            msgs = compute_fn(msg_mod, prev_bs, prev_h, loop_layer_idx)
+            args = (args[0], args[1], msgs, *args[3:])
 
         # Try 1-GPU whole-layer CUDA graph when eligible (all calls skip GC, canonical unpadded single-doc sequence).
         if plan.graph_eligible and plan.graph_state is not None and plan.static_position_ids is not None:

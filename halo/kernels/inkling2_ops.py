@@ -396,23 +396,29 @@ class _FusedMessageGate(torch.autograd.Function):
 
         need_down_w = bool(ctx.needs_input_grad[2])
         need_gate_w = bool(ctx.needs_input_grad[3])
+        # ``gate_in`` is [N, rank] (rank=64), 72x smaller than ``raw_gates`` [N, 2*H] (4608): save ``gate_in`` and
+        # recompute the tiny [N, 64] @ [64, 4608] matmul in backward to save ~35.5 KiB/tok per looped call (~6.7 GiB
+        # at 8192x1) with bit-identical ``raw_gates``.
+        compact_gate = gate_in.shape[-1] * 8 <= raw_gates.shape[-1]
         ctx.orig_shape = orig_shape
         ctx.save_for_backward(
             h_2d,
             m_2d,
             rstd_h,
             rstd_m,
-            raw_gates,
+            None if compact_gate else raw_gates,
             down_weight,
             packed_gate_weight,
             normed_cat if need_down_w else None,
-            gate_in if need_gate_w else None,
+            gate_in if (compact_gate or need_gate_w) else None,
         )
         return out.view(orig_shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         h_2d, m_2d, rstd_h, rstd_m, raw_gates, down_w, gate_w, normed_cat, gate_in = ctx.saved_tensors
+        if raw_gates is None:
+            raw_gates = torch.mm(gate_in, gate_w.t())
         n_rows, hidden_size = h_2d.shape
         dout = grad_out.contiguous().view(n_rows, hidden_size)
         dg = torch.empty_like(raw_gates)

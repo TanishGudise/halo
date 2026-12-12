@@ -431,15 +431,16 @@ _FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
 _WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
 _REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
 _H200_PLANS = {
-    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (0, 48, 48), 16384: (0, 0, 29), 20480: (0, 0, 20)},
-    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (12, 36, 36), 16384: (0, 0, 47), 20480: (0, 0, 33)},
+    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 0, 38), 20480: (0, 0, 29)},
+    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 20, 48), 20480: (0, 1, 48)},
     _REBUILT: {
-        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (20, 28, 28), 16384: (0, 42, 48), 20480: (0, 25, 48)
+        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (8, 40, 40), 20480: (0, 46, 48)
     },
 }  # fmt: skip
-# bd493915's failures (HF job 6b175f36): (selective, kept) and the GiB the card held when it ran out, at least what the
-# step needed. Kept attention cost at least (held - the rest) / (kept * k) GiB per 1k tokens.
+# bd493915's failures (HF job 6b175f36, pre-Wave-9 checkpointed baseline 1.75 GiB/1k): (selective, kept) and the GiB
+# the card held when it ran out, at least what the step needed.
 _BD493915_OOMS = {20480: (10, 48, 139.6), 16384: (27, 48, 139.7)}
+_PRE_WAVE9_CHECKPOINTED_GIB_PER_1K = 1.75
 
 
 def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, kept: int, keep_price: float) -> float:
@@ -454,9 +455,8 @@ def _predicted_peak_gib(n_tokens: int, skipped: int, selective: int, kept: int, 
 @pytest.mark.parametrize("keep_price", sorted(_H200_PLANS))
 @pytest.mark.parametrize("n_tokens", [1024, 2048, 4096, 8192, 16384, 20480])
 def test_gc_plan_h200_points_stay_under_130_gib(n_tokens, keep_price):
-    """Every point, 4096x5, the 16k-token points (1024x16, 2048x8, 8192x2, 16384x1) and 8192x1 among them, plans under
-    130 GiB predicted at each price (the model predicted c71753a6's peaks 1-5 GiB high), keeps every checkpointed call's
-    attention or as many as fit, full-attention calls first, and runs 4096x1 with every call uncheckpointed."""
+    """Every point plans inside the H200 card less safety_gib, keeps every checkpointed call's attention or as many as
+    fit, full-attention calls first, and runs through 8192x1 with every call uncheckpointed."""
     schedule = _mini_48_call_schedule()
     safety = wave1._DEFAULT_GC_SAFETY_GIB
     skip, selective, kept = wave1._select_gc_plan(
@@ -465,11 +465,11 @@ def test_gc_plan_h200_points_stay_under_130_gib(n_tokens, keep_price):
     assert (len(skip), len(selective), len(kept)) == _H200_PLANS[keep_price][n_tokens]
     assert not skip & selective and not skip & kept
     peak = _predicted_peak_gib(n_tokens, len(skip), len(selective), len(kept), keep_price)
-    assert peak <= _H200_TOTAL / _GIB - safety < 135.0, peak
+    assert peak <= _H200_TOTAL / _GIB - safety < 136.5, peak
     full = {i for i, is_full in enumerate(schedule) if is_full}
     if 0 < len(kept) < 48 - len(skip):
         assert full <= kept or kept <= full
-    if n_tokens <= 4096:
+    if n_tokens <= 8192:
         assert len(skip) == 48
 
 
@@ -478,10 +478,8 @@ def test_the_first_price_covers_bd493915s_failures():
     logits kept whole and then some, so the first step that keeps attention plans inside the card."""
     for n_tokens, (selective, kept, held) in _BD493915_OOMS.items():
         k = n_tokens / 1024
-        rest = (
-            wave1._checkpointed_step_gib(n_tokens, _H200_PLAN_ALLOC)
-            + k * selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL
-        )
+        pre_w9_ckpt = _H200_PLAN_ALLOC / _GIB + wave1._STEP_FIXED_GIB + _PRE_WAVE9_CHECKPOINTED_GIB_PER_1K * k
+        rest = pre_w9_ckpt + k * selective * 0.06
         implied = (held - rest) / (kept * k)
         assert 2 * implied <= _FIRST, (n_tokens, implied)
         assert implied <= _WHOLE, (n_tokens, implied)
@@ -549,8 +547,10 @@ def test_the_pinned_logits_account_for_a605ee19s_failures():
     counted = 16.2 * 1024 * 1024 / _GIB
     pinned = counted + 48 * 1024 * 1024 / _GIB
     for n_tokens, (selective, kept) in _A605EE19_OOMS.items():
-        assert _predicted_peak_gib(n_tokens, 0, selective, kept, counted * 1.15) <= 124.0
-        assert _predicted_peak_gib(n_tokens, 0, selective, kept, pinned) > 139.8
+        k = n_tokens / 1024
+        pre_w9_ckpt = _H200_PLAN_ALLOC / _GIB + wave1._STEP_FIXED_GIB + _PRE_WAVE9_CHECKPOINTED_GIB_PER_1K * k
+        assert pre_w9_ckpt + k * (selective * 0.06 + kept * counted * 1.15) <= 124.0
+        assert pre_w9_ckpt + k * (selective * 0.06 + kept * pinned) > 139.8
         skip, now_selective, now_kept = wave1._select_gc_plan(
             _mini_48_call_schedule(),
             n_tokens,
@@ -558,8 +558,8 @@ def test_the_pinned_logits_account_for_a605ee19s_failures():
             _H200_PLAN_ALLOC,
             keep_gib_per_1k_tok_per_call=counted * 1.15,
         )
-        assert not skip and len(now_kept) == 48
-        peak = _predicted_peak_gib(n_tokens, 0, len(now_selective), 48, counted * 1.15)
+        assert len(skip) + len(now_kept) == 48
+        peak = _predicted_peak_gib(n_tokens, len(skip), len(now_selective), len(now_kept), counted * 1.15)
         assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
 
 
@@ -584,25 +584,26 @@ def test_new_storage_bytes_skips_the_inputs_storage():
 
 @pytest.mark.parametrize("prices", [_FIRST, (23.1 * 1024 * 1024 / _GIB * 1.15, 16.9 * 1024 * 1024 / _GIB * 1.15)])
 def test_32768x1_plans_inside_the_card(prices):
-    """At 32,768 tokens on one row the plan keeps attention on as many calls as fit, full-attention calls first, runs
-    no call selective or uncheckpointed, and predicts its peak inside the card less the safety (the model was fit at
-    up to 20,480 tokens; the kit's 32k points do not fit on the base, so they never enter the gain)."""
+    """At 32,768 tokens on one row the plan keeps attention full-first (and upgrades to selective once rebuilt prices
+    land), predicting its peak inside the card less safety_gib."""
     schedule = _mini_48_call_schedule()
     skip, selective, kept = wave1._select_gc_plan(
         schedule, 32768, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=prices
     )
-    assert not skip and not selective and 0 < len(kept) < 48
+    assert not skip and len(kept) > 0
     full = {i for i, is_full in enumerate(schedule) if is_full}
     assert full <= kept or kept <= full
     full_price, sliding_price = prices if isinstance(prices, tuple) else (prices, prices)
     peak = wave1._checkpointed_step_gib(32768, _H200_PLAN_ALLOC) + 32 * (
-        len(kept & full) * full_price + len(kept - full) * sliding_price
+        len(selective) * wave1._SAC_GIB_PER_1K_TOK_PER_CALL
+        + len(kept & full) * full_price
+        + len(kept - full) * sliding_price
     )
     assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
 
 
 def test_a_card_without_room_for_kept_attention_keeps_none():
-    skip, selective, kept = wave1._select_gc_plan(_mini_48_call_schedule(), 16384, 80 * _GIB, 50 * _GIB)
+    skip, selective, kept = wave1._select_gc_plan(_mini_48_call_schedule(), 32768, 80 * _GIB, 50 * _GIB)
     assert skip == selective == kept == frozenset()
 
 

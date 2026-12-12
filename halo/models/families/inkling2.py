@@ -18,6 +18,7 @@ from halo.env import env_flag
 from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, relative_logits
 from halo.models.families.inkling2_wave1 import (
+    defer_message_input_if_checkpointed,
     wrap_causal_lm_forward,
     wrap_conditional_gen_forward,
     wrap_decoder_layer_with_wave1,
@@ -136,11 +137,8 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
-def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads; on CUDA the
-    ``attention_residual`` kernels."""
+def _compute_message_attention_residual(self, block_states, partial_block_states, loop_layer_idx):
+    """Compute Inkling-2-Mini's four looped-layer messages from the previous pass's block states."""
     if uses_attention_residual_kernels(block_states):
         hidden_size = partial_block_states.shape[-1]
         queries = self.query[loop_layer_idx].float()
@@ -154,6 +152,20 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
+    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
+    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads; on CUDA the
+    ``attention_residual`` kernels. When the upcoming decoder call is checkpointed, defer materializing the 4-query
+    fp32 message tensor (36 KiB/tok) into the checkpoint so only the shared previous-pass inputs stay live."""
+    deferred = defer_message_input_if_checkpointed(
+        _compute_message_attention_residual, self, block_states, partial_block_states, loop_layer_idx
+    )
+    if deferred is not None:
+        return deferred
+    return _compute_message_attention_residual(self, block_states, partial_block_states, loop_layer_idx)
 
 
 def _relative_distance_forward(upstream):

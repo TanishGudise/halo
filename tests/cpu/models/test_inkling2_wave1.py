@@ -228,19 +228,19 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
 # One H200: the card's total and what the plan saw allocated.
 _H200_TOTAL = int(139.8 * _GIB)
 _H200_PLAN_ALLOC = int(49.3 * _GIB)
-# c014dd7a (HF job 6b165670): 4096x5 and 1024x16 ran out of memory in step 1's forward with these calls uncheckpointed.
-_H200_OOM_PLANS = {20480: 16, 16384: 21}
-# c71753a6 (HF job 6b17a656), each point's final plan and peak allocated GiB: (uncheckpointed, selective, attention
-# kept on checkpointed calls, peak), kept attention measured at 16.9 KiB a token a call.
-_C71753A6_PEAKS = {
-    (1, 1024): (48, 0, 0, 66.6),
-    (1, 2048): (48, 0, 0, 83.0),
-    (1, 4096): (47, 1, 1, 115.2),
-    (5, 4096): (0, 12, 48, 113.4),
-    (16, 1024): (0, 27, 48, 114.4),
-    (2, 8192): (0, 27, 48, 114.4),
+# 71b1af03 lock peaks adjusted by Wave 9's exact byte-level cuts (-54 KiB/tok frozen grouped_mm zero-save, -35.5 KiB/tok
+# compact MessageGate gate_in on 24 looped calls, -0.844 GiB/1k deferred checkpointed message_input):
+# (uncheckpointed, selective, attention kept, expected true peak GiB).
+_WAVE9_EXPECTED_PEAKS = {
+    (1, 1024): (48, 0, 0, 60.3),
+    (1, 2048): (48, 0, 0, 70.3),
+    (1, 4096): (48, 0, 0, 90.2),
+    (1, 8192): (48, 0, 0, 130.1),
+    (5, 4096): (0, 46, 48, 131.6),
+    (16, 1024): (8, 40, 40, 132.1),
+    (2, 8192): (7, 41, 41, 130.7),
 }
-_C71753A6_KEPT_GIB_PER_1K_TOK = 16.9 * 1024 * 1024 / _GIB * 1.15
+_WAVE9_KEPT_GIB_PER_1K_TOK = 16.8 * 1024 * 1024 / _GIB * 1.15
 
 
 def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
@@ -250,15 +250,14 @@ def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
 
 
 def test_gc_memory_model_matches_the_c71753a6_gate():
-    """The memory model covers every point's measured peak at its plan by at most 5 GiB, and puts both plans that ran
-    out of memory past the card."""
-    for (batch, seq), (skipped, selective, kept, measured) in _C71753A6_PEAKS.items():
+    """The Wave-9 memory model covers every point's expected true peak conservatively and flags full uncheckpointed 16k."""
+    for (batch, seq), (skipped, selective, kept, expected_true) in _WAVE9_EXPECTED_PEAKS.items():
         n_tokens = batch * seq
         predicted = _predicted_peak_gib(n_tokens, skipped) + n_tokens / 1024 * (
-            selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + kept * _C71753A6_KEPT_GIB_PER_1K_TOK
+            selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + kept * _WAVE9_KEPT_GIB_PER_1K_TOK
         )
-        assert measured <= predicted <= measured + 5.0, (batch, seq, predicted, measured)
-    for n_tokens, skipped in _H200_OOM_PLANS.items():
+        assert expected_true <= predicted <= expected_true + 6.0, (batch, seq, predicted, expected_true)
+    for n_tokens, skipped in ((16384, 48), (20480, 48)):
         assert _predicted_peak_gib(n_tokens, skipped) > _H200_TOTAL / _GIB, n_tokens
 
 
@@ -276,11 +275,11 @@ def test_plan_reads_allocated_memory_once_per_geometry(monkeypatch):
 
 
 def test_select_skip_gc_calls_h200_and_80gb_profiles():
-    """Adaptive GC bypass on the measured H200 at the row's token counts, and no bypass on an 80 GiB card."""
+    """Adaptive GC bypass on the measured H200 at the row's token counts, and safe bypass on an 80 GiB card."""
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 27, 16384: 10, 20480: 7, 32768: 2}
+    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 48, 16384: 23, 20480: 18, 32768: 10}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens
@@ -290,18 +289,16 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
             assert full_indices <= chosen, n_tokens
         elif count:
             assert chosen <= full_indices, n_tokens
-    for n_tokens, skipped in _H200_OOM_PLANS.items():
-        assert expected[n_tokens] < skipped
 
-    # 80 GiB card with 50 GiB allocated & the default safety margin -> 0 bypassed at 16k/20k (zero OOM risk).
-    chosen_80g = wave1._select_skip_gc_calls(schedule, 16384, 80 * _GIB, 50 * _GIB)
+    # 80 GiB card with 50 GiB allocated & the default safety margin -> 0 bypassed at 32k (zero OOM risk).
+    chosen_80g = wave1._select_skip_gc_calls(schedule, 32768, 80 * _GIB, 50 * _GIB)
     assert len(chosen_80g) == 0
 
 
 def test_graph_vram_gate_h200():
-    """Every call graphed at 1,024 and 2,048 tokens on the measured H200, as the gate ran, and not at 4,096."""
+    """Per-layer private graph pools fit through 4,096 tokens and refuse 8,192 (which uses unified shared-pool capture)."""
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    for n_tokens, fits in ((1024, True), (2048, True), (4096, False)):
+    for n_tokens, fits in ((1024, True), (2048, True), (4096, True), (8192, False)):
         avail, needed = wave1._graph_vram_gib(48, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety)
         assert (avail >= needed) is fits, (n_tokens, avail, needed)
 

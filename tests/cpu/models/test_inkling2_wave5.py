@@ -400,7 +400,7 @@ def test_rms_norm_cast_and_block128_softcapped_glu_build_sm90a_zero_spills():
 
 def test_unified_graph_vram_gate_unlocks_4096x1_on_h200():
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    for n_tokens, fits in ((1024, True), (2048, True), (4096, True), (8192, False)):
+    for n_tokens, fits in ((1024, True), (2048, True), (4096, True), (8192, True), (16384, False)):
         avail, needed = wave1._unified_graph_vram_gib(48, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety)
         assert (avail >= needed) is fits, (n_tokens, avail, needed)
 

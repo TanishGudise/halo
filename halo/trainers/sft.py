@@ -149,6 +149,43 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def _prepare_inputs(self, inputs):
+        """Attach CPU-precomputed supervised-label indices and unpadded-mask flags onto CUDA tensors without mutating
+        the ``inputs`` dict keys/values, eliminating step-boundary ``nonzero()`` and ``all()`` host syncs."""
+        cpu_shift_valid = None
+        cpu_mask_all_ones = None
+        if isinstance(inputs, dict):
+            labels = inputs.get("labels")
+            if isinstance(labels, torch.Tensor) and labels.device.type == "cpu" and labels.ndim >= 2:
+                shift = labels[..., 1:].reshape(-1)
+                valid_idx = (shift != LABEL_IGNORE_INDEX).nonzero(as_tuple=True)[0]
+                n_valid = int(valid_idx.numel())
+                total_shift = int(shift.numel())
+                cpu_shift_valid = (valid_idx if 0 < n_valid < total_shift else None, n_valid, total_shift)
+            mask = inputs.get("attention_mask")
+            if isinstance(mask, torch.Tensor) and mask.device.type == "cpu" and mask.ndim == 2:
+                cpu_mask_all_ones = bool(mask.all())
+
+        prepared = super()._prepare_inputs(inputs)
+        if isinstance(prepared, dict):
+            if cpu_shift_valid is not None:
+                gpu_labels = prepared.get("labels")
+                if isinstance(gpu_labels, torch.Tensor) and gpu_labels.is_cuda:
+                    valid_cpu, n_valid, total_shift = cpu_shift_valid
+                    valid_gpu = valid_cpu.to(gpu_labels.device, non_blocking=True) if valid_cpu is not None else None
+                    gpu_labels._halo_shift_valid = (
+                        gpu_labels.data_ptr(),
+                        gpu_labels._version,
+                        valid_gpu,
+                        n_valid,
+                        total_shift,
+                    )
+            if cpu_mask_all_ones is not None:
+                gpu_mask = prepared.get("attention_mask")
+                if isinstance(gpu_mask, torch.Tensor) and gpu_mask.is_cuda:
+                    gpu_mask._halo_all_ones = (gpu_mask.data_ptr(), gpu_mask._version, cpu_mask_all_ones)
+        return prepared
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
