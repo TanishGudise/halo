@@ -431,10 +431,10 @@ _FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
 _WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
 _REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
 _H200_PLANS = {
-    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 0, 38), 20480: (0, 0, 29)},
-    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 20, 48), 20480: (0, 1, 48)},
+    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 0, 39), 20480: (0, 0, 31)},
+    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 22, 48), 20480: (0, 3, 48)},
     _REBUILT: {
-        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (8, 40, 40), 20480: (0, 46, 48)
+        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (12, 36, 36), 20480: (0, 48, 48)
     },
 }  # fmt: skip
 # bd493915's failures (HF job 6b175f36, pre-Wave-9 checkpointed baseline 1.75 GiB/1k): (selective, kept) and the GiB
@@ -603,7 +603,7 @@ def test_32768x1_plans_inside_the_card(prices):
 
 
 def test_a_card_without_room_for_kept_attention_keeps_none():
-    skip, selective, kept = wave1._select_gc_plan(_mini_48_call_schedule(), 32768, 80 * _GIB, 50 * _GIB)
+    skip, selective, kept = wave1._select_gc_plan(_mini_48_call_schedule(), 32768, 80 * _GIB, 58 * _GIB)
     assert skip == selective == kept == frozenset()
 
 

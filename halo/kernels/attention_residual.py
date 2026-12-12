@@ -292,6 +292,295 @@ class _AttentionResidual(torch.autograd.Function):
         return dblocks, dpartial, dqueries, None, None
 
 
+def _columns_gram(stack_pad: int, query_pad: int) -> int:
+    """Sweep width for the Gram-matrix fused ``AttentionResidual + RMSNorm->bf16`` forward kernel (``STACK_PAD <= 4``):
+    keeps ``gram`` (``S*S*B``) + ``dots`` (``S*Q*B``) inside 32 floats/thread at 4 warps (0 B spills on sm_90a)."""
+    per_column = stack_pad * (stack_pad + query_pad)
+    return min(256, max(32, 1 << ((_ACCUMULATOR // per_column).bit_length() - 1)))
+
+
+@triton.jit(do_not_specialize=["n_finished", "n_queries", "hidden_units"])
+def _residual_rms_norm_cast_fwd_kernel(
+    blocks_ptr,
+    partial_ptr,
+    query_ptr,
+    norm_w_ptr,
+    out_ptr,
+    rstd_ptr,
+    weight_ptr,
+    norm_rstd_ptr,
+    y_dot_y_ptr,
+    n_finished,
+    n_queries,
+    hidden_units,
+    eps,
+    scale,
+    norm_eps,
+    STACK_PAD: tl.constexpr,
+    QUERY_PAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Zero-extra-pass fused ``AttentionResidual + frozen weighted RMSNorm(fp32)->bf16``.
+
+    Pass 1 accumulates the tiny ``[STACK_PAD, STACK_PAD]`` Gram matrix ``x_i . x_j`` alongside ``x_i . q_j``, yielding
+    exact ``||out_q||^2 = sum_{i,j} w_{iq} w_{jq} (y_i . y_j)`` and ``norm_rstd_q`` before Pass 2 begins so Pass 2
+    writes bf16 directly with zero fp32 intermediate tensor.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+    rows = tl.arange(0, STACK_PAD)
+    lanes = tl.arange(0, QUERY_PAD)
+    in_stack = rows <= n_finished
+    in_query = lanes < n_queries
+
+    gram = tl.zeros((STACK_PAD, STACK_PAD, BLOCK), dtype=tl.float32)
+    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        x = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col)
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        gram += x[:, None, :] * x[None, :, :]
+        dots += x[:, None, :] * q[None, :, :]
+
+    gram_sum = tl.sum(gram, axis=2)
+    eye = rows[:, None] == rows[None, :]
+    squares = tl.sum(tl.where(eye, gram_sum, 0.0), axis=1)
+    rstd = tl.rsqrt(squares / hidden + eps)
+
+    scores = tl.where(in_stack[:, None], tl.sum(dots, axis=2) * rstd[:, None] * scale, float("-inf"))
+    exps = tl.exp(scores - tl.max(scores, axis=0)[None, :])
+    weights = exps / tl.sum(exps, axis=0)[None, :]
+    w_valid = tl.where(in_stack[:, None] & in_query[None, :], weights, 0.0)
+
+    y_dot_y = gram_sum * (rstd[:, None] * rstd[None, :])
+    t_iq = tl.sum(y_dot_y[:, :, None] * w_valid[None, :, :], axis=1)
+    out_sq = tl.sum(w_valid * t_iq, axis=0)
+    norm_rstd = tl.rsqrt(tl.maximum(out_sq, 0.0) / hidden + norm_eps)
+
+    tl.store(rstd_ptr + token * STACK_PAD + rows, rstd)
+    tl.store(weight_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :], weights)
+    tl.store(norm_rstd_ptr + token * QUERY_PAD + lanes, norm_rstd)
+    tl.store(y_dot_y_ptr + (token * STACK_PAD + rows[:, None]) * STACK_PAD + rows[None, :], y_dot_y)
+
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        y = (
+            _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col, EVICT_FIRST=True)
+            * rstd[:, None]
+        )
+        out = tl.sum(w_valid[:, :, None] * y[:, None, :], axis=0)
+        nw = _query_tile(norm_w_ptr, lanes, cols, in_query, in_col, hidden).to(tl.float32)
+        res = (out * norm_rstd[:, None] * nw).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
+            res,
+            mask=in_query[:, None] & in_col[None, :],
+            eviction_policy="evict_first",
+        )
+
+
+@triton.jit(do_not_specialize=["n_finished", "n_queries", "hidden_units"])
+def _residual_rms_norm_cast_bwd_kernel(
+    blocks_ptr,
+    partial_ptr,
+    query_ptr,
+    norm_w_ptr,
+    grad_ptr,
+    rstd_ptr,
+    weight_ptr,
+    norm_rstd_ptr,
+    y_dot_y_ptr,
+    dblocks_ptr,
+    dpartial_ptr,
+    dscore_ptr,
+    n_finished,
+    n_queries,
+    hidden_units,
+    scale,
+    STACK_PAD: tl.constexpr,
+    QUERY_PAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STORE_DSCORE: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Exact backward for fused ``AttentionResidual + frozen weighted RMSNorm(fp32)->bf16`` using the saved
+    ``[STACK_PAD, STACK_PAD]`` Gram matrix ``y_dot_y`` (zero extra pass, half the grad HBM reads)."""
+    token = tl.program_id(0).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+    rows = tl.arange(0, STACK_PAD)
+    lanes = tl.arange(0, QUERY_PAD)
+    in_stack = rows <= n_finished
+    in_query = lanes < n_queries
+
+    rstd = tl.load(rstd_ptr + token * STACK_PAD + rows)
+    weights = tl.load(weight_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :])
+    w_valid = tl.where(in_stack[:, None] & in_query[None, :], weights, 0.0)
+    norm_rstd = tl.load(norm_rstd_ptr + token * QUERY_PAD + lanes)
+    y_dot_y = tl.load(y_dot_y_ptr + (token * STACK_PAD + rows[:, None]) * STACK_PAD + rows[None, :])
+
+    g = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        y = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col) * rstd[:, None]
+        dout = tl.load(
+            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
+            mask=in_query[:, None] & in_col[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        nw = _query_tile(norm_w_ptr, lanes, cols, in_query, in_col, hidden).to(tl.float32)
+        m = dout * nw
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        g += y[:, None, :] * m[None, :, :]
+        dots += y[:, None, :] * q[None, :, :]
+
+    g_m = tl.sum(g, axis=2)
+    out_dot_m = tl.sum(w_valid * g_m, axis=0)
+    c_q = out_dot_m * norm_rstd * norm_rstd / hidden
+    t_iq = tl.sum(y_dot_y[:, :, None] * w_valid[None, :, :], axis=1)
+    g_eff = norm_rstd[None, :] * (g_m - c_q[None, :] * t_iq)
+
+    scores = tl.sum(dots, axis=2) * scale
+    dscore = w_valid * (g_eff - tl.sum(w_valid * g_eff, axis=0)[None, :])
+    y_dot_dy = tl.sum(w_valid * g_eff + dscore * scores, axis=1)
+    if STORE_DSCORE:
+        tl.store(dscore_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :], dscore)
+
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        y = (
+            _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col, EVICT_FIRST=True)
+            * rstd[:, None]
+        )
+        dout = tl.load(
+            grad_ptr + (token * n_queries + lanes[:, None]) * hidden + cols[None, :],
+            mask=in_query[:, None] & in_col[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        nw = _query_tile(norm_w_ptr, lanes, cols, in_query, in_col, hidden).to(tl.float32)
+        q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
+        out = tl.sum(w_valid[:, :, None] * y[:, None, :], axis=0)
+        dmix = norm_rstd[:, None] * (dout * nw - c_q[:, None] * out)
+        dy = tl.sum(w_valid[:, :, None] * dmix[None, :, :] + scale * dscore[:, :, None] * q[None, :, :], axis=1)
+        dx = rstd[:, None] * (dy - y * (y_dot_dy / hidden)[:, None])
+        block_rows = (rows < n_finished)[:, None] & in_col[None, :]
+        tl.store(
+            dblocks_ptr + (token * n_finished + rows[:, None]) * hidden + cols[None, :],
+            dx.to(dblocks_ptr.dtype.element_ty),
+            mask=block_rows,
+            eviction_policy="evict_first",
+        )
+        partial_rows = (rows == n_finished)[:, None] & in_col[None, :]
+        tl.store(
+            dpartial_ptr + token * hidden + cols[None, :] + 0 * rows[:, None],
+            dx.to(dpartial_ptr.dtype.element_ty),
+            mask=partial_rows,
+            eviction_policy="evict_first",
+        )
+
+
+class _AttentionResidualRMSNormCast(torch.autograd.Function):
+    """Fused ``AttentionResidual + frozen weighted RMSNorm(fp32)->out_dtype`` (``STACK_PAD <= 4``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        blocks: torch.Tensor,
+        partial: torch.Tensor,
+        queries: torch.Tensor,
+        norm_weights: torch.Tensor,
+        eps: float,
+        scale: float,
+        norm_eps: float,
+        out_dtype: torch.dtype,
+    ):
+        tokens, finished, hidden = blocks.shape
+        n_queries = queries.shape[0]
+        stack_pad, query_pad = _stack_pad(finished + 1), _query_pad(n_queries)
+        stride_scale = 8 if hidden % 8 == 0 else 1
+        out = torch.empty(tokens, n_queries, hidden, device=blocks.device, dtype=out_dtype)
+        rstd = torch.empty(tokens, stack_pad, device=blocks.device, dtype=torch.float32)
+        weights = torch.empty(tokens, stack_pad, query_pad, device=blocks.device, dtype=torch.float32)
+        norm_rstd = torch.empty(tokens, query_pad, device=blocks.device, dtype=torch.float32)
+        y_dot_y = torch.empty(tokens, stack_pad, stack_pad, device=blocks.device, dtype=torch.float32)
+        if tokens:
+            _residual_rms_norm_cast_fwd_kernel[(tokens,)](
+                blocks if finished else blocks.new_empty(1), partial, queries, norm_weights,
+                out, rstd, weights, norm_rstd, y_dot_y,
+                finished, n_queries, hidden // stride_scale, eps, scale, norm_eps,
+                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns_gram(stack_pad, query_pad),
+                STRIDE_SCALE=stride_scale,
+            )  # fmt: skip
+        ctx.save_for_backward(blocks, partial, queries, norm_weights, rstd, weights, norm_rstd, y_dot_y)
+        ctx.eps, ctx.scale = eps, scale
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        blocks, partial, queries, norm_weights, rstd, weights, norm_rstd, y_dot_y = ctx.saved_tensors
+        tokens, finished, hidden = blocks.shape
+        stack_pad, query_pad = rstd.shape[1], weights.shape[2]
+        stride_scale = 8 if hidden % 8 == 0 else 1
+        needs_queries = ctx.needs_input_grad[2]
+        dblocks, dpartial = torch.empty_like(blocks), torch.empty_like(partial)
+        dscore = torch.empty(tokens if needs_queries else 1, stack_pad, query_pad, device=blocks.device)
+        if tokens:
+            _residual_rms_norm_cast_bwd_kernel[(tokens,)](
+                blocks if finished else blocks.new_empty(1), partial, queries, norm_weights, _aligned(grad_out),
+                rstd, weights, norm_rstd, y_dot_y,
+                dblocks if finished else blocks.new_empty(1), dpartial, dscore,
+                finished, queries.shape[0], hidden // stride_scale, ctx.scale,
+                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns(stack_pad, query_pad),
+                STORE_DSCORE=needs_queries, STRIDE_SCALE=stride_scale,
+            )  # fmt: skip
+        dqueries = None
+        if needs_queries:
+            normalized = _normalized_stack(blocks, partial, ctx.eps)
+            dscore = dscore[:, : finished + 1, : queries.shape[0]]
+            dqueries = ctx.scale * torch.einsum("tnq,tnh->qh", dscore, normalized)
+        return dblocks, dpartial, dqueries, None, None, None, None, None
+
+
+_MAX_FUSED_NORM_STACK_PAD = 4
+
+
+def attention_residual_rms_norm_cast(
+    block_states: torch.Tensor,
+    partial: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: torch.Tensor,
+    eps: float,
+    scale: float,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused ``RMSNorm(attention_residual(...)) * norm_weights -> out_dtype`` for frozen ``norm_weights`` and
+    ``finished + 1 <= 4``, eliminating fp32 ``[N, Q, H]`` saves (``-18 to -36 KiB/tok``) with zero extra HBM pass."""
+    hidden = partial.shape[-1]
+    lead = partial.shape[:-1]
+    tokens = math.prod(lead)
+    blocks = _aligned(block_states.reshape(tokens, block_states.shape[-2], hidden))
+    flat_partial = _aligned(partial.reshape(tokens, hidden))
+    out = _AttentionResidualRMSNormCast.apply(
+        blocks,
+        flat_partial,
+        _aligned(queries.float()),
+        _aligned(norm_weights.view(queries.shape[0], hidden)),
+        eps,
+        scale,
+        norm_eps,
+        out_dtype,
+    )
+    return out.view(*lead, queries.shape[0], hidden)
+
+
 def attention_residual(
     block_states: torch.Tensor, partial: torch.Tensor, queries: torch.Tensor, eps: float, scale: float
 ) -> torch.Tensor:
@@ -338,3 +627,12 @@ def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hi
                 out = attention_residual(blocks, partial, queries, 1e-6, hidden**-0.5)
                 inputs = (blocks, partial, queries) if trained else (blocks, partial)
                 torch.autograd.grad(out, inputs, torch.ones_like(out))
+            # Also warm the Wave-10 fused AttentionResidual + RMSNorm->bf16 kernels for STACK_PAD <= 4.
+            if _stack_pad(finished + 1) <= _MAX_FUSED_NORM_STACK_PAD:
+                for n_queries in (1, 3):
+                    queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32)
+                    norm_w = torch.ones(n_queries, hidden, device=device, dtype=dtype)
+                    out = attention_residual_rms_norm_cast(
+                        blocks, partial, queries, norm_w, 1e-6, hidden**-0.5, 1e-6, dtype
+                    )
+                    torch.autograd.grad(out, (blocks, partial), torch.ones_like(out))

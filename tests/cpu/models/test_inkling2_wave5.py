@@ -367,33 +367,38 @@ def test_rms_norm_cast_and_block128_softcapped_glu_build_sm90a_zero_spills():
         ).asm["ptx"]
         assert "ld.local" not in ptx and "st.local" not in ptx, f"{fn.__name__} spilled on sm_90a"
 
-    # Inkling-2-Mini softcapped SwiGLU launch tiling (width=1152 -> BLOCK_M=128, ROWS=8, zero tail waste!)
+    # Inkling-2-Mini softcapped SwiGLU launch tiling (width=1152 -> 2D 8x128 v4.b32 tile, zero tail waste!)
     grid, cfg = fglu._glu_launch(163840, 1152)
-    assert cfg == {"BLOCK_M": 128, "ROWS": 8}
+    assert cfg == {"BLOCK_M": 128, "ROWS": 8, "TILE_R": 8, "EXACT_W": True, "num_warps": 4}
     assert grid == (163840 // 8, 9)
     sig_glu_f = {
         "gate_ptr": "*bf16",
         "up_ptr": "*bf16",
         "out_ptr": "*bf16",
         "n_rows": "i32",
-        "width": "i32",
-        "stride_gate": "i32",
-        "stride_up": "i32",
+        "width_units": "i32",
+        "stride_gate_units": "i32",
+        "stride_up_units": "i32",
         "alpha": "fp32",
         "limit": "fp32",
-        "ACTIVATION": "constexpr",
-        "CLAMP_ACTIVATED": "constexpr",
-        "UP_PLUS_ONE": "constexpr",
-        "BLOCK_M": "constexpr",
-        "ROWS": "constexpr",
     }
     ptx_glu = triton.compile(
         ASTSource(
             fn=fglu._glu_fwd_kernel,
             signature=sig_glu_f,
-            constexprs={"ACTIVATION": 3, "CLAMP_ACTIVATED": False, "UP_PLUS_ONE": False, "BLOCK_M": 128, "ROWS": 8},
+            constexprs={
+                "ACTIVATION": 3,
+                "CLAMP_ACTIVATED": False,
+                "UP_PLUS_ONE": False,
+                "BLOCK_M": 128,
+                "ROWS": 8,
+                "TILE_R": 8,
+                "EXACT_W": True,
+                "STRIDE_SCALE": 8,
+            },
         ),
         target=GPUTarget("cuda", 90, 32),
+        options={"num_warps": 4},
     ).asm["ptx"]
     assert "ld.local" not in ptx_glu and "st.local" not in ptx_glu
 

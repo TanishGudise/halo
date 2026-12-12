@@ -37,7 +37,7 @@ def _strided_rows(tensor: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["eps"])
+@triton.jit(do_not_specialize=["eps", "h_stride_units", "m_stride_units"])
 def _dual_rms_norm_cat_fwd_kernel(
     h_ptr,
     m_ptr,
@@ -45,15 +45,16 @@ def _dual_rms_norm_cat_fwd_kernel(
     rstd_h_ptr,
     rstd_m_ptr,
     eps,
-    h_stride,
-    m_stride,
+    h_stride_units,
+    m_stride_units,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr = False,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
-    h_base = row * h_stride
-    m_base = row * m_stride
+    h_base = row * (h_stride_units * STRIDE_SCALE)
+    m_base = row * (m_stride_units * STRIDE_SCALE)
     out_base = row * (2 * HIDDEN_SIZE)
     inv_h = float(HIDDEN_SIZE)
 
@@ -94,7 +95,7 @@ def _dual_rms_norm_cat_fwd_kernel(
         tl.store(out_ptr + out_base + HIDDEN_SIZE + cols, mv * rstd_m, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["h_stride_units", "m_stride_units"])
 def _dual_rms_norm_cat_bwd_kernel(
     dout_ptr,
     h_ptr,
@@ -103,17 +104,18 @@ def _dual_rms_norm_cat_bwd_kernel(
     rstd_m_ptr,
     dh_ptr,
     dm_ptr,
-    h_stride,
-    m_stride,
+    h_stride_units,
+    m_stride_units,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr = False,
     ACCUMULATE: tl.constexpr = False,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
     in_base = row * HIDDEN_SIZE
-    h_base = row * h_stride
-    m_base = row * m_stride
+    h_base = row * (h_stride_units * STRIDE_SCALE)
+    m_base = row * (m_stride_units * STRIDE_SCALE)
     out_base = row * (2 * HIDDEN_SIZE)
 
     rstd_h = tl.load(rstd_h_ptr + row).to(tl.float32)
@@ -183,6 +185,13 @@ def _dual_norm_launch_cfg(hidden_size: int) -> tuple[int, bool, int]:
     return _NORM_BLOCK, False, 4
 
 
+def _stride_scale_pair(h_2d: torch.Tensor, m_2d: torch.Tensor) -> int:
+    """Return ``8`` when both row strides and pointers are 16-byte aligned (for fp32/bf16 ``v4.b32`` loads)."""
+    if h_2d.stride(0) % 8 == 0 and m_2d.stride(0) % 8 == 0 and h_2d.data_ptr() % 16 == 0 and m_2d.data_ptr() % 16 == 0:
+        return 8
+    return 1
+
+
 class _FusedDualRMSNormCat(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -198,9 +207,11 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
             block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            ss = _stride_scale_pair(h_2d, m_2d)
             _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
-                h_2d, m_2d, out, rstd_h, rstd_m, float(eps), h_2d.stride(0), m_2d.stride(0),
-                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
+                h_2d, m_2d, out, rstd_h, rstd_m, float(eps), h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, STRIDE_SCALE=ss,
+                num_warps=num_warps,
             )  # fmt: skip
         ctx.save_for_backward(h_2d, m_2d, rstd_h, rstd_m)
         ctx.orig_shape = orig_shape
@@ -215,9 +226,11 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
         if n_rows > 0 and hidden_size > 0:
             block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            ss = _stride_scale_pair(h_2d, m_2d)
             _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
-                dout, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0), m_2d.stride(0),
-                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
+                dout, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, STRIDE_SCALE=ss,
+                num_warps=num_warps,
             )  # fmt: skip
         return dh.view(ctx.orig_shape), dm.view(ctx.orig_shape), None, None
 
@@ -376,9 +389,11 @@ class _FusedMessageGate(torch.autograd.Function):
         rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_size > 0:
             block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            ss = _stride_scale_pair(h_2d, m_2d)
             _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
-                h_2d, m_2d, normed_cat, rstd_h, rstd_m, float(eps), h_2d.stride(0), m_2d.stride(0),
-                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, num_warps=num_warps,
+                h_2d, m_2d, normed_cat, rstd_h, rstd_m, float(eps), h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, STRIDE_SCALE=ss,
+                num_warps=num_warps,
             )  # fmt: skip
 
         # Use torch.mm so SAC's TorchDispatchMode sees contraction K = 2*H >= 2048 and saves gate_hidden.
@@ -440,10 +455,11 @@ class _FusedMessageGate(torch.autograd.Function):
 
         if n_rows > 0 and hidden_size > 0:
             block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+            ss = _stride_scale_pair(h_2d, m_2d)
             _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
-                d_normed_cat, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0), m_2d.stride(0),
+                d_normed_cat, h_2d, m_2d, rstd_h, rstd_m, dh, dm, h_2d.stride(0) // ss, m_2d.stride(0) // ss,
                 HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, ACCUMULATE=True,
-                num_warps=num_warps,
+                STRIDE_SCALE=ss, num_warps=num_warps,
             )  # fmt: skip
 
         return (
@@ -464,6 +480,245 @@ def fused_message_gate(
 ) -> torch.Tensor:
     """Single-autograd fused ``MessageGate`` avoiding duplicate-input ``aten::add`` in backward."""
     return _FusedMessageGate.apply(hidden_states, message, down_weight, packed_gate_weight, eps)
+
+
+@triton.jit(do_not_specialize=["norm_eps", "h_stride_units", "m_stride_units"])
+def _message_gate_mix_rms_norm_cast_fwd_kernel(
+    raw_gates_ptr,
+    h_ptr,
+    m_ptr,
+    norm_w_ptr,
+    out_ptr,
+    rstd_ptr,
+    norm_eps,
+    h_stride_units,
+    m_stride_units,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Single-pass ``RMSNorm((1 - tanh(f)) * h + tanh(g) * m) * norm_w -> bf16`` with zero fp32 intermediate."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN_SIZE
+    base_g = row * (2 * HIDDEN_SIZE) + cols
+    h_base = row * (h_stride_units * STRIDE_SCALE) + cols
+    m_base = row * (m_stride_units * STRIDE_SCALE) + cols
+
+    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw_mg = tl.load(raw_gates_ptr + base_g + HIDDEN_SIZE, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    hv = tl.load(h_ptr + h_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    mv = tl.load(m_ptr + m_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
+    mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
+    mix = (1.0 - fg) * hv + mg * mv
+
+    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(mix * mix, axis=0), float(HIDDEN_SIZE)) + norm_eps))
+    tl.store(rstd_ptr + row, rstd)
+
+    nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (mix * rstd * nw).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * HIDDEN_SIZE + cols, y, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["h_stride_units", "m_stride_units"])
+def _message_gate_mix_rms_norm_cast_bwd_kernel(
+    dy_ptr,
+    raw_gates_ptr,
+    h_ptr,
+    m_ptr,
+    norm_w_ptr,
+    rstd_ptr,
+    d_raw_gates_ptr,
+    dh_ptr,
+    dm_ptr,
+    h_stride_units,
+    m_stride_units,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Single-pass frozen-norm RMSNorm + MessageGate mix backward recomputing ``mix`` in registers (zero fp32 save)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN_SIZE
+    base_h = row * HIDDEN_SIZE + cols
+    base_g = row * (2 * HIDDEN_SIZE) + cols
+    h_base = row * (h_stride_units * STRIDE_SCALE) + cols
+    m_base = row * (m_stride_units * STRIDE_SCALE) + cols
+
+    dy = tl.load(dy_ptr + base_h, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+
+    raw_fg = tl.load(raw_gates_ptr + base_g, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw_mg = tl.load(raw_gates_ptr + base_g + HIDDEN_SIZE, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    hv = tl.load(h_ptr + h_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    mv = tl.load(m_ptr + m_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    fg = 2.0 * tl.sigmoid(2.0 * raw_fg) - 1.0
+    mg = 2.0 * tl.sigmoid(2.0 * raw_mg) - 1.0
+    mix = (1.0 - fg) * hv + mg * mv
+
+    mw = dy * nw
+    dot = tl.sum(mw * mix, axis=0)
+    dmix = rstd * (mw - mix * (dot * rstd * rstd / float(HIDDEN_SIZE)))
+
+    tl.store(dh_ptr + base_h, dmix * (1.0 - fg), mask=mask, eviction_policy="evict_first")
+    tl.store(dm_ptr + base_h, dmix * mg, mask=mask, eviction_policy="evict_first")
+    tl.store(d_raw_gates_ptr + base_g, -dmix * hv * (1.0 - fg * fg), mask=mask, eviction_policy="evict_first")
+    tl.store(
+        d_raw_gates_ptr + base_g + HIDDEN_SIZE, dmix * mv * (1.0 - mg * mg), mask=mask, eviction_policy="evict_first"
+    )
+
+
+class _FusedMessageGateRMSNormCast(torch.autograd.Function):
+    """Wave 10 single-autograd ``MessageGate + frozen RMSNorm(fp32)->bf16`` eliminating 96 fp32 ``[N, H]`` saves
+    (``-36.0 KiB/tok`` per looped call) and 192 kernel launches/step with exact fp32/bf16 math."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        message: torch.Tensor,
+        down_weight: torch.Tensor,
+        packed_gate_weight: torch.Tensor,
+        gate_eps: float,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hidden_size = orig_shape[-1]
+        h_2d = _strided_rows(hidden_states)
+        m_2d = _strided_rows(message)
+        n_rows = h_2d.shape[0]
+        down_dtype = down_weight.dtype
+        gate_dtype = packed_gate_weight.dtype
+        norm_w_c = norm_weight.contiguous()
+
+        normed_cat = torch.empty((n_rows, 2 * hidden_size), device=h_2d.device, dtype=down_dtype)
+        rstd_h = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
+        rstd_m = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
+        block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+        ss = _stride_scale_pair(h_2d, m_2d)
+        if n_rows > 0 and hidden_size > 0:
+            _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
+                h_2d, m_2d, normed_cat, rstd_h, rstd_m, float(gate_eps),
+                h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, STRIDE_SCALE=ss,
+                num_warps=num_warps,
+            )  # fmt: skip
+
+        # Keep torch.mm so SAC's TorchDispatchMode sees contraction K = 2*H >= 2048 and saves gate_hidden.
+        gate_hidden = torch.mm(normed_cat, down_weight.t())
+        gate_in = gate_hidden if gate_hidden.dtype == gate_dtype else gate_hidden.to(gate_dtype)
+        raw_gates = torch.mm(gate_in, packed_gate_weight.t())
+
+        out = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=out_dtype)
+        rstd_out = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
+        if n_rows > 0 and hidden_size > 0:
+            _message_gate_mix_rms_norm_cast_fwd_kernel[(n_rows,)](
+                raw_gates, h_2d, m_2d, norm_w_c, out, rstd_out, float(norm_eps),
+                h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, STRIDE_SCALE=ss, num_warps=num_warps,
+            )  # fmt: skip
+
+        need_down_w = bool(ctx.needs_input_grad[2])
+        need_gate_w = bool(ctx.needs_input_grad[3])
+        compact_gate = gate_in.shape[-1] * 8 <= raw_gates.shape[-1]
+        ctx.orig_shape = orig_shape
+        ctx.save_for_backward(
+            h_2d,
+            m_2d,
+            rstd_h,
+            rstd_m,
+            None if compact_gate else raw_gates,
+            down_weight,
+            packed_gate_weight,
+            normed_cat if need_down_w else None,
+            gate_in if (compact_gate or need_gate_w) else None,
+            norm_w_c,
+            rstd_out,
+        )
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (
+            h_2d,
+            m_2d,
+            rstd_h,
+            rstd_m,
+            raw_gates,
+            down_w,
+            gate_w,
+            normed_cat,
+            gate_in,
+            norm_w_c,
+            rstd_out,
+        ) = ctx.saved_tensors
+        if raw_gates is None:
+            raw_gates = torch.mm(gate_in, gate_w.t())
+        n_rows, hidden_size = h_2d.shape
+        dy = grad_out.contiguous().view(n_rows, hidden_size)
+        dg = torch.empty_like(raw_gates)
+        dh = torch.empty((n_rows, hidden_size), device=h_2d.device, dtype=h_2d.dtype)
+        dm = torch.empty((n_rows, hidden_size), device=m_2d.device, dtype=m_2d.dtype)
+        block_h, single_pass, num_warps = _dual_norm_launch_cfg(hidden_size)
+        ss = _stride_scale_pair(h_2d, m_2d)
+        if n_rows > 0 and hidden_size > 0:
+            _message_gate_mix_rms_norm_cast_bwd_kernel[(n_rows,)](
+                dy, raw_gates, h_2d, m_2d, norm_w_c, rstd_out, dg, dh, dm,
+                h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, STRIDE_SCALE=ss, num_warps=num_warps,
+            )  # fmt: skip
+
+        d_gate_w = torch.mm(dg.t(), gate_in) if ctx.needs_input_grad[3] else None
+        d_gate_in = torch.mm(dg, gate_w)
+        d_gate_h = d_gate_in if d_gate_in.dtype == down_w.dtype else d_gate_in.to(down_w.dtype)
+        d_down_w = torch.mm(d_gate_h.t(), normed_cat) if ctx.needs_input_grad[2] else None
+        d_normed_cat = torch.mm(d_gate_h, down_w)
+
+        if n_rows > 0 and hidden_size > 0:
+            _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
+                d_normed_cat, h_2d, m_2d, rstd_h, rstd_m, dh, dm,
+                h_2d.stride(0) // ss, m_2d.stride(0) // ss,
+                HIDDEN_SIZE=hidden_size, BLOCK_H=block_h, SINGLE_PASS=single_pass, ACCUMULATE=True,
+                STRIDE_SCALE=ss, num_warps=num_warps,
+            )  # fmt: skip
+
+        return (
+            dh.view(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
+            dm.view(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
+            d_down_w,
+            d_gate_w,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def fused_message_gate_rms_norm_cast(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    down_weight: torch.Tensor,
+    packed_gate_weight: torch.Tensor,
+    gate_eps: float,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused ``MessageGate + frozen weighted RMSNorm(fp32)->out_dtype`` with zero fp32 intermediate save."""
+    return _FusedMessageGateRMSNormCast.apply(
+        hidden_states, message, down_weight, packed_gate_weight, gate_eps, norm_weight, norm_eps, out_dtype
+    )
 
 
 @triton.jit(do_not_specialize=["hidden_units"])
@@ -963,6 +1218,184 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
             )
         attn_shape, gate_shape = ctx.shapes
         return d_a.view(attn_shape), d_g.view(gate_shape)
+
+
+@triton.jit(do_not_specialize=["width_units", "gate_stride_units"])
+def _sigmoid_gate_mul_bwd_recompute_kernel(
+    dout_ptr,
+    attn_ptr,
+    gate_ptr,
+    d_attn_ptr,
+    d_gate_ptr,
+    gated_ptr,
+    width_units,
+    gate_stride_units,
+    BLOCK: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+    STORE_GATED: tl.constexpr = True,
+):
+    """Single-pass sigmoid-gate backward that optionally recomputes ``gated = a * sigmoid(g)`` in registers so
+    ``o_proj`` never saves ``gated [N, 3072]`` (``-6.0 KiB/tok`` across all 48 calls)."""
+    row = tl.program_id(0).to(tl.int64)
+    width = width_units * STRIDE_SCALE
+    gate_stride = gate_stride_units * STRIDE_SCALE
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < width
+    offs = row * width + cols
+    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    a = tl.load(attn_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(gate_ptr + row * gate_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    s = tl.sigmoid(g)
+    tl.store(d_attn_ptr + offs, dout * s, mask=mask, eviction_policy="evict_first")
+    tl.store(d_gate_ptr + offs, dout * a * s * (1.0 - s), mask=mask, eviction_policy="evict_first")
+    if STORE_GATED:
+        tl.store(gated_ptr + offs, a * s, mask=mask, eviction_policy="evict_first")
+
+
+class _FusedSigmoidGateLoraLinear(torch.autograd.Function):
+    """Wave 10 single-autograd ``o_proj(attn_output * sigmoid(gate_logits))`` dropping ``gated`` from saved
+    activations (``-6.0 KiB/tok`` across all 48 calls) and recomputing it inside sigmoid-gate backward when
+    ``lora_a`` needs a weight gradient. SAC-safe."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        attn_output: torch.Tensor,
+        gate_logits: torch.Tensor,
+        base_weight: torch.Tensor,
+        lora_a_weight: torch.Tensor | None,
+        lora_b_weight: torch.Tensor | None,
+        scaling: float,
+    ) -> torch.Tensor:
+        from halo.models.families.inkling2_sac import SAC_MIN_CONTRACTION, is_sac_active  # noqa: PLC0415
+
+        orig_shape = attn_output.shape
+        width = orig_shape[-1]
+        a_2d = attn_output.contiguous().view(-1, width)
+        g_2d = _strided_rows(gate_logits)
+        gated = torch.empty_like(a_2d)
+        n_rows = a_2d.shape[0]
+        gate_stride = g_2d.stride(0)
+        stride_scale = (
+            8
+            if (width % 8 == 0 and gate_stride % 8 == 0 and a_2d.data_ptr() % 16 == 0 and g_2d.data_ptr() % 16 == 0)
+            else 1
+        )
+        block = _GATE_BLOCK if width >= _GATE_BLOCK else _ELEM_BLOCK
+        if n_rows > 0 and width > 0:
+            grid = (n_rows, triton.cdiv(width, block))
+            _sigmoid_gate_mul_fwd_kernel[grid](
+                a_2d,
+                g_2d,
+                gated,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                BLOCK=block,
+                STRIDE_SCALE=stride_scale,
+            )
+
+        base_2d = torch.mm(gated, base_weight.t())
+        has_lora = lora_a_weight is not None and lora_b_weight is not None
+        h_a = None
+        if has_lora:
+            assert lora_a_weight is not None and lora_b_weight is not None
+            a_in = gated if gated.dtype == lora_a_weight.dtype else gated.to(lora_a_weight.dtype)
+            h_a = torch.mm(a_in, lora_a_weight.t())
+            h_a_b = h_a if h_a.dtype == base_2d.dtype else h_a.to(base_2d.dtype)
+            b_w = lora_b_weight if lora_b_weight.dtype == base_2d.dtype else lora_b_weight.to(base_2d.dtype)
+            sac_cached = is_sac_active() and width >= SAC_MIN_CONTRACTION
+            if sac_cached:
+                out_2d = torch.addmm(base_2d, h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+            else:
+                out_2d = base_2d.addmm_(h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+        else:
+            out_2d = base_2d
+
+        ctx.scaling = float(scaling)
+        ctx.has_lora = has_lora
+        ctx.shapes = (orig_shape, gate_logits.shape)
+        ctx.stride_scale = stride_scale
+        ctx.block = block
+        ctx.save_for_backward(a_2d, g_2d, base_weight, lora_a_weight, lora_b_weight, h_a)
+        return out_2d.view(*orig_shape[:-1], base_weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        a_2d, g_2d, base_w, lora_a, lora_b, h_a = ctx.saved_tensors
+        n_rows, width = a_2d.shape
+        g_out = grad_out.contiguous().view(n_rows, grad_out.shape[-1])
+        scaling = ctx.scaling
+
+        d_gated = torch.mm(g_out, base_w)
+        d_h_a = None
+        d_b = None
+        if ctx.has_lora:
+            b_g = lora_b if lora_b.dtype == g_out.dtype else lora_b.to(g_out.dtype)
+            d_h_a = torch.mm(g_out, b_g).mul_(scaling)
+            d_gated.addmm_(
+                d_h_a if d_h_a.dtype == d_gated.dtype else d_h_a.to(d_gated.dtype),
+                lora_a if lora_a.dtype == d_gated.dtype else lora_a.to(d_gated.dtype),
+                beta=1.0,
+                alpha=1.0,
+            )
+            if ctx.needs_input_grad[4]:
+                g_b = g_out if g_out.dtype == lora_b.dtype else g_out.to(lora_b.dtype)
+                h_b = h_a if h_a.dtype == lora_b.dtype else h_a.to(lora_b.dtype)
+                d_b = torch.mm(g_b.t(), h_b).mul_(scaling)
+
+        need_da = bool(ctx.has_lora and ctx.needs_input_grad[3])
+        d_attn = torch.empty_like(a_2d)
+        d_gate = torch.empty((n_rows, width), device=g_2d.device, dtype=g_2d.dtype)
+        gated_rec = torch.empty_like(a_2d) if need_da else d_attn
+        gate_stride = g_2d.stride(0)
+        stride_scale = ctx.stride_scale if d_gated.data_ptr() % 16 == 0 else 1
+        if n_rows > 0 and width > 0:
+            grid = (n_rows, triton.cdiv(width, ctx.block))
+            _sigmoid_gate_mul_bwd_recompute_kernel[grid](
+                d_gated,
+                a_2d,
+                g_2d,
+                d_attn,
+                d_gate,
+                gated_rec,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                BLOCK=ctx.block,
+                STRIDE_SCALE=stride_scale,
+                STORE_GATED=need_da,
+            )
+
+        d_a = None
+        if need_da and d_h_a is not None:
+            d_h_a_a = d_h_a if d_h_a.dtype == lora_a.dtype else d_h_a.to(lora_a.dtype)
+            x_a = gated_rec if gated_rec.dtype == lora_a.dtype else gated_rec.to(lora_a.dtype)
+            d_a = torch.mm(d_h_a_a.t(), x_a)
+
+        attn_shape, gate_shape = ctx.shapes
+        return (
+            d_attn.view(attn_shape) if ctx.needs_input_grad[0] else None,
+            d_gate.view(gate_shape) if ctx.needs_input_grad[1] else None,
+            None,
+            d_a,
+            d_b,
+            None,
+        )
+
+
+def fused_sigmoid_gate_lora_linear(
+    attn_output: torch.Tensor,
+    gate_logits: torch.Tensor,
+    base_weight: torch.Tensor,
+    lora_a_weight: torch.Tensor | None,
+    lora_b_weight: torch.Tensor | None,
+    scaling: float,
+) -> torch.Tensor:
+    """Fused ``o_proj(attn_output * sigmoid(gate_logits))`` dropping the ``[N, 3072]`` gated activation save."""
+    return _FusedSigmoidGateLoraLinear.apply(
+        attn_output, gate_logits, base_weight, lora_a_weight, lora_b_weight, scaling
+    )
 
 
 def fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
@@ -1571,6 +2004,7 @@ def _fused_sigmoid_bias_topk_renorm_fwd_kernel(
     bias_ptr,
     indices_ptr,
     weights_ptr,
+    picked_s_ptr,
     num_experts,
     routed_scaling_factor,
     TOP_K: tl.constexpr,
@@ -1578,7 +2012,8 @@ def _fused_sigmoid_bias_topk_renorm_fwd_kernel(
     E_PAD: tl.constexpr,
     NORM_EPS: tl.constexpr,
 ):
-    """Fused ``sigmoid(logits) + bias -> topk -> renorm * scale`` in one register pass (exact lowest-index tie break)."""
+    """Fused ``sigmoid(logits) + bias -> topk -> renorm * scale`` in one register pass (exact lowest-index tie break),
+    storing compact ``picked_s [N, TOP_K]`` so backward never saves the full ``[N, E]`` logits matrix."""
     row = tl.program_id(0).to(tl.int64)
     e_offs = tl.arange(0, E_PAD)
     e_mask = e_offs < num_experts
@@ -1606,16 +2041,16 @@ def _fused_sigmoid_bias_topk_renorm_fwd_kernel(
     w = tl.div_rn(picked_s, denom) * routed_scaling_factor
     tl.store(indices_ptr + row * TOP_K + k_offs, picked_idx, mask=k_mask)
     tl.store(weights_ptr + row * TOP_K + k_offs, w, mask=k_mask)
+    tl.store(picked_s_ptr + row * TOP_K + k_offs, picked_s, mask=k_mask)
 
 
-@triton.jit(do_not_specialize=["num_experts", "hidden_units", "routed_scaling_factor"])
+@triton.jit(do_not_specialize=["hidden_units", "routed_scaling_factor"])
 def _sparse_router_bwd_dx_kernel(
     d_weights_ptr,
-    logits_ptr,
+    picked_s_ptr,
     indices_ptr,
     w_ptr,
     dx_ptr,
-    num_experts,
     hidden_units,
     routed_scaling_factor,
     TOP_K: tl.constexpr,
@@ -1624,8 +2059,8 @@ def _sparse_router_bwd_dx_kernel(
     NORM_EPS: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
 ):
-    """Sparse router backward for frozen weights: computes ``dz`` over ``TOP_K`` experts and accumulates
-    ``sum_k dz_k * w[idx_k, :]`` directly into ``dx`` (16x fewer FLOPs than dense GEMM, zero ``d_logits`` / fp32 copy)."""
+    """Sparse router backward for frozen weights reading compact contiguous ``picked_s [N, TOP_K]`` (16x smaller
+    activation save and zero indirect logit gather / sigmoid recompute)."""
     row = tl.program_id(0).to(tl.int64)
     hidden = hidden_units * STRIDE_SCALE
     cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -1634,10 +2069,9 @@ def _sparse_router_bwd_dx_kernel(
     k = tl.arange(0, K_PAD).to(tl.int64)
     k_mask = k < TOP_K
     idx = tl.load(indices_ptr + row * TOP_K + k, mask=k_mask, other=0).to(tl.int64)
-    z = tl.load(logits_ptr + row * num_experts + idx, mask=k_mask, other=0.0).to(tl.float32)
+    s = tl.where(k_mask, tl.load(picked_s_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32), 0.0)
     dw = tl.load(d_weights_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32)
 
-    s = tl.where(k_mask, tl.sigmoid(z), 0.0)
     denom = tl.sum(s, axis=0) + NORM_EPS
     inv_denom = tl.div_rn(1.0, denom)
     dot = tl.sum(dw * s, axis=0)
@@ -1658,6 +2092,34 @@ def _sparse_router_bwd_dx_kernel(
         mask=col_mask,
         eviction_policy="evict_first",
     )
+
+
+@triton.jit(do_not_specialize=["num_experts", "routed_scaling_factor"])
+def _sigmoid_topk_renorm_bwd_from_s_kernel(
+    d_weights_ptr,
+    picked_s_ptr,
+    indices_ptr,
+    d_logits_ptr,
+    num_experts,
+    routed_scaling_factor,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    NORM_EPS: tl.constexpr,
+):
+    """Scatter dense ``d_logits`` from compact ``picked_s [N, TOP_K]`` when router weight or aux-loss needs grad."""
+    row = tl.program_id(0).to(tl.int64)
+    k = tl.arange(0, K_PAD).to(tl.int64)
+    k_mask = k < TOP_K
+    idx = tl.load(indices_ptr + row * TOP_K + k, mask=k_mask, other=0).to(tl.int64)
+    s = tl.where(k_mask, tl.load(picked_s_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32), 0.0)
+    dw = tl.load(d_weights_ptr + row * TOP_K + k, mask=k_mask, other=0.0).to(tl.float32)
+
+    denom = tl.sum(s, axis=0) + NORM_EPS
+    inv_denom = tl.div_rn(1.0, denom)
+    dot = tl.sum(dw * s, axis=0)
+    ds = (routed_scaling_factor * inv_denom) * (dw - dot * inv_denom)
+    dz = ds * s * (1.0 - s)
+    tl.store(d_logits_ptr + row * num_experts + idx, dz, mask=k_mask)
 
 
 class _FusedBf16Router(torch.autograd.Function):
@@ -1686,6 +2148,7 @@ class _FusedBf16Router(torch.autograd.Function):
         logits = torch.empty((n_rows, num_experts), device=x_2d.device, dtype=torch.float32)
         indices = torch.empty((n_rows, top_k), device=x_2d.device, dtype=torch.int64)
         weights = torch.empty((n_rows, top_k), device=x_2d.device, dtype=torch.float32)
+        picked_s = torch.empty((n_rows, top_k), device=x_2d.device, dtype=torch.float32)
         if n_rows > 0 and hidden_dim > 0:
             grid_gemm = (triton.cdiv(n_rows, 32), triton.cdiv(num_experts, 64))
             _bf16_router_logits_fwd_kernel[grid_gemm](
@@ -1693,7 +2156,7 @@ class _FusedBf16Router(torch.autograd.Function):
                 BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, STRIDE_SCALE=stride_scale, num_warps=4,
             )  # fmt: skip
             _fused_sigmoid_bias_topk_renorm_fwd_kernel[(n_rows,)](
-                logits, b_c, indices, weights, num_experts, float(routed_scaling_factor),
+                logits, b_c, indices, weights, picked_s, num_experts, float(routed_scaling_factor),
                 TOP_K=top_k, K_PAD=k_pad, E_PAD=e_pad, NORM_EPS=_TOPK_WEIGHT_NORM_EPS, num_warps=4,
             )  # fmt: skip
 
@@ -1701,20 +2164,22 @@ class _FusedBf16Router(torch.autograd.Function):
         ctx.in_dtype = x_2d.dtype
         ctx.top_k = top_k
         ctx.k_pad = k_pad
+        ctx.num_experts = num_experts
         ctx.routed_scaling_factor = float(routed_scaling_factor)
         ctx.mark_non_differentiable(indices)
         ctx.save_for_backward(
             x_2d if ctx.needs_input_grad[1] else None,
             w_c,
-            logits,
+            picked_s,
             indices,
         )
         return logits, weights, indices
 
     @staticmethod
     def backward(ctx, grad_logits: torch.Tensor | None, grad_weights: torch.Tensor | None, _grad_indices):
-        x_2d, w_c, logits, indices = ctx.saved_tensors
-        n_rows, num_experts = logits.shape
+        x_2d, w_c, picked_s, indices = ctx.saved_tensors
+        n_rows = picked_s.shape[0]
+        num_experts = ctx.num_experts
         hidden_dim = w_c.shape[1]
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
@@ -1728,7 +2193,7 @@ class _FusedBf16Router(torch.autograd.Function):
                 block_h = _MSG_GATE_BLOCK if hidden_dim >= _MSG_GATE_BLOCK else _ELEM_BLOCK
                 grid = (n_rows, triton.cdiv(hidden_dim, block_h))
                 _sparse_router_bwd_dx_kernel[grid](
-                    dw, logits, indices, w_c, dx, num_experts, hidden_dim // stride_scale,
+                    dw, picked_s, indices, w_c, dx, hidden_dim // stride_scale,
                     ctx.routed_scaling_factor,
                     TOP_K=ctx.top_k, K_PAD=ctx.k_pad, BLOCK_H=block_h,
                     NORM_EPS=_TOPK_WEIGHT_NORM_EPS, STRIDE_SCALE=stride_scale, num_warps=4,
@@ -1738,13 +2203,13 @@ class _FusedBf16Router(torch.autograd.Function):
         d_logits = (
             grad_logits.contiguous().float()
             if grad_logits is not None
-            else torch.zeros((n_rows, num_experts), device=logits.device, dtype=torch.float32)
+            else torch.zeros((n_rows, num_experts), device=picked_s.device, dtype=torch.float32)
         )
         if grad_weights is not None and n_rows > 0:
             dw = grad_weights.contiguous()
-            d_logits_w = torch.zeros((n_rows, num_experts), device=logits.device, dtype=torch.float32)
-            _sigmoid_topk_renorm_bwd_kernel[(n_rows,)](
-                dw, logits, indices, d_logits_w, num_experts, ctx.routed_scaling_factor,
+            d_logits_w = torch.zeros((n_rows, num_experts), device=picked_s.device, dtype=torch.float32)
+            _sigmoid_topk_renorm_bwd_from_s_kernel[(n_rows,)](
+                dw, picked_s, indices, d_logits_w, num_experts, ctx.routed_scaling_factor,
                 TOP_K=ctx.top_k, K_PAD=ctx.k_pad, NORM_EPS=_TOPK_WEIGHT_NORM_EPS,
             )  # fmt: skip
             d_logits = d_logits + d_logits_w if grad_logits is not None else d_logits_w

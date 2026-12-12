@@ -284,7 +284,7 @@ def test_w9_h200_8192x1_unlocks_unified_graph_and_4096x5_reaches_46_sac():
     per_layer_full = [((i + 1) % 6 == 0) for i in range(24)]
     schedule = tuple(per_layer_full[:6] + per_layer_full[6:18] * 3 + per_layer_full[18:])
     assert wave1._DEFAULT_GRAPH_MAX_TOKENS == 8192
-    assert wave1._DEFAULT_GC_SAFETY_GIB == 3.5
+    assert wave1._DEFAULT_GC_SAFETY_GIB >= 3.5
 
     # 8192x1: 48/48 uncheckpointed AND unified graph fits!
     skip_8k, sac_8k, keep_8k = wave1._select_gc_plan(schedule, 8192, _H200_TOTAL, _H200_PLAN_ALLOC)

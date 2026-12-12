@@ -13,8 +13,10 @@ import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
+from halo.kernels.attention_residual import _MAX_FUSED_NORM_STACK_PAD, attention_residual_rms_norm_cast
 from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv, fused_short_conv_add
 from halo.kernels.inkling2_ops import (
+    _DUAL_NORM_SINGLE_PASS_MAX_H,
     _RMS_NORM_CAST_MAX_COLS,
     _ROUTER_MAX_EXPERTS,
     _ROUTER_MAX_TOPK,
@@ -25,8 +27,10 @@ from halo.kernels.inkling2_ops import (
     fused_lora_linear,
     fused_message_gate,
     fused_message_gate_mix,
+    fused_message_gate_rms_norm_cast,
     fused_packed_base_with_lora,
     fused_rms_norm_cast,
+    fused_sigmoid_gate_lora_linear,
     fused_sigmoid_gate_mul,
     fused_sigmoid_topk_renorm,
 )
@@ -463,8 +467,18 @@ def _try_fused_attention(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1)
-    gated = fused_sigmoid_gate_mul(attn_output, gate_logits)
-    out = _apply_single_spec(gated, o_spec)
+    if o_spec.base_weight.is_cuda:
+        out = fused_sigmoid_gate_lora_linear(
+            attn_output,
+            gate_logits,
+            o_spec.base_weight,
+            o_spec.lora_a,
+            o_spec.lora_b,
+            o_spec.scaling,
+        )
+    else:
+        gated = fused_sigmoid_gate_mul(attn_output, gate_logits)
+        out = _apply_single_spec(gated, o_spec)
     _log_once(
         "fused_attn",
         "[inkling2] fused packed attention active (shared_kv=%s, dtype=%s)",
@@ -636,6 +650,111 @@ def _norm_to_dtype(norm: nn.Module, x: torch.Tensor, target_dtype: torch.dtype) 
     return norm(x).to(target_dtype)
 
 
+def _message_gate_norm_to_dtype(
+    msg_gate: nn.Module,
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    norm: nn.Module,
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fuse ``MessageGate + frozen weighted RMSNorm(fp32)->bf16`` in registers (zero fp32 intermediate save)."""
+    norm_params = _extract_rms_norm_for_cast(norm)
+    if (
+        norm_params is not None
+        and not norm_params[0].requires_grad
+        and fused_msg_gate_enabled()
+        and hidden_states.is_cuda
+        and hidden_states.shape[-1] <= _DUAL_NORM_SINGLE_PASS_MAX_H
+        and not _has_hooks(msg_gate)
+        and not _has_hooks(msg_gate.norm)
+        and not _has_hooks(msg_gate.down_proj)
+        and type(msg_gate.down_proj) is nn.Linear
+        and msg_gate.down_proj.bias is None
+        and _is_plain_frozen_linear(msg_gate.forget_gate_proj)
+        and _is_plain_frozen_linear(msg_gate.message_gate_proj)
+        and msg_gate.forget_gate_proj.weight.dtype == msg_gate.message_gate_proj.weight.dtype
+        and _is_plain_tensor(msg_gate.down_proj.weight)
+    ):
+        packed_w = _cached_packed_weights(
+            msg_gate,
+            "_wave2_packed_gate_w",
+            (msg_gate.forget_gate_proj.weight, msg_gate.message_gate_proj.weight),
+        )
+        norm_w, norm_eps = norm_params
+        _log_once(
+            "fused_msg_gate_rms_norm",
+            "[inkling2] Wave 10 fused MessageGate+RMSNorm->bf16 active (hidden=%d, rank=%d)",
+            hidden_states.shape[-1],
+            msg_gate.down_proj.weight.shape[0],
+        )
+        return fused_message_gate_rms_norm_cast(
+            hidden_states,
+            message,
+            msg_gate.down_proj.weight,
+            packed_w,
+            float(msg_gate.norm.eps),
+            norm_w,
+            norm_eps,
+            target_dtype,
+        )
+    return _norm_to_dtype(norm, msg_gate(hidden_states, message), target_dtype)
+
+
+def _attn_res_norm_to_dtype(
+    owner: nn.Module,
+    cache_attr: str,
+    res_mod: nn.Module,
+    block_states: torch.Tensor,
+    partial: torch.Tensor,
+    norms: tuple[nn.Module, ...],
+    target_dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...] | None:
+    """Fuse ``BlockAttentionResidual + frozen weighted RMSNorm(fp32)->bf16`` via the Gram-matrix kernel when
+    ``finished + 1 <= 4``, eliminating fp32 ``[N, Q, H]`` saves and 48 RMSNorm kernel launches/step."""
+    if not (
+        block_states.is_cuda
+        and env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
+        and block_states.shape[-2] + 1 <= _MAX_FUSED_NORM_STACK_PAD
+        and not _has_hooks(res_mod)
+        and not _has_hooks(res_mod.norm)
+        and _is_plain_tensor(getattr(res_mod, "query", None))
+    ):
+        return None
+    if any(True for _ in res_mod.norm.named_parameters()):
+        return None
+    extracted = [_extract_rms_norm_for_cast(n) for n in norms]
+    if any(p is None or p[0].requires_grad for p in extracted):
+        return None
+    norm_eps = extracted[0][1]
+    if any(p[1] != norm_eps for p in extracted[1:]):
+        return None
+    hidden_size = partial.shape[-1]
+    queries = res_mod.query.float().view(-1, hidden_size)
+    if queries.shape[0] != len(norms):
+        return None
+    if len(norms) == 1:
+        norm_weights = extracted[0][0].unsqueeze(0)
+    else:
+        norm_weights = _cached_packed_weights(owner, cache_attr, tuple(p[0].unsqueeze(0) for p in extracted))
+    _log_once(
+        "fused_attn_res_rms_norm",
+        "[inkling2] Wave 10 Gram-fused AttentionResidual+RMSNorm->bf16 active (hidden=%d, max_stack=%d)",
+        hidden_size,
+        _MAX_FUSED_NORM_STACK_PAD,
+    )
+    out = attention_residual_rms_norm_cast(
+        block_states,
+        partial,
+        queries,
+        norm_weights,
+        float(res_mod.norm.eps),
+        hidden_size**-0.5,
+        norm_eps,
+        target_dtype,
+    )
+    return out.unbind(-2)
+
+
 def _plain_short_conv_weight(conv: nn.Module) -> torch.Tensor | None:
     if _has_hooks(conv):
         return None
@@ -680,32 +799,56 @@ def try_fused_decoder_layer_forward(
     mlp_msg: torch.Tensor | None = None
 
     if is_full:
-        if layer.attention_input is None:
-            q_in = k_in = v_in = hidden_states
-        else:
-            q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
         if messages is not None:
+            if layer.attention_input is None:
+                q_in = k_in = v_in = hidden_states
+            else:
+                q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
             q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
-            q_in = layer.q_message_gate(q_in, q_msg)
-            k_in = layer.k_message_gate(k_in, k_msg)
-            v_in = layer.v_message_gate(v_in, v_msg)
+            q_norm = _message_gate_norm_to_dtype(layer.q_message_gate, q_in, q_msg, layer.q_input_layernorm, dtype)
+            k_norm = _message_gate_norm_to_dtype(layer.k_message_gate, k_in, k_msg, layer.k_input_layernorm, dtype)
+            v_norm = _message_gate_norm_to_dtype(layer.v_message_gate, v_in, v_msg, layer.v_input_layernorm, dtype)
+        elif layer.attention_input is None:
+            q_norm = _norm_to_dtype(layer.q_input_layernorm, hidden_states, dtype)
+            k_norm = _norm_to_dtype(layer.k_input_layernorm, hidden_states, dtype)
+            v_norm = _norm_to_dtype(layer.v_input_layernorm, hidden_states, dtype)
+        else:
+            fused_qkv = _attn_res_norm_to_dtype(
+                layer,
+                "_wave10_qkv_norm_w",
+                layer.attention_input,
+                block_states,
+                hidden_states,
+                (layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm),
+                dtype,
+            )
+            if fused_qkv is not None:
+                q_norm, k_norm, v_norm = fused_qkv
+            else:
+                q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
+                q_norm = _norm_to_dtype(layer.q_input_layernorm, q_in, dtype)
+                k_norm = _norm_to_dtype(layer.k_input_layernorm, k_in, dtype)
+                v_norm = _norm_to_dtype(layer.v_input_layernorm, v_in, dtype)
         attn_out, _ = layer.self_attn(
-            hidden_states=_norm_to_dtype(layer.q_input_layernorm, q_in, dtype),
-            key_hidden_states=_norm_to_dtype(layer.k_input_layernorm, k_in, dtype),
-            value_hidden_states=_norm_to_dtype(layer.v_input_layernorm, v_in, dtype),
+            hidden_states=q_norm,
+            key_hidden_states=k_norm,
+            value_hidden_states=v_norm,
             **attn_kwargs,
         )
     else:
-        if layer.attention_input is not None:
-            hidden_states = layer.attention_input(block_states, hidden_states)[0]
-        if is_loop:
-            if messages is None:
-                q_norm = k_norm = v_norm = _norm_to_dtype(layer.input_layernorm, hidden_states, dtype)
-            else:
-                q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
-                q_norm = _norm_to_dtype(layer.input_layernorm, layer.q_message_gate(hidden_states, q_msg), dtype)
-                k_norm = _norm_to_dtype(layer.input_layernorm, layer.k_message_gate(hidden_states, k_msg), dtype)
-                v_norm = _norm_to_dtype(layer.input_layernorm, layer.v_message_gate(hidden_states, v_msg), dtype)
+        if is_loop and messages is not None:
+            if layer.attention_input is not None:
+                hidden_states = layer.attention_input(block_states, hidden_states)[0]
+            q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
+            q_norm = _message_gate_norm_to_dtype(
+                layer.q_message_gate, hidden_states, q_msg, layer.input_layernorm, dtype
+            )
+            k_norm = _message_gate_norm_to_dtype(
+                layer.k_message_gate, hidden_states, k_msg, layer.input_layernorm, dtype
+            )
+            v_norm = _message_gate_norm_to_dtype(
+                layer.v_message_gate, hidden_states, v_msg, layer.input_layernorm, dtype
+            )
             attn_out, _ = layer.self_attn(
                 hidden_states=q_norm,
                 key_hidden_states=k_norm,
@@ -713,10 +856,34 @@ def try_fused_decoder_layer_forward(
                 **attn_kwargs,
             )
         else:
-            attn_out, _ = layer.self_attn(
-                hidden_states=_norm_to_dtype(layer.input_layernorm, hidden_states, dtype),
-                **attn_kwargs,
+            fused_in = (
+                _attn_res_norm_to_dtype(
+                    layer,
+                    "_wave10_attn_norm_w",
+                    layer.attention_input,
+                    block_states,
+                    hidden_states,
+                    (layer.input_layernorm,),
+                    dtype,
+                )
+                if layer.attention_input is not None
+                else None
             )
+            if fused_in is not None:
+                attn_in = fused_in[0]
+            else:
+                if layer.attention_input is not None:
+                    hidden_states = layer.attention_input(block_states, hidden_states)[0]
+                attn_in = _norm_to_dtype(layer.input_layernorm, hidden_states, dtype)
+            if is_loop:
+                attn_out, _ = layer.self_attn(
+                    hidden_states=attn_in,
+                    key_hidden_states=attn_in,
+                    value_hidden_states=attn_in,
+                    **attn_kwargs,
+                )
+            else:
+                attn_out, _ = layer.self_attn(hidden_states=attn_in, **attn_kwargs)
 
     if layer.is_block_boundary:
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
@@ -724,9 +891,26 @@ def try_fused_decoder_layer_forward(
     else:
         residual = fused_short_conv_add(attn_out, w_post_attn, residual=block_residual, out_dtype=torch.float32)
 
-    mlp_in = layer.mlp_input(block_states, residual)[0]
     if mlp_msg is not None:
-        mlp_in = layer.mlp_message_gate(mlp_in, mlp_msg)
-    mlp_out = layer.mlp(_norm_to_dtype(layer.post_attention_layernorm, mlp_in, dtype))
+        mlp_in = layer.mlp_input(block_states, residual)[0]
+        mlp_norm = _message_gate_norm_to_dtype(
+            layer.mlp_message_gate, mlp_in, mlp_msg, layer.post_attention_layernorm, dtype
+        )
+    else:
+        fused_mlp = _attn_res_norm_to_dtype(
+            layer,
+            "_wave10_mlp_norm_w",
+            layer.mlp_input,
+            block_states,
+            residual,
+            (layer.post_attention_layernorm,),
+            dtype,
+        )
+        if fused_mlp is not None:
+            mlp_norm = fused_mlp[0]
+        else:
+            mlp_in = layer.mlp_input(block_states, residual)[0]
+            mlp_norm = _norm_to_dtype(layer.post_attention_layernorm, mlp_in, dtype)
+    mlp_out = layer.mlp(mlp_norm)
     _log_once("fused_layer_ops", "[inkling2] Wave 5 fused ShortConv+ResidualAdd and RMSNorm->bf16 layer ops active")
     return fused_short_conv_add(mlp_out, w_post_mlp, residual=residual, out_dtype=dtype)

@@ -41,22 +41,22 @@ logger = logging.getLogger(__name__)
 _LABEL_IGNORE_INDEX = -100
 _DEFAULT_FLCE_CHUNK_TOKENS = 2048
 _DEFAULT_GRAPH_MAX_TOKENS = 8192
-# Headroom left under the plan's predicted peak. Refit on the 71b1af03 H200 lock after Wave 9's three activation-HBM
-# cuts (frozen-weight zero-save in grouped_mm: -54 KiB/tok; deferred message_input inside decoder checkpoints: -0.844
-# GiB/1k on checkpointed steps; compact rank-64 gate_in save in _FusedMessageGate: -35.5 KiB/tok per looped call),
-# keeping measured H200 peaks near 129-134 GiB (+5.7 to +10 GiB real HBM headroom on 139.8 GiB) while unlocking 48/48
-# uncheckpointed unified CUDA graphs on 8192x1, 45+/48 SAC on 4096x5, 7-8 uncheckpointed calls on 16k shapes, and
-# 48/48 keep_attention + 17+ SAC on 32768x1.
-_DEFAULT_GC_SAFETY_GIB = 3.5
-# Memory model of one Inkling-2-Mini training step on one GPU, refit on 71b1af03 (139.8 GiB H200, 49.3 GiB base alloc,
-# 1.0 GiB scratch) + Wave 9 exact byte-level savings:
-# - Checkpointed step floor: 1.505 GiB/1k (71b1af03 at 32768x1) minus 0.844 GiB/1k (24 deferred fp32 message tensors)
-#   = 0.665 GiB/1k empirical -> 0.70 GiB/1k (+5.3% margin).
-# - Uncheckpointed call delta over checkpointed floor: 0.246 GiB/1k (71b1af03) - 0.0527 (grouped_mm zero-save) - 0.0173
-#   (_FusedMessageGate compact gate_in) + 0.0176 (messages live on uncheckpointed looped calls) = 0.194 -> 0.198 GiB/1k.
-# - Selective call kept matmuls (inkling2_sac.py): 0.056 empirical -> 0.057 GiB/1k.
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.198
-_CHECKPOINTED_GIB_PER_1K_TOK = 0.70
+# Headroom left under the plan's predicted peak. Refit on the 53429671 live H200 ik-gate16 measurements (139.8 GiB
+# H200, 49.3 GiB base alloc, empirical checkpoint floor 0.489 GiB/1k) + Wave 10's three exact activation-HBM cuts
+# (fused MessageGate+RMSNorm: -36 KiB/tok per looped call; Gram-fused AttentionResidual+RMSNorm: -18 to -36 KiB/tok
+# per non-looped call; fused SigmoidGate+o_proj + compact router picked_s: -6.5 KiB/tok per call), keeping measured
+# H200 peaks safely <= 133.5 GiB reserved (+6.3 GiB headroom on 139.8 GiB) while unlocking 16/48 uncheckpointed calls
+# on 16k shapes, 48/48 SAC on 4096x5, 20/48 SAC + 48/48 keep_attention on 32768x1, and 48/48 unified graphs <= 8192.
+_DEFAULT_GC_SAFETY_GIB = 4.5
+# Memory model of one Inkling-2-Mini training step on one GPU, refit on 53429671 ik-gate16 + Wave 10 byte cuts:
+# - Checkpointed step floor: 0.489 GiB/1k empirical (solved from 4k/16k/20k/32k) -> 0.53 GiB/1k (+8.4% margin).
+# - Uncheckpointed call delta over checkpointed floor: 0.1943 GiB/1k (53429671) - 0.0342 (Wave 10 fusions) = 0.160
+#   -> 0.166 GiB/1k mean (0.146 non-looped, 0.175 looped).
+# - Selective call kept matmuls (inkling2_sac.py): 0.0567 empirical -> 0.057 GiB/1k.
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.166
+_NON_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.146
+_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.175
+_CHECKPOINTED_GIB_PER_1K_TOK = 0.53
 _SAC_GIB_PER_1K_TOK_PER_CALL = 0.057
 # What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
 # ``kept_attention_gib_per_1k_tok`` (pessimistic until a call measures it, then the measurement plus 15%).
@@ -767,6 +767,27 @@ def _build_call_schedule(text_model: nn.Module) -> tuple[bool, ...]:
     return tuple(schedule)
 
 
+def _build_looped_schedule(text_model: nn.Module) -> tuple[bool, ...]:
+    """Return whether each decoder-layer call receives looped ``messages`` (pass >= 1 of the loop core)."""
+    layers = getattr(text_model, "layers", None)
+    if not layers:
+        return ()
+    config = getattr(text_model, "config", None)
+    loop_start = getattr(config, "loop_layer_index_start", None)
+    loop_end = getattr(config, "loop_layer_index_end", None)
+    loop_passes = getattr(config, "loop_num_passes", 1)
+    if loop_start is None or loop_end is None or loop_passes <= 1:
+        return (False,) * len(layers)
+    n_pre = len(layers[:loop_start])
+    n_core = len(layers[loop_start:loop_end])
+    n_post = len(layers[loop_end:])
+    schedule: list[bool] = [False] * n_pre
+    for pass_idx in range(int(loop_passes)):
+        schedule.extend([pass_idx > 0] * n_core)
+    schedule.extend([False] * n_post)
+    return tuple(schedule)
+
+
 def _pick_evenly_spaced(indices: list[int], count: int) -> list[int]:
     if count <= 0 or not indices:
         return []
@@ -882,6 +903,7 @@ def _select_gc_plan(
     gib_per_1k_tok_per_call: float = _ACTIVATION_GIB_PER_1K_TOK_PER_CALL,
     sac_gib_per_1k_tok_per_call: float = _SAC_GIB_PER_1K_TOK_PER_CALL,
     keep_gib_per_1k_tok_per_call: float | tuple[float, float] = _KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL,
+    is_looped_flags: tuple[bool, ...] | None = None,
 ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """``(uncheckpointed, selective, kept_attention)`` call ordinals; every call outside the first two is checkpointed,
     and those in the third keep their attention.
@@ -891,23 +913,26 @@ def _select_gc_plan(
     first: its recompute's dearest kernel (6 of ~14 ms a call at 4096x5 on the H200). When the budget cannot keep every
     call's, it keeps as many as it can, full-attention calls first, and buys nothing else. Otherwise every checkpointed
     call keeps its attention and what is left moves calls to selective, then lifts calls to uncheckpointed (an
-    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference).
+    uncheckpointed call keeps its attention anyway, so a lifted call is charged the difference). When
+    ``is_looped_flags`` is supplied, non-looped calls (which do not materialize 36 KiB/tok deferred messages) are
+    lifted from SAC to uncheckpointed first at their lower exact byte cost, maximizing uncheckpointed calls per GiB.
     """
     total_calls = len(is_full_flags)
     if total_calls == 0 or n_tokens <= 0 or total_mem_bytes <= 0:
         return frozenset(), frozenset(), frozenset()
     total_gib = total_mem_bytes / float(1 << 30)
     avail_gib = max(0.0, total_gib - _checkpointed_step_gib(n_tokens, alloc_bytes) - max(0.0, safety_gib))
-    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * (n_tokens / 1024.0)
-    sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * (n_tokens / 1024.0))
+    tokens_k = n_tokens / 1024.0
+    per_call_gib = max(1e-9, gib_per_1k_tok_per_call) * tokens_k
+    sac_call_gib = min(per_call_gib, max(1e-9, sac_gib_per_1k_tok_per_call) * tokens_k)
     # Kept attention per call, a full-attention call's price and a sliding-window one's.
     full_price, sliding_price = (
         keep_gib_per_1k_tok_per_call
         if isinstance(keep_gib_per_1k_tok_per_call, tuple)
         else (keep_gib_per_1k_tok_per_call,) * 2
     )
-    full_keep_gib = max(0.0, full_price) * (n_tokens / 1024.0)
-    sliding_keep_gib = max(0.0, sliding_price) * (n_tokens / 1024.0)
+    full_keep_gib = max(0.0, full_price) * tokens_k
+    sliding_keep_gib = max(0.0, sliding_price) * tokens_k
     n_full = sum(is_full_flags)
     n_sliding = total_calls - n_full
 
@@ -929,15 +954,49 @@ def _select_gc_plan(
 
     if not sac:
         uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0
+        skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
     elif avail_gib < total_calls * sac_call_gib:
         uncheckpointed, selective = 0, int(avail_gib // sac_call_gib)
+        skip = frozenset()
+    elif (
+        is_looped_flags is not None
+        and len(is_looped_flags) == total_calls
+        and any(is_looped_flags)
+        and not all(is_looped_flags)
+        and gib_per_1k_tok_per_call == _ACTIVATION_GIB_PER_1K_TOK_PER_CALL
+    ):
+        # Lift non-looped calls first (no 36 KiB/tok deferred message materialization), then looped calls.
+        rem_gib = avail_gib - total_calls * sac_call_gib
+        chosen: list[int] = []
+        ordered_groups = (
+            ([i for i in range(total_calls) if not is_looped_flags[i] and is_full_flags[i]], False, True),
+            ([i for i in range(total_calls) if not is_looped_flags[i] and not is_full_flags[i]], False, False),
+            ([i for i in range(total_calls) if is_looped_flags[i] and is_full_flags[i]], True, True),
+            ([i for i in range(total_calls) if is_looped_flags[i] and not is_full_flags[i]], True, False),
+        )
+        for indices, is_looped, is_full in ordered_groups:
+            if not indices:
+                continue
+            base_rate = (
+                _LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL
+                if is_looped
+                else _NON_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL
+            )
+            call_keep = (full_keep_gib if is_full else sliding_keep_gib) if keep_attention else 0.0
+            lift_gib = max(1e-9, base_rate * tokens_k - call_keep - sac_call_gib)
+            take = min(len(indices), int(rem_gib // lift_gib))
+            if take > 0:
+                chosen.extend(_pick_evenly_spaced(indices, take))
+                rem_gib -= take * lift_gib
+        skip = frozenset(chosen)
+        selective = total_calls - len(skip)
     else:
         lift_gib = per_call_gib - sac_call_gib
         lifted = total_calls if lift_gib <= 0 else int((avail_gib - total_calls * sac_call_gib) // lift_gib)
         uncheckpointed = min(total_calls, lifted)
         selective = total_calls - uncheckpointed
+        skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
 
-    skip = _pick_by_priority(is_full_flags, uncheckpointed, frozenset())
     kept_calls = frozenset(range(total_calls)) - skip if keep_attention else frozenset()
     return skip, _pick_by_priority(is_full_flags, selective, skip), kept_calls
 
@@ -1474,6 +1533,7 @@ def _build_step_plan(
     batch_size, seq_len = int(ref.shape[0]), int(ref.shape[1])
     n_tokens = batch_size * seq_len
     is_full_flags = _build_call_schedule(text_model)
+    is_looped_flags = _build_looped_schedule(text_model)
     total_calls = len(is_full_flags)
     if total_calls == 0:
         return None, position_ids
@@ -1490,6 +1550,7 @@ def _build_step_plan(
         sac=sac_enabled(),
         keep_attention=keep_attention_enabled(),
         keep_gib_per_1k_tok_per_call=(kept_attention_gib_per_1k_tok(True), kept_attention_gib_per_1k_tok(False)),
+        is_looped_flags=is_looped_flags,
     )
     if _is_first_training_forward(text_model):
         sac_calls, keep_calls = frozenset(), frozenset()

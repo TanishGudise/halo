@@ -91,8 +91,8 @@ _H200_TIERS = {
     2048: (48, 0),  # 2048x1
     4096: (48, 0),  # 4096x1
     8192: (48, 0),  # 8192x1
-    16384: (13, 35),  # 1024x16, 2048x8, 8192x2, 16384x1
-    20480: (6, 42),  # 4096x5
+    16384: (18, 30),  # 1024x16, 2048x8, 8192x2, 16384x1
+    20480: (9, 39),  # 4096x5
 }
 
 
@@ -125,7 +125,7 @@ def test_gc_tiers_hold_more_calls_out_of_full_recompute():
 
 
 def test_gc_tiers_small_card_stays_checkpointed():
-    skip, selective = wave1._select_gc_tiers(_mini_48_call_schedule(), 32768, 80 * _GIB, 53 * _GIB)
+    skip, selective = wave1._select_gc_tiers(_mini_48_call_schedule(), 32768, 80 * _GIB, 58 * _GIB)
     assert skip == selective == frozenset()
 
 

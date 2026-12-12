@@ -102,14 +102,34 @@ def softcapped_swiglu_mul_eager(gate: torch.Tensor, up: torch.Tensor, gate_cap: 
 
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
-    on the Gemma 4, Qwen/GLM, and Inkling 2 (width 1152 = 9 * 128, zero masked tail lanes) expert widths."""
+    on the Gemma 4, Qwen/GLM, and Inkling 2 (width 1152 = 9 * 128, zero masked tail lanes) expert widths so every
+    CTA processes 1024 elements across 4 warps (8 bf16/thread = 128-bit ``v4.b32`` streaming loads and stores)."""
     if width <= 1024:
-        block_m, rows = 1024, 4
+        block_m, rows, tile_r = 1024, 4, 1
     elif width % 512 != 0 and width % 128 == 0:
-        block_m, rows = 128, 8
+        block_m, rows, tile_r = 128, 8, 8
     else:
-        block_m, rows = 512, 8
-    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
+        block_m, rows, tile_r = 512, 8, 2
+    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {
+        "BLOCK_M": block_m,
+        "ROWS": rows,
+        "TILE_R": tile_r,
+        "EXACT_W": width % block_m == 0,
+        "num_warps": 4,
+    }
+
+
+def _glu_stride_scale(width: int, *tensors_and_strides) -> int:
+    """Return ``8`` when width, all row strides, and all tensor pointers are 16-byte aligned for bf16/fp16 ``v4.b32``."""
+    if width % 8 != 0:
+        return 1
+    for item in tensors_and_strides:
+        if isinstance(item, torch.Tensor):
+            if item.element_size() not in (2, 4) or item.data_ptr() % 16 != 0:
+                return 1
+        elif int(item) % 8 != 0:
+            return 1
+    return 8
 
 
 @triton.jit
@@ -147,9 +167,9 @@ def _glu_fwd_kernel(
     up_ptr,
     out_ptr,
     n_rows,
-    width,
-    stride_gate,
-    stride_up,
+    width_units,
+    stride_gate_units,
+    stride_up_units,
     alpha,
     limit,
     ACTIVATION: tl.constexpr,
@@ -157,16 +177,34 @@ def _glu_fwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    TILE_R: tl.constexpr = 1,
+    EXACT_W: tl.constexpr = False,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
+    width = width_units * STRIDE_SCALE
+    stride_gate = stride_gate_units * STRIDE_SCALE
+    stride_up = stride_up_units * STRIDE_SCALE
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+    col_mask = True if EXACT_W else (cols < width)
+    r_offs = tl.arange(0, TILE_R).to(tl.int64)
+    for r0 in tl.static_range(0, ROWS, TILE_R):
+        rows = row0 + r0 + r_offs
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EXACT_W else (row_mask[:, None] & col_mask[None, :])
+        gate = tl.load(
+            gate_ptr + rows[:, None] * stride_gate + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        up = tl.load(
+            up_ptr + rows[:, None] * stride_up + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
@@ -178,7 +216,7 @@ def _glu_fwd_kernel(
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + rows[:, None] * width + cols[None, :], out, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -189,11 +227,11 @@ def _glu_bwd_kernel(
     dgate_ptr,
     dup_ptr,
     n_rows,
-    width,
-    stride_gate,
-    stride_up,
-    stride_dgate,
-    stride_dup,
+    width_units,
+    stride_gate_units,
+    stride_up_units,
+    stride_dgate_units,
+    stride_dup_units,
     alpha,
     limit,
     ACTIVATION: tl.constexpr,
@@ -201,16 +239,41 @@ def _glu_bwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    TILE_R: tl.constexpr = 1,
+    EXACT_W: tl.constexpr = False,
+    STRIDE_SCALE: tl.constexpr = 1,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
+    width = width_units * STRIDE_SCALE
+    stride_gate = stride_gate_units * STRIDE_SCALE
+    stride_up = stride_up_units * STRIDE_SCALE
+    stride_dgate = stride_dgate_units * STRIDE_SCALE
+    stride_dup = stride_dup_units * STRIDE_SCALE
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+    col_mask = True if EXACT_W else (cols < width)
+    r_offs = tl.arange(0, TILE_R).to(tl.int64)
+    for r0 in tl.static_range(0, ROWS, TILE_R):
+        rows = row0 + r0 + r_offs
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EXACT_W else (row_mask[:, None] & col_mask[None, :])
+        gate = tl.load(
+            gate_ptr + rows[:, None] * stride_gate + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        up = tl.load(
+            up_ptr + rows[:, None] * stride_up + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        dout = tl.load(
+            dout_ptr + rows[:, None] * width + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
             activated = gate * sigmoid
@@ -236,8 +299,10 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+        tl.store(
+            dgate_ptr + rows[:, None] * stride_dgate + cols[None, :], dgate, mask=mask, eviction_policy="evict_first"
+        )
+        tl.store(dup_ptr + rows[:, None] * stride_dup + cols[None, :], dup, mask=mask, eviction_policy="evict_first")
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -260,7 +325,19 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    stride_scale = _glu_stride_scale(width, gate, up, out, gate.stride(0), up.stride(0))
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        out,
+        n_rows,
+        width // stride_scale,
+        gate.stride(0) // stride_scale,
+        up.stride(0) // stride_scale,
+        STRIDE_SCALE=stride_scale,
+        **_kernel_args(combine),
+        **tile,
+    )
     return out
 
 
@@ -274,18 +351,32 @@ def _glu_backward(
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
-    _glu_bwd_kernel[grid](
+    grad_2d = grad_out.contiguous().view(n_rows, width)
+    stride_scale = _glu_stride_scale(
+        width,
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        grad_2d,
         dgate,
         dup,
-        n_rows,
-        width,
         gate.stride(0),
         up.stride(0),
         dgate.stride(0),
         dup.stride(0),
+    )
+    _glu_bwd_kernel[grid](
+        gate,
+        up,
+        grad_2d,
+        dgate,
+        dup,
+        n_rows,
+        width // stride_scale,
+        gate.stride(0) // stride_scale,
+        up.stride(0) // stride_scale,
+        dgate.stride(0) // stride_scale,
+        dup.stride(0) // stride_scale,
+        STRIDE_SCALE=stride_scale,
         **_kernel_args(combine),
         **tile,
     )
