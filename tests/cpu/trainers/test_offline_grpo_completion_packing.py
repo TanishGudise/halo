@@ -12,7 +12,11 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_token_objective
-from halo.trainers.grpo.offline.completion_packing import pack_completion_rows, scatter_completion_window
+from halo.trainers.grpo.offline.completion_packing import (
+    extract_host_pack_meta,
+    pack_completion_rows,
+    scatter_completion_window,
+)
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 VOCAB = 96
@@ -91,6 +95,21 @@ def test_layout_matches_the_padded_columns():
     assert torch.equal(rows[packed.scored_index], window[:, 0])
     assert torch.equal(columns[packed.scored_index], target_columns - 1)
     assert torch.equal(packed.targets[0], ids[window[:, 0], target_columns])
+
+    # Precomputed CPU host_meta matches the device-read path bit-for-bit on every field.
+    prompt_width = mask.size(1) - width
+    meta = extract_host_pack_meta(mask[:, :prompt_width], mask[:, prompt_width:])
+    assert meta is not None
+    packed_zero_sync = pack_completion_rows(ids, mask, width, host_meta=meta)
+    assert packed_zero_sync is not None
+    assert packed_zero_sync.tokens == packed.tokens and packed_zero_sync.scored == packed.scored
+    assert torch.equal(packed_zero_sync.input_ids, packed.input_ids)
+    assert torch.equal(packed_zero_sync.position_ids, packed.position_ids)
+    assert torch.equal(packed_zero_sync.varlen["cu_seq_lens_q"], packed.varlen["cu_seq_lens_q"])
+    assert packed_zero_sync.varlen["max_length_q"] == packed.varlen["max_length_q"]
+    assert torch.equal(packed_zero_sync.scored_index, packed.scored_index)
+    assert torch.equal(packed_zero_sync.targets, packed.targets)
+    assert torch.equal(packed_zero_sync.window_index, packed.window_index)
 
 
 def test_scatter_fills_the_window_and_zeroes_padding():

@@ -87,9 +87,11 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.completion_packing import (
     MULTI_ROW_BUCKETS,
     MULTI_ROW_MAX_ROWS,
+    MULTI_ROW_MAX_SEQLEN,
     ONE_ROW_BUCKETS,
     VARLEN_ATTN_IMPLEMENTATIONS,
     PackedCompletionRows,
+    extract_host_pack_meta,
     multi_row_bucket,
     multi_row_graphs_enabled,
     offline_grpo_packing_enabled,
@@ -332,6 +334,7 @@ class OfflineGRPOTrainer(
         self._one_row_buckets_captured = False
         self._pads_multi_row = self._multi_row_graphs_apply()
         self._multi_row_buckets_captured: set[int] = set()
+        self._pending_pack_meta = None
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
@@ -387,14 +390,40 @@ class OfflineGRPOTrainer(
         with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
             return self._compute_loss_inner(model, inputs, num_items_in_batch)
 
+    def _prepare_inputs(self, inputs):
+        meta = (
+            extract_host_pack_meta(inputs.get("prompt_attention_mask"), inputs.get("completion_attention_mask"))
+            if isinstance(inputs, dict) and getattr(self, "_packs_completion_rows", False)
+            else None
+        )
+        prepared = super()._prepare_inputs(inputs)
+        if meta is not None and isinstance(prepared, dict):
+            self._pending_pack_meta = (
+                prepared.get("prompt_attention_mask"),
+                prepared.get("completion_attention_mask"),
+                meta,
+            )
+        else:
+            self._pending_pack_meta = None
+        return prepared
+
     def _compute_loss_inner(self, model, inputs, normalizer=None):
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
+        pending = getattr(self, "_pending_pack_meta", None)
+        self._pending_pack_meta = None
+        host_meta = (
+            pending[2]
+            if pending is not None
+            and pending[0] is inputs["prompt_attention_mask"]
+            and pending[1] is inputs["completion_attention_mask"]
+            else None
+        )
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, host_meta=host_meta)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -467,9 +496,9 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, *, host_meta=None):
         if self._scores_full_logits and self._packs_completion_rows:
-            packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep)
+            packed = pack_completion_rows(input_ids, attention_mask, logits_to_keep, host_meta=host_meta)
             if packed is not None:
                 return self._packed_completion_logps(model, packed, input_ids.size(0), logits_to_keep)
         if self._scores_full_logits:
@@ -555,13 +584,18 @@ class OfflineGRPOTrainer(
         self._multi_row_buckets_captured.add(rows)
         device = next(model.parameters()).device
         for bucket in sorted(MULTI_ROW_BUCKETS, reverse=True):
-            per_row = max(2, (bucket // 2) // rows)
+            per_row = max(2, min(MULTI_ROW_MAX_SEQLEN - 1, (bucket - 1) // rows))
             length = per_row * rows
             cu_seq_lens = torch.arange(0, rows + 1, dtype=torch.int32, device=device) * per_row
             row = PackedCompletionRows(
                 input_ids=torch.zeros(1, length, dtype=torch.long, device=device),
                 position_ids=torch.arange(per_row, device=device).repeat(rows).unsqueeze(0),
-                varlen={"cu_seq_lens_q": cu_seq_lens, "cu_seq_lens_k": cu_seq_lens},
+                varlen={
+                    "cu_seq_lens_q": cu_seq_lens,
+                    "cu_seq_lens_k": cu_seq_lens,
+                    "max_length_q": per_row,
+                    "max_length_k": per_row,
+                },
                 scored_index=torch.arange(length - 1, length, device=device),
                 targets=torch.zeros(1, 1, dtype=torch.long, device=device),
                 window_index=torch.zeros(1, dtype=torch.long, device=device),

@@ -10,6 +10,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 from halo.models import decoder_layer_graphs as graphs
 from halo.trainers.grpo.offline.completion_packing import (
     MULTI_ROW_BUCKETS,
+    MULTI_ROW_MAX_SEQLEN,
     multi_row_bucket,
     pack_completion_rows,
     pad_to_bucket,
@@ -131,7 +132,7 @@ def test_unified_graph_falls_back_when_layer_checkpointed(fake_capture):
 
 
 def test_multi_row_bucket_and_pad_to_bucket_for_batch_8():
-    assert multi_row_bucket(2000) == MULTI_ROW_BUCKETS[0] == 2560
+    assert multi_row_bucket(2000) == MULTI_ROW_BUCKETS[0] == 2048
     assert multi_row_bucket(3983) == 4096
     assert multi_row_bucket(4100) == 4352
     assert multi_row_bucket(5097) == 5120
@@ -154,6 +155,19 @@ def test_multi_row_bucket_and_pad_to_bucket_for_batch_8():
     assert padded.varlen["cu_seq_lens_q"].shape == (rows + 2,)
     assert int(padded.varlen["cu_seq_lens_q"][-1]) == 512
     assert padded.varlen["max_length_q"] == 512
+
+    # Multi-row bucket > 1600 with every real row and tail <= 1600 caps max_length_q/k at MULTI_ROW_MAX_SEQLEN (1600).
+    long_p, long_c = 256, 300
+    long_ids = torch.ones((rows, long_p + long_c), dtype=torch.long)
+    long_mask = torch.ones_like(long_ids)
+    long_packed = pack_completion_rows(long_ids, long_mask, long_c)
+    assert long_packed is not None and long_packed.tokens == rows * (long_p + long_c)
+    capped = pad_to_bucket(long_packed, 4608)
+    assert capped.varlen["max_length_q"] == MULTI_ROW_MAX_SEQLEN == 1600
+    assert capped.varlen["max_length_k"] == MULTI_ROW_MAX_SEQLEN == 1600
+    # When tail exceeds 1600, max_length safely falls back to bucket.
+    uncapped = pad_to_bucket(packed, 2560)
+    assert uncapped.varlen["max_length_q"] == 2560
 
 
 def test_shared_dw_reuses_one_buffer_across_buckets_and_handles_grad_accum(fake_capture):

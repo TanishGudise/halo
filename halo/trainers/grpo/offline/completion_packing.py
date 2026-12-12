@@ -55,32 +55,68 @@ class PackedCompletionRows:
     scored: int
 
 
+def extract_host_pack_meta(
+    prompt_attention_mask: torch.Tensor | None, completion_attention_mask: torch.Tensor | None
+) -> tuple[list[int], list[int], int] | None:
+    """Precompute ``(lengths, prompt_lengths, scored)`` on CPU before H2D transfer, eliminating per-step GPU sync."""
+    if (
+        not isinstance(prompt_attention_mask, torch.Tensor)
+        or not isinstance(completion_attention_mask, torch.Tensor)
+        or prompt_attention_mask.device.type != "cpu"
+        or completion_attention_mask.device.type != "cpu"
+        or prompt_attention_mask.ndim != 2
+        or completion_attention_mask.ndim != 2
+    ):
+        return None
+    prompt_lengths = prompt_attention_mask.sum(dim=1, dtype=torch.int32).tolist()
+    comp_lengths = completion_attention_mask.sum(dim=1, dtype=torch.int32).tolist()
+    lengths = [p + c for p, c in zip(prompt_lengths, comp_lengths, strict=True)]
+    return lengths, prompt_lengths, sum(comp_lengths)
+
+
 def pack_completion_rows(
-    input_ids: torch.Tensor, attention_mask: torch.Tensor, logits_to_keep: int
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    logits_to_keep: int,
+    *,
+    host_meta: tuple[list[int], list[int], int] | None = None,
 ) -> PackedCompletionRows | None:
     """Rows as ``OfflineGRPOTrainer._joined_rows`` lays them out: the prompt left-padded, the completion (the last
-    ``logits_to_keep`` columns) right-padded. One host read, of the per-row lengths. ``None`` when a row has no
+    ``logits_to_keep`` columns) right-padded. When ``host_meta`` is supplied from CPU before H2D transfer, performs zero
+    GPU-to-CPU synchronization; otherwise falls back to one host read of the per-row lengths. ``None`` when a row has no
     prompt token (an all-padding row among them): packing would score its first completion token from the previous
     row's last, so the caller forwards the padded batch."""
     rows, width = attention_mask.shape
     prompt_width = width - logits_to_keep
     mask = attention_mask.reshape(-1).bool()
     window = attention_mask[:, prompt_width:].reshape(-1).bool()
-    lengths_on_device = attention_mask.sum(dim=1, dtype=torch.int32)
-    host = torch.cat(
-        [
-            lengths_on_device,
-            attention_mask[:, :prompt_width].sum(dim=1, dtype=torch.int32),
-            window.sum(dtype=torch.int32).view(1),
-        ]
-    ).tolist()
-    lengths, prompt_lengths, scored = host[:rows], host[rows : 2 * rows], int(host[-1])
-    if min(prompt_lengths, default=1) < 1:
-        return None
-    tokens = sum(lengths)
+    if host_meta is not None:
+        lengths, prompt_lengths, scored = host_meta
+        if min(prompt_lengths, default=1) < 1:
+            return None
+        offsets = [0]
+        acc = 0
+        for n in lengths:
+            acc += n
+            offsets.append(acc)
+        tokens = acc
+        cu_seq_lens = torch.tensor(offsets, dtype=torch.int32, device=attention_mask.device)
+    else:
+        lengths_on_device = attention_mask.sum(dim=1, dtype=torch.int32)
+        host = torch.cat(
+            [
+                lengths_on_device,
+                attention_mask[:, :prompt_width].sum(dim=1, dtype=torch.int32),
+                window.sum(dtype=torch.int32).view(1),
+            ]
+        ).tolist()
+        lengths, prompt_lengths, scored = host[:rows], host[rows : 2 * rows], int(host[-1])
+        if min(prompt_lengths, default=1) < 1:
+            return None
+        tokens = sum(lengths)
+        cu_seq_lens = F.pad(lengths_on_device.cumsum(0, dtype=torch.int32), (1, 0))
     # Row-major, as transformers' unpadding (``_get_unpad_data``) orders the same tokens.
     source = torch.nonzero_static(mask, size=tokens).squeeze(1)
-    cu_seq_lens = F.pad(lengths_on_device.cumsum(0, dtype=torch.int32), (1, 0))
     longest = max(lengths, default=0)
     packed_column = mask.cumsum(0) - 1
     window_index = torch.nonzero_static(window, size=scored).squeeze(1)
@@ -102,13 +138,14 @@ def pack_completion_rows(
     )
 
 
-# Lengths a packed row of one is padded to, so whole-layer CUDA graphs capture once per length
-# (``halo/models/decoder_layer_graphs.py``): a row at the offline GRPO reference row's caps (a 512-token prompt and
-# its data's 1,083-token longest completion) fits under the last.
-ONE_ROW_BUCKETS = (512, 768, 1024, 1280, 1600)
+# Lengths a packed row of one is padded to, so whole-layer / unified CUDA graphs capture once per length
+# (``halo/models/decoder_layer_graphs.py``): 128-token spacing across the 384..1024 hot zone halves average padding
+# waste while staying within MAX_GEOMETRIES (8) and covering the reference row's 512 + 1,083 cap.
+ONE_ROW_BUCKETS = (384, 512, 640, 768, 896, 1024, 1280, 1600)
 # Packed multi-row buckets (2 <= rows <= 8) on >= 120 GiB GPUs (H200/B200/B300), sharing one unified decoder pool
 # and one shared linear dW buffer (256-token spacing across the 3584..6656 hot zone halves padding waste again).
 MULTI_ROW_BUCKETS = (
+    2048,
     2560,
     3072,
     3584,
@@ -129,7 +166,21 @@ MULTI_ROW_BUCKETS = (
     8192,
 )
 MULTI_ROW_MAX_ROWS = 8
+# Fixed FA3 varlen max_seqlen cap for multi-row buckets when every real row and the tail padding segment fit <= 1,600
+# tokens, preventing 3x-5x excess empty FlashAttention-3 backward CTA launches with zero extra CUDA graph keys.
+MULTI_ROW_MAX_SEQLEN = 1600
 MULTI_ROW_GRAPHS_ENV = "HALO_MULTI_ROW_GRAPHS"
+_PAD_POSITIONS_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _pad_positions(tail: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    cached = _PAD_POSITIONS_CACHE.get(key)
+    if cached is None or cached.numel() < tail:
+        size = max(tail, 8192)
+        cached = torch.arange(size, device=device, dtype=dtype)
+        _PAD_POSITIONS_CACHE[key] = cached
+    return cached[:tail]
 
 
 def multi_row_graphs_enabled() -> bool:
@@ -147,20 +198,27 @@ def multi_row_bucket(tokens: int) -> int | None:
 
 
 def pad_to_bucket(packed: PackedCompletionRows, bucket: int) -> PackedCompletionRows:
-    """A packed row of one with a second segment of token 0 up to ``bucket`` tokens, its positions from 0, and
-    ``bucket`` as the varlen maximum. Attention keeps the segments apart and the head reads only ``scored_index``, so
-    the row's log-probs and gradients do not see the padding. Device ops only: no host copy."""
+    """A packed batch with a trailing padding segment of token 0 up to ``bucket`` tokens, its positions from 0, and
+    a tight varlen maximum (capped at :data:`MULTI_ROW_MAX_SEQLEN` on multi-row buckets when every segment fits).
+    Attention keeps segments apart and the head reads only ``scored_index``, so log-probs and gradients never see the
+    padding. Device ops only: no host copy."""
     tail = bucket - packed.tokens
-    positions = torch.arange(tail, device=packed.position_ids.device, dtype=packed.position_ids.dtype)
+    positions = _pad_positions(tail, packed.position_ids.device, packed.position_ids.dtype)
     cu_seq_lens = F.pad(packed.varlen["cu_seq_lens_q"], (0, 1), value=bucket)
+    longest = int(packed.varlen.get("max_length_q", packed.tokens))
+    max_len = (
+        MULTI_ROW_MAX_SEQLEN
+        if bucket > MULTI_ROW_MAX_SEQLEN and max(longest, tail) <= MULTI_ROW_MAX_SEQLEN
+        else bucket
+    )
     return PackedCompletionRows(
         input_ids=F.pad(packed.input_ids, (0, tail), value=0),
         position_ids=torch.cat([packed.position_ids, positions.unsqueeze(0)], dim=1),
         varlen={
             "cu_seq_lens_q": cu_seq_lens,
             "cu_seq_lens_k": cu_seq_lens,
-            "max_length_q": bucket,
-            "max_length_k": bucket,
+            "max_length_q": max_len,
+            "max_length_k": max_len,
         },
         scored_index=packed.scored_index,
         targets=packed.targets,
