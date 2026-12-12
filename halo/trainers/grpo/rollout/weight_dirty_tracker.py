@@ -17,7 +17,10 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model, plain_peft_param_name
 from halo.models.peft_adapters import LoraFolds
-from halo.runtime.collectives import collective_device
+from halo.runtime.collectives import (
+    meta_stream_all_reduce_uint8,
+    meta_stream_broadcast_uint8,
+)
 from halo.runtime.dtensor import to_local
 from halo.weight_sync.clients.base import GroupMembershipLost
 
@@ -80,12 +83,21 @@ class _StaticSyncLayout:
 # Lowercase mutable module state: model -> last confirmed sync state / cached static layout on this rank.
 _confirmed_sync_state: weakref.WeakKeyDictionary[torch.nn.Module, _ConfirmedSyncState] = weakref.WeakKeyDictionary()
 _static_sync_layouts: weakref.WeakKeyDictionary[torch.nn.Module, _StaticSyncLayout] = weakref.WeakKeyDictionary()
+_dirty_closure_cache: weakref.WeakKeyDictionary[torch.nn.Module, tuple[object, bytes, list[int]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def clear_confirmed_sync_state(model: torch.nn.Module) -> None:
     """Drop any confirmed incremental sync state for ``model``, forcing a 100% full push on the next sync."""
     _confirmed_sync_state.pop(model, None)
     _static_sync_layouts.pop(model, None)
+    _dirty_closure_cache.pop(model, None)
+
+
+def has_confirmed_sync_state(model: torch.nn.Module) -> bool:
+    """Whether ``model`` holds a confirmed incremental baseline on this rank."""
+    return model in _confirmed_sync_state
 
 
 def record_confirmed_sync_state(model: torch.nn.Module, snapshot: ModelWeightSnapshot, *, session_id: object) -> None:
@@ -94,7 +106,9 @@ def record_confirmed_sync_state(model: torch.nn.Module, snapshot: ModelWeightSna
 
 
 def _tensor_fingerprint(tensor: torch.Tensor) -> TensorFingerprint:
-    local = to_local(tensor.detach())
+    # The DTensor's own shard: ``tensor.detach()`` first runs DTensor's ``__torch_dispatch__`` per param per sync and
+    # hands back a shard with a fresh version counter, blind to a write made on the shard itself.
+    local = to_local(tensor)
     return (tensor._version, local._version, local.data_ptr(), tuple(tensor.shape), tensor.dtype)
 
 
@@ -429,9 +443,7 @@ def plan_incremental_sync(
 
     distributed = dist.is_initialized() and dist.get_world_size() > 1
     if distributed:
-        flag_tensor = torch.tensor(flags, dtype=torch.uint8, device=collective_device())
-        dist.all_reduce(flag_tensor, op=dist.ReduceOp.MAX)
-        flags = flag_tensor.tolist()
+        flags = meta_stream_all_reduce_uint8(flags, op=dist.ReduceOp.MAX)
 
     if flags[0] != 0:
         return IncrementalSyncPlan(
@@ -472,17 +484,21 @@ def plan_incremental_sync(
     )
     combined_dirty = [*dense_dirty, *buf_dirty]
     if not has_coload or sender is not None or not distributed:
-        combined_dirty = _expand_dirty_closure(
-            layout.combined_hub_names,
-            layout.combined_group_keys,
-            combined_dirty,
-            co_load_groups if has_coload else (),
-            members_by_coload=layout.members_by_coload,
-        )
+        raw_mask = bytes(combined_dirty)
+        cached_closure = _dirty_closure_cache.get(model)
+        if cached_closure is not None and cached_closure[0] == layout.key and cached_closure[1] == raw_mask:
+            combined_dirty = cached_closure[2]
+        else:
+            combined_dirty = _expand_dirty_closure(
+                layout.combined_hub_names,
+                layout.combined_group_keys,
+                combined_dirty,
+                co_load_groups if has_coload else (),
+                members_by_coload=layout.members_by_coload,
+            )
+            _dirty_closure_cache[model] = (layout.key, raw_mask, combined_dirty)
     if distributed and has_coload and combined_dirty:
-        combined_tensor = torch.tensor(combined_dirty, dtype=torch.uint8, device=collective_device())
-        dist.broadcast(combined_tensor, src=forwarding_rank)
-        combined_dirty = combined_tensor.tolist()
+        combined_dirty = meta_stream_broadcast_uint8(combined_dirty, src=forwarding_rank)
 
     n_dense = len(dense_items)
     dense_dirty = combined_dirty[:n_dense]
@@ -495,9 +511,7 @@ def plan_incremental_sync(
     if not dirty_dense and not dirty_ep and not dirty_buffers:
         noop_ok = 1 if (sender is None or _sender_session_is_verified_live(sender)) else 0
         if distributed:
-            noop_tensor = torch.tensor([noop_ok], dtype=torch.uint8, device=collective_device())
-            dist.all_reduce(noop_tensor, op=dist.ReduceOp.MIN)
-            noop_ok = int(noop_tensor.item())
+            noop_ok = meta_stream_all_reduce_uint8([noop_ok], op=dist.ReduceOp.MIN)[0]
         if not noop_ok:
             return IncrementalSyncPlan(
                 incremental=False,
@@ -527,7 +541,5 @@ def session_rotated_during_sync(sender: object | None, start_session_id: object)
     re-form recovered a silently restarted server while a partial push was opening)."""
     local_rotated = 1 if (sender is not None and getattr(sender, "sync_session_id", None) != start_session_id) else 0
     if dist.is_initialized() and dist.get_world_size() > 1:
-        flag = torch.tensor([local_rotated], dtype=torch.uint8, device=collective_device())
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-        local_rotated = int(flag.item())
+        local_rotated = meta_stream_all_reduce_uint8([local_rotated], op=dist.ReduceOp.MAX)[0]
     return bool(local_rotated)

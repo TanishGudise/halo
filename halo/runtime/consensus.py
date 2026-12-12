@@ -1,5 +1,7 @@
 """Cross-rank verdicts, all COLLECTIVE, and c10d-store joins for waits that outlast the NCCL watchdog."""
 
+import contextlib
+import contextvars
 import datetime
 import hashlib
 import logging
@@ -15,10 +17,16 @@ from torch.distributed import distributed_c10d as c10d
 
 from halo.env import store_timeout
 from halo.log import KEY_PREVIEW_COUNT
-from halo.runtime.collectives import broadcast_from_rank0, collective_device
+from halo.runtime.collectives import broadcast_from_rank0, collective_device, collective_meta_stream
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
+
+# Mutable 1-element flag set by an inner collective (e.g. weight-sync exit verdict) that already synchronized every
+# rank cleanly right before ``barrier_on_exit`` exits, so the enclosing barrier skips a duplicate second all-reduce.
+_active_barrier_joined: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_active_barrier_joined", default=None
+)
 
 # A digest below 2**62 negates without overflowing int64, so [d, -d] rides one MAX all-reduce.
 _AGREEMENT_DIGEST_BITS = 62
@@ -135,6 +143,13 @@ def reject_across_ranks(local_reason: str | None, what: str, exc_type: type[Exce
     _raise_gathered_reasons(gather_rank_reasons(local_reason), what, exc_type)
 
 
+def mark_exit_barrier_joined() -> None:
+    """Mark the innermost :func:`barrier_on_exit` as already joined by a clean rank-wide exit collective."""
+    state = _active_barrier_joined.get()
+    if state is not None:
+        state[0] = True
+
+
 def _raise_joined_failure(failure: BaseException | None, join: Callable[[str | None], None]) -> None:
     """``join`` a recorded ``failure``; the failing rank re-raises it, chained under the join's error."""
     if failure is None:
@@ -152,11 +167,24 @@ def barrier_on_exit(what: str) -> Iterator[None]:
     """COLLECTIVE: run a rank-gated write, then join its failure with one all-reduce where a barrier would stand, so it
     raises on every rank. After unbounded single-rank work use :func:`store_join_recorded_failure`."""
     failure: BaseException | None = None
+    joined = [False]
+    token = _active_barrier_joined.set(joined)
     try:
         yield
     except BaseException as exc:  # joined below, so every rank raises with it
         failure = exc
-    _raise_joined_failure(failure, lambda reason: reject_across_ranks(reason, what))
+    finally:
+        _active_barrier_joined.reset(token)
+    if failure is None and joined[0]:
+        return
+    meta_stream = collective_meta_stream()
+    ctx = (
+        torch.cuda.stream(meta_stream)
+        if (meta_stream is not None and collective_device().type == "cuda")
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        _raise_joined_failure(failure, lambda reason: reject_across_ranks(reason, what))
 
 
 def divergent_settings(gathered: list[dict[str, object]]) -> dict[str, list[str]]:

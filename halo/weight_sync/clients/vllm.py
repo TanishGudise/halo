@@ -7,6 +7,7 @@ import logging
 import math
 import queue
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -44,6 +45,7 @@ from halo.weight_sync.transport.packed_broadcast import (
     STREAM_SLICE_BYTES,
     broadcast_packed,
     broadcast_packed_buffer,
+    clear_packed_ring,
     hold_for_stream,
     materialize_packed_group,
     packed_group_ends,
@@ -75,6 +77,8 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# Short GIL switch quantum during streaming pushes so Python's default 5 ms quantum never stalls the broadcast worker.
+_STREAM_SWITCH_INTERVAL_S = 0.0005
 
 
 class StreamWaits(NamedTuple):
@@ -84,6 +88,7 @@ class StreamWaits(NamedTuple):
     sender: float  # the broadcast worker, on an empty queue: the trainer was behind
     open: float  # the broadcast worker, on the engine's identity read, pause and session open
     queue_buffers: int
+    pre_opened: bool = False
 
 
 def log_stream_phases(
@@ -96,7 +101,7 @@ def log_stream_phases(
     trainer does."""
     logger.info(
         "vLLM weight sync phases: produce %.1f ms, drain %.1f ms, close %.1f ms, resume %.1f ms; "
-        "producer_wait %.1f ms, sender_wait %.1f ms, open_wait %.1f ms, queue %d buffers",
+        "producer_wait %.1f ms, sender_wait %.1f ms, open_wait %.1f ms%s, queue %d buffers",
         (produced - started) * 1e3,
         (drained - produced) * 1e3,
         (closed - drained) * 1e3,
@@ -104,6 +109,7 @@ def log_stream_phases(
         waits.producer * 1e3,
         waits.sender * 1e3,
         waits.open * 1e3,
+        " (pre-opened)" if waits.pre_opened else "",
         waits.queue_buffers,
     )
 
@@ -131,6 +137,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     SESSION_CLOSE_ENDPOINT = "/finish_weight_update"
     # Layerwise reload: a failed chunk also ends the engine's session, so no close can restore the model after it.
     SESSION_OPEN_UNLOADS_MODEL = True
+    EARLY_OPENS = True
     IMAGE_REMEDY = (
         "Serve from the toolkit's vLLM image (make build-vllm), and keep its PYTHONPATH, which loads the patches."
     )
@@ -378,7 +385,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         return partial(PyNcclCommunicator, self._unique_id_store, device=self._sync_device)
 
     def _release_transport(self, *, at_exit: bool, peer_gone: bool = False) -> None:
+        pending = getattr(self, "_stream_pending_open", None)
+        if pending is not None:
+            pending.join(SERVER_ERROR_GRACE_S)
+            self._stream_pending_open = None
         if self._transport is not None:
+            clear_packed_ring(self._transport)
             # With no __del__, a dropped communicator's ncclComm and pinned memory outlive every retired client.
             self._transport.abort()
         self._packed_streams = None
@@ -393,11 +405,19 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._packed_streams: list[torch.cuda.Stream] | None = None
         # One ``(entries, encoded /update_weights body)`` per slice of the last streamed manifest; dirty-skip repeats it.
         self._declare_cache: list[tuple[tuple[tuple[str, torch.dtype, tuple[int, ...]], ...], bytes]] = []
+        self._pre_open_ms = 0.0
+        # Only a client whose last push streamed pre-opens: the next push of the same model streams and adopts it.
+        self._last_push_streamed = False
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
+        prev_interval = getattr(self, "_stream_prev_switch_interval", None)
+        if prev_interval is not None:
+            sys.setswitchinterval(prev_interval)
+        self._stream_prev_switch_interval: float | None = None
         self._stream_active = False
         self._stream_pending_open: AsyncCall | None = None
+        self._stream_pre_opened = False
         self._stream_slices: list[list[tuple[str, torch.dtype, tuple[int, ...]]]] = []
         self._stream_slice_index = 0
         self._stream_slice_pos = 0
@@ -422,7 +442,14 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             self._stream_sender_wait_s,
             self._stream_open_wait_s,
             self._stream_queue_buffers,
+            self._stream_pre_opened,
         )
+
+    def start_early_open(self) -> bool:
+        """Never launch a duplicate in-push early open when :meth:`pre_open_update` already started opening the update."""
+        if self._stream_active or self._stream_pending_open is not None:
+            return False
+        return super().start_early_open()
 
     def supports_streaming_manifest(self) -> bool:
         """Whether this client can stream a pre-declared tensor manifest over multi-buffer packed RPCs."""
@@ -503,21 +530,36 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         return max(PACKED_NUM_BUFFERS, min(_STREAM_QUEUE_MAX_BUFFERS, affordable))
 
     def begin_streaming_update(self, manifest: Sequence[tuple[str, torch.dtype, tuple[int, ...]]]) -> None:
-        """Start opening the engine update and a bounded async broadcast worker concurrently with gathering."""
+        """Start opening the engine update (or adopt a :meth:`pre_open_update`) and a bounded async broadcast worker
+        concurrently with gathering."""
         if not manifest:
             return
         if self._unusable_reason is not None:
             raise RuntimeError(self._unusable_reason)
         self.verify_transport()
+        pre_opened = self._stream_pending_open if not self._stream_active else None
         self._reset_streaming_state()
         self._stream_slices = self._split_manifest_slices(manifest)
         self._stream_active = True
         self._stream_started_at = time.perf_counter()
-        self._stream_pending_open = AsyncCall(self._open_update, name="open weight update")
+        if pre_opened is not None and pre_opened.is_done() and pre_opened.error is not None:
+            # Its open unwound itself (pause lifted, session closed), so the push opens again, as without a pre-open.
+            logger.warning(
+                f"The pre-opened weight update failed ({pre_opened.error}); opening it in the push instead."
+            )
+            pre_opened = None
+        self._stream_pre_opened = pre_opened is not None
+        self._stream_pending_open = (
+            pre_opened if pre_opened is not None else AsyncCall(self._open_update, name="open weight update")
+        )
         self._warm_declare_cache()
         self._stream_queue_buffers = self._stream_queue_depth(manifest)
         self._stream_queue = queue.Queue(maxsize=self._stream_queue_buffers + _STREAM_QUEUE_CONTROL_SLOTS)
         self._stream_stop_event = threading.Event()
+        prev_interval = sys.getswitchinterval()
+        if prev_interval > _STREAM_SWITCH_INTERVAL_S:
+            self._stream_prev_switch_interval = prev_interval
+            sys.setswitchinterval(_STREAM_SWITCH_INTERVAL_S)
         self._stream_worker = threading.Thread(
             target=self._run_stream_worker, name="vllm-weight-stream-broadcast", daemon=True
         )
@@ -528,13 +570,61 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         device = communicator.device
         if self._packed_streams is None and torch.device(device).type == "cuda":
             with torch.cuda.device(device):
-                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
+                # High-priority streams keep trainer->vLLM NCCL broadcasts ahead of local gather/pack copies.
+                self._packed_streams = [torch.cuda.Stream(priority=-1) for _ in range(PACKED_NUM_BUFFERS)]
 
     def _join_pending_open(self) -> None:
         if self._stream_pending_open is None:
             return
         pending, self._stream_pending_open = self._stream_pending_open, None
         pending.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+
+    @property
+    def has_pending_pre_open(self) -> bool:
+        """Whether an update :meth:`pre_open_update` started waits for a push to adopt it."""
+        return not self._stream_active and self._stream_pending_open is not None
+
+    def pre_open_update(self) -> bool:
+        """Start opening the engine's next update now, off the next push's critical path, for a caller that knows the
+        engine serves nothing until that push. The open is HTTP alone (the identity read, ``/pause`` and
+        ``/start_weight_update``): it reads no tensor and launches no CUDA work, so it cannot race the optimizer still
+        writing the weights the push will gather. :meth:`begin_streaming_update` adopts it; :meth:`cancel_pre_open` and
+        :meth:`abort_weight_update` close it and resume the engine. Returns whether an open started."""
+        if (
+            self._stream_active
+            or self._stream_pending_open is not None
+            or getattr(self, "_early_open", None) is not None
+            or self._update_open
+            or not self._last_push_streamed
+            or not self.supports_streaming_manifest()
+        ):
+            return False
+
+        def _timed_pre_open() -> None:
+            t0 = time.perf_counter()
+            self._open_update()
+            self._pre_open_ms = (time.perf_counter() - t0) * 1000.0
+
+        self._pre_open_ms = 0.0
+        self._stream_pending_open = AsyncCall(_timed_pre_open, name="pre-open weight update")
+        return True
+
+    def cancel_pre_open(self) -> None:
+        """Close a pre-opened update no push adopted and resume the engine; never raises."""
+        if self.has_pending_pre_open:
+            self.abort_weight_update()
+
+    def join_pre_open(self) -> None:
+        """Let a push that does not stream adopt a pending pre-open: wait for it, so the push's first chunk finds the
+        update open. A failed pre-open unwound itself, and the push opens its own."""
+        if not self.has_pending_pre_open:
+            return
+        pending, self._stream_pending_open = self._stream_pending_open, None
+        pending.join(GROUP_FORMATION_TIMEOUT_S)
+        if pending.is_alive():
+            raise TimeoutError(f"{pending.name} still blocked after {GROUP_FORMATION_TIMEOUT_S:.0f}s — server wedged?")
+        if pending.error is not None:
+            logger.warning(f"The pre-opened weight update failed ({pending.error}); the push opens its own.")
 
     def _drain_stream_queue(self) -> None:
         work_queue = self._stream_queue
@@ -596,6 +686,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                     declared, self._stream_declared = self._stream_declared, None
                     if declared is not None:
                         declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+                    clear_packed_ring(self._transport)
         except BaseException as exc:
             self._stream_worker_error = exc
             stop_event.set()
@@ -739,6 +830,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
 
     def finish_weight_update(self) -> None:
         if not self._stream_active:
+            self._last_push_streamed = False
             super().finish_weight_update()
             return
         try:
@@ -760,6 +852,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             drained = time.perf_counter()
             self.release_send_buffers()
             self.end_engine_update(flushed=True)
+            self._last_push_streamed = True
             closed = time.perf_counter()
         except BaseException:
             self._join_stream_worker(stop=True)
@@ -786,6 +879,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             log_stream_phases(started, produced, drained, closed, resumed, waits)
 
     def abort_weight_update(self) -> None:
+        self._drop_early_open(CLEANUP_TIMEOUT_S)
         if self._stream_active:
             self._join_stream_worker(stop=True)
             if self._stream_pending_open is not None:
@@ -828,7 +922,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         device = communicator.device
         if self._packed_streams is None and torch.device(device).type == "cuda":
             with torch.cuda.device(device):
-                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
+                self._packed_streams = [torch.cuda.Stream(priority=-1) for _ in range(PACKED_NUM_BUFFERS)]
         # A copy made on a pack stream would stay in that stream's pool, so the producer copies nothing.
         misplaced = [name for name, param in chunk if param.device != device]
         if misplaced:

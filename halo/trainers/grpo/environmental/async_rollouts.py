@@ -101,6 +101,9 @@ class AsyncRolloutMixin:
     _adapter_sync: AdapterSync | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
+    # Whether rollouts run through each push (read from the config by _init_async_state); until then a push assumes
+    # they do, so it opens no engine update early.
+    _prefetch_enabled: bool = True
 
     def _init_async_state(self):
         self._rollout_manager = None
@@ -362,7 +365,13 @@ class AsyncRolloutMixin:
         self._form_weight_sync_group()
         with profiling_context(self, "weight_sync"), self._phase_timers.span(Phase.SYNC, "host"):
             if self._adapter_sync is None:
-                sync_trainer_weights(self, self._weight_sync_client, precision=self._rollout_weight_precision)
+                # Without prefetch no rollout overlaps the push; with it, an early pause would stall generation.
+                sync_trainer_weights(
+                    self,
+                    self._weight_sync_client,
+                    precision=self._rollout_weight_precision,
+                    idle_engine=not self._prefetch_enabled,
+                )
             else:
                 self._adapter_sync.sync(self, self._weight_sync_client)
         if self._adapter_sync is None:

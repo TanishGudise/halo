@@ -129,6 +129,17 @@ each push at half of one server's rate. `rollout_sync_topology: single_group` se
 **The quiesce spans the streaming.** It opens with the first full chunk and closes when the last
 lands, so a server stops serving for as long as the gather runs (minutes at 397B). Every push pauses all servers
 together ([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
+A vLLM client with no rollouts running through the push (the online trainer's) is paused and its update opened
+earlier, while the trainer still snapshots and votes on which weights changed (`HALO_WEIGHT_SYNC_EARLY_OPEN`, on); a
+push that then finds nothing changed closes the update empty, which leaves the engine its weights, and resumes it.
+Online GRPO goes one step further: after a training round's `_generate_and_score_completions`, the forwarding rank
+pre-opens the next update (`VLLMWeightSyncClient.pre_open_update`) beside the round's loss, backward and optimizer
+step while the engine is idle. The open is HTTP alone (identity read, `/pause`, `/start_weight_update`) and reads no
+weight, so the pushed bytes are unchanged; the next streaming push adopts it without launching a duplicate early open,
+a buffered push joins it before its first chunk, and an all-clean push, generation (`TrlVLLMClient.generate`), abort
+or close closes it and resumes the engine. Only a client whose last push streamed pre-opens, and none ahead of the
+last step. The environmental trainer marks its pushes without prefetch as idle too, but its server pool does not open
+early yet.
 
 - **vLLM** is paused with `/pause?mode=keep`: in-flight generations (the prefetched rounds) freeze and
   resume under the new weights, the staleness the sampling-logprob IS ratio corrects. vLLM's

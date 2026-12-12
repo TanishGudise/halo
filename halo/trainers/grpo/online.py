@@ -220,7 +220,8 @@ class DistributedOnlineGRPOTrainer(
         client = self.vllm_generation.vllm_client if self.accelerator.is_main_process else None
         with self.unbinned_scoring():
             with self._phase_timers.span(Phase.SYNC, "host"):
-                sync_trainer_weights(self, client, precision=self._rollout_weight_precision)
+                # TRL generates between optimizer steps, so the engine is idle through the push.
+                sync_trainer_weights(self, client, precision=self._rollout_weight_precision, idle_engine=True)
             verify_first_push_parity(self, client)
 
     def _generate_single_turn(self, *args, **kwargs):
@@ -271,7 +272,22 @@ class DistributedOnlineGRPOTrainer(
         if self._packs_microbatches and self.model.training:
             result = self._lay_out_packed_round(result, self._take_round_plan(result))
 
-        return self._with_row_spans(self._broadcast_tensors_from_tp_leader(result))
+        result = self._with_row_spans(self._broadcast_tensors_from_tp_leader(result))
+        self._pre_open_next_push()
+        return result
+
+    def _pre_open_next_push(self) -> None:
+        """Open the engine's next update now, so its identity read, pause, and session open run beside this round's
+        loss, backward, and optimizer step instead of inside the next push, which every rank's step waits for. Training
+        rounds only: the engine serves nothing until the next push, and the client closes an unadopted pre-open before
+        any generation reaches the engine. None ahead of the last step, which no push follows."""
+        if not (self.model.training and self.accelerator.is_main_process):
+            return
+        if self.state.global_step + 1 >= self.state.max_steps:
+            return
+        pre_open = getattr(getattr(self.vllm_generation, "vllm_client", None), "pre_open_update", None)
+        if callable(pre_open):
+            pre_open()
 
     def _build_privileged_rows(
         self, result: dict[str, torch.Tensor | Any], inputs: list[dict[str, torch.Tensor | Any]]

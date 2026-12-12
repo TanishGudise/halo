@@ -169,6 +169,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
     SESSION_CLOSE_ENDPOINT: str
     # The open takes the weights away until a close restores them, so a session no close can end leaves no model.
     SESSION_OPEN_UNLOADS_MODEL: bool = False
+    # Whether a push may open the update ahead of its first chunk (:meth:`start_early_open`).
+    EARLY_OPENS: bool = False
     SESSION_REQUEST: Mapping[str, object] = {}
     # The toolkit image every family is served from, ``None`` where the engine's identity names no build, and
     # ``model_type`` → the image of each family that is served from another engine build.
@@ -259,6 +261,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self._single_shot_session.mount("https://", single_shot_adapter)
         # The engine's launch id, read ahead of the update that checks it (prefetch_engine_identity).
         self._prefetched_identity: AsyncCall | None = None
+        # The update's open, started ahead of the push's first chunk (start_early_open).
+        self._early_open: AsyncCall | None = None
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -669,6 +673,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Release what a failed formation left, ``formed`` being its local half if it started. A transport already
         formed lives only on the call handle; unreleased, later reconnects are refused."""
         self.clear_prefetched_identity()
+        self._drop_early_open(SERVER_ERROR_GRACE_S)
         if formed is not None:
             if formed.is_alive():
                 wait_announced(formed, self.base_url, "its local formation step to end", SERVER_ERROR_GRACE_S)
@@ -696,6 +701,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def abort_weight_update(self):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
+        self._drop_early_open(CLEANUP_TIMEOUT_S)
         self.drain_param_buffer()
         self.release_chunk_staging()
         if not self._update_open:
@@ -730,6 +736,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         with the old peer, which is gone. The new server holds no pause, update or group of this client's. Open updates
         are not closed, so the client must be discarded afterwards."""
         self.clear_prefetched_identity()
+        self._drop_early_open(SERVER_ERROR_GRACE_S)
         self._paused = False
         if self._transport is not None:
             self._release_transport(at_exit=False, peer_gone=True)
@@ -814,6 +821,50 @@ class WeightSyncClientBase(UpdateStream, ABC):
         pending, self._prefetched_identity = getattr(self, "_prefetched_identity", None), None
         if pending is not None:
             pending.join(SERVER_ERROR_GRACE_S)
+
+    def start_early_open(self) -> bool:
+        """Start pausing the engine and opening its update on a background thread, so the open overlaps the push's
+        planning; returns whether it started. The push's first chunk, its finish and its abort each wait for it, so an
+        open the push ends up sending nothing into is still closed and resumed."""
+        if not self.EARLY_OPENS or self._update_open or getattr(self, "_early_open", None) is not None:
+            return False
+        if self._unusable_reason is not None or self._transport is None:
+            return False
+        self._early_open = AsyncCall(self._open_update_now, name=f"{self.BACKEND_NAME} early update open")
+        return True
+
+    def _open_update_now(self) -> None:
+        super()._open_update()
+
+    def _open_update(self) -> None:
+        self._settle_early_open()
+        super()._open_update()
+
+    def _settle_early_open(self) -> None:
+        """Wait for an early open, re-raising its failure, which leaves nothing paused (:meth:`open_engine_update`).
+        Cleared only once it ended, so a second waiter never opens beside it."""
+        early = getattr(self, "_early_open", None)
+        if early is None:
+            return
+        try:
+            early.wait(timeout=GROUP_FORMATION_TIMEOUT_S)
+        finally:
+            if early.is_done() and self._early_open is early:
+                self._early_open = None
+
+    def _drop_early_open(self, grace: float) -> None:
+        """Let an early open end before an abort or a teardown reads the update's state; never raises."""
+        early = getattr(self, "_early_open", None)
+        if early is None:
+            return
+        early.join(grace)
+        if early.is_done() and self._early_open is early:
+            self._early_open = None
+
+    def finish_weight_update(self) -> None:
+        # An early open the push sent nothing into holds the engine paused; the close it is settled into ends that.
+        self._settle_early_open()
+        super().finish_weight_update()
 
     def verify_engine_identity(self) -> None:
         """Raise :class:`GroupMembershipLost` when the engine is not the launch this client's group formed with; an

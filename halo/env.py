@@ -129,6 +129,12 @@ def weight_sync_direct_gather() -> bool:
     return env_flag("HALO_WEIGHT_SYNC_DIRECT_GATHER", True)
 
 
+def weight_sync_early_open() -> bool:
+    """Whether a synchronous RL weight push starts pausing the engine and opening its update while the trainer still
+    snapshots and votes on which weights changed, instead of after the vote."""
+    return env_flag("HALO_WEIGHT_SYNC_EARLY_OPEN", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

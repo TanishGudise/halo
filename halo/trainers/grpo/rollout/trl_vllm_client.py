@@ -61,6 +61,10 @@ class TrlVLLMClient(VLLMWeightSyncClient):
         """Over ``/v1/completions``, with the sampled token's logprob only."""
         if features is not None and any(feature is not None for feature in features):
             raise NotImplementedError(_TEXT_ONLY)
+        if self.has_pending_pre_open:
+            # The trainer pre-opens only ahead of a push; a generation reaching the engine first must not meet its pause.
+            logger.warning("A generation reached a pre-opened weight update no push adopted: closing it first.")
+            self.cancel_pre_open()
         prompt_list = list(prompts)
         if not prompt_list:
             return {"prompt_ids": [], "completion_ids": [], "logprobs": [], "logprob_token_ids": []}

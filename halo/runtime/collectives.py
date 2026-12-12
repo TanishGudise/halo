@@ -35,10 +35,95 @@ def _side_stream(device_index: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device_index)
 
 
+@functools.cache
+def _meta_stream(device_index: int) -> torch.cuda.Stream:
+    """Dedicated stream per device for tiny CPU-built control/verdict collectives that have no dependency on default
+    compute-stream kernels (e.g. trailing ``adamw_torch_fused``)."""
+    return torch.cuda.Stream(device=device_index)
+
+
 def collective_side_stream() -> torch.cuda.Stream | None:
     """The stream a collective runs on beside the caller's, so later work on the caller's stream does not wait for
     it; None without CUDA."""
     return _side_stream(torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+
+def collective_meta_stream() -> torch.cuda.Stream | None:
+    """A dedicated non-default stream for tiny control collectives (dirty-skip votes, cross-rank verdicts) whose
+    inputs are CPU metadata rather than compute-stream tensors; None without CUDA."""
+    return _meta_stream(torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+
+_meta_uint8_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _meta_uint8_staging(device: torch.device, size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reusable ``(pinned_host, cuda_dev)`` uint8 staging pair for ``meta_stream`` control collectives.
+
+    Using pinned host memory + ``copy_(..., non_blocking=True)`` + ``meta_stream.synchronize()`` avoids PyTorch's
+    pageable ``Tensor.tolist()`` D2H copy, which in CUDA implicitly synchronizes legacy default stream 0 (and would
+    stall behind trailing optimizer kernels even inside ``with torch.cuda.stream(meta_stream):``).
+    """
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _meta_uint8_buffers.get(dev_idx)
+    if cached is not None and cached[0].numel() >= size:
+        return cached[0][:size], cached[1][:size]
+    cap = max(size, 4096)
+    host = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+    with torch.cuda.stream(_meta_stream(dev_idx)):
+        dev = torch.empty(cap, dtype=torch.uint8, device=device)
+    _meta_uint8_buffers[dev_idx] = (host, dev)
+    return host[:size], dev[:size]
+
+
+def meta_stream_all_reduce_uint8(
+    values: list[int],
+    op: dist.ReduceOp = dist.ReduceOp.MAX,
+    group: dist.ProcessGroup | None = None,
+) -> list[int]:
+    """COLLECTIVE: all-reduce a small list of uint8 control flags off the default compute stream with pinned D2H."""
+    if not values:
+        return []
+    device = collective_device(group)
+    if device.type == "cuda":
+        stream = collective_meta_stream()
+        assert stream is not None
+        host, dev = _meta_uint8_staging(device, len(values))
+        host.copy_(torch.frombuffer(bytearray(values), dtype=torch.uint8))
+        with torch.cuda.stream(stream):
+            dev.copy_(host, non_blocking=True)
+            dist.all_reduce(dev, op=op, group=group)
+            host.copy_(dev, non_blocking=True)
+        stream.synchronize()
+        return host.tolist()
+    tensor = torch.tensor(values, dtype=torch.uint8, device=device)
+    dist.all_reduce(tensor, op=op, group=group)
+    return tensor.tolist()
+
+
+def meta_stream_broadcast_uint8(
+    values: list[int],
+    src: int,
+    group: dist.ProcessGroup | None = None,
+) -> list[int]:
+    """COLLECTIVE: broadcast a small list of uint8 control flags off the default compute stream with pinned D2H."""
+    if not values:
+        return []
+    device = collective_device(group)
+    if device.type == "cuda":
+        stream = collective_meta_stream()
+        assert stream is not None
+        host, dev = _meta_uint8_staging(device, len(values))
+        host.copy_(torch.frombuffer(bytearray(values), dtype=torch.uint8))
+        with torch.cuda.stream(stream):
+            dev.copy_(host, non_blocking=True)
+            dist.broadcast(dev, src=src, group=group)
+            host.copy_(dev, non_blocking=True)
+        stream.synchronize()
+        return host.tolist()
+    tensor = torch.tensor(values, dtype=torch.uint8, device=device)
+    dist.broadcast(tensor, src=src, group=group)
+    return tensor.tolist()
 
 
 def barrier(group: dist.ProcessGroup | None = None):

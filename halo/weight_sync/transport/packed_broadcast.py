@@ -2,12 +2,14 @@
 format is vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching
 allocator reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
+import weakref
+from collections import deque
 from collections.abc import Callable, Sequence
 
 import torch
 
 from halo.env import env_positive_int
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_stream_sync
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
 # Wire parameters, read once at import. vLLM's engine takes both from the trainer at /init_weight_transfer_engine, so
@@ -16,6 +18,9 @@ PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_PACKED_MB", 1024) << 20
 PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", 2)
 # Cap on one streamed /update_weights declaration; the engine packs each declaration on its own.
 STREAM_SLICE_BYTES = 64 * PACKED_BUFFER_BYTES
+
+# Per-communicator ring of in-flight broadcast completion events (weakref-evicted on communicator GC).
+_packed_ring_events: dict[int, tuple[weakref.ref, deque[torch.cuda.Event]]] = {}
 
 
 def packed_group_ends(
@@ -114,6 +119,36 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
     return [materialize_packed_group(group) for group in groups if group]
 
 
+def _evict_ring(group_id: int, expected_ref: weakref.ref) -> None:
+    entry = _packed_ring_events.get(group_id)
+    if entry is not None and entry[0] is expected_ref:
+        _packed_ring_events.pop(group_id, None)
+
+
+def _ring_for_group(group: object) -> deque[torch.cuda.Event]:
+    group_id = id(group)
+    entry = _packed_ring_events.get(group_id)
+    if entry is not None and entry[0]() is group:
+        return entry[1]
+    ring: deque[torch.cuda.Event] = deque()
+    try:
+        ref = weakref.ref(group)
+    except TypeError:
+        return ring
+    _packed_ring_events[group_id] = (ref, ring)
+    weakref.finalize(group, _evict_ring, group_id, ref)
+    return ring
+
+
+def clear_packed_ring(group: object | None) -> None:
+    """Drop tracked in-flight ring events for ``group`` after a slice completes or transport closes."""
+    if group is None:
+        return
+    entry = _packed_ring_events.get(id(group))
+    if entry is not None and entry[0]() is group:
+        entry[1].clear()
+
+
 def broadcast_packed_buffer(
     buffer: torch.Tensor,
     index: int,
@@ -123,19 +158,40 @@ def broadcast_packed_buffer(
     ready: torch.cuda.Event | None,
     cancel: Callable[[], bool] | None = None,
 ) -> None:
-    """Broadcast one packed byte buffer on ``streams[index % PACKED_NUM_BUFFERS]`` once ``ready`` has passed."""
+    """Broadcast one packed byte buffer on ``streams[index % PACKED_NUM_BUFFERS]`` once ``ready`` has passed, using
+    non-blocking CUDA event ring backpressure (depth ``len(streams)``) so the host never stalls on steady-state ring
+    slots while matching the engine's receive ring and detecting a dead peer within :data:`CHUNK_SYNC_TIMEOUT_S`."""
     if len(streams) != PACKED_NUM_BUFFERS:
         raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
+    if cancel is not None and cancel():
+        group.abort()
+        raise RuntimeError("NCCL weight-sync packed weight broadcast aborted because the server rejected the update")
+    ring = _ring_for_group(group)
+    if index == 0:
+        ring.clear()
+    # Match the engine's active receive ring depth so GPU 0 stays free of extra in-flight buffer contention.
+    max_inflight = len(streams)
+    while len(ring) >= max_inflight:
+        oldest = ring.popleft()
+        if not oldest.query():
+            bounded_event_sync(
+                oldest,
+                timeout_s=CHUNK_SYNC_TIMEOUT_S,
+                what="packed weight broadcast",
+                abort=group.abort,
+                cancel=cancel,
+            )
     stream = streams[index % PACKED_NUM_BUFFERS]
-    # A server death or mid-stream rejection raises here instead of hanging the broadcast.
-    bounded_stream_sync(
-        stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort, cancel=cancel
-    )
+    track_events = buffer.is_cuda or getattr(group, "device", torch.device("cpu")).type == "cuda"
     with torch.cuda.stream(stream):
         if ready is not None:
             stream.wait_event(ready)
         hold_for_stream(buffer, stream)
         group.broadcast(buffer)
+        if track_events:
+            done = torch.cuda.Event()
+            done.record(stream)
+            ring.append(done)
 
 
 def broadcast_packed(
@@ -150,4 +206,10 @@ def broadcast_packed(
     if len(streams) != PACKED_NUM_BUFFERS:
         raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
     for index, buffer in enumerate(buffers):
-        broadcast_packed_buffer(buffer, index, group=group, streams=streams, ready=ready)
+        stream = streams[index % PACKED_NUM_BUFFERS]
+        bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
+        with torch.cuda.stream(stream):
+            if ready is not None:
+                stream.wait_event(ready)
+            hold_for_stream(buffer, stream)
+            group.broadcast(buffer)

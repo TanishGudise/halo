@@ -3,10 +3,13 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
+import weakref
 from collections import deque
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
 
@@ -19,9 +22,9 @@ from halo.checkpoint.hub_layout import export_conversions, reversed_export_trans
 from halo.diagnostics.profiling import log_cuda_memory
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import fsdp2_modules, reshard_fsdp2_modules
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, weight_sync_early_open, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -40,13 +43,19 @@ from halo.models.moe.balancing import (
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
-from halo.runtime.collectives import collective_device, collective_side_stream
-from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
+from halo.runtime.collectives import (
+    collective_device,
+    collective_meta_stream,
+    collective_side_stream,
+    meta_stream_all_reduce_uint8,
+)
+from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit, mark_exit_barrier_joined
 from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.rollout.weight_dirty_tracker import (
     IncrementalSyncPlan,
     clear_confirmed_sync_state,
+    has_confirmed_sync_state,
     plan_incremental_sync,
     record_confirmed_sync_state,
     session_rotated_during_sync,
@@ -65,6 +74,8 @@ logger = logging.getLogger(__name__)
 
 # The rank the push sends from: accelerate's main process, which `sync_weights_to_client` takes as the forwarding rank.
 FORWARDING_RANK = 0
+# Whether a push into an idle engine opens its update while the dirty-skip snapshot and vote still run.
+EARLY_OPEN = weight_sync_early_open()
 
 
 class WeightSyncSender(Protocol):
@@ -431,6 +442,11 @@ class _HubForwarder:
         peft_prefix: str | None,
         guard: DeferredRankFailure,
         fp8_plan: Fp8RolloutPlan | None = None,
+        *,
+        base_model: torch.nn.Module | None = None,
+        conversions=None,
+        renamings=None,
+        converters=None,
     ):
         self._client = client
         self._guard = guard
@@ -439,15 +455,28 @@ class _HubForwarder:
         self._peft_prefix = peft_prefix
         self._held: dict[str, torch.Tensor] = {}
         self._held_bytes = 0
-        self._model = base_transformers_model(model)
-        self._conversions = export_conversions(self._model)
-        self._renamings, self._converters = reversed_export_transforms(self._conversions)
-        self._supports_owned = "owned" in inspect.signature(client.update_named_param).parameters
+        self._model = base_transformers_model(model) if base_model is None else base_model
+        if conversions is None:
+            self._conversions = export_conversions(self._model)
+            self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        else:
+            self._conversions = conversions
+            self._renamings, self._converters = renamings, converters
+        client_cls = type(client)
+        supports_owned = _client_supports_owned_cache.get(client_cls)
+        if supports_owned is None:
+            supports_owned = "owned" in inspect.signature(client.update_named_param).parameters
+            _client_supports_owned_cache[client_cls] = supports_owned
+        self._supports_owned = supports_owned
         self._streaming = False
 
     @property
     def has_conversions(self) -> bool:
         return bool(self._conversions)
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._streaming
 
     def enable_streaming(self) -> None:
         self._streaming = True
@@ -519,6 +548,7 @@ def _send_ep_expert_weights(
     guard: DeferredRankFailure,
     *,
     forwarding_rank: int = FORWARDING_RANK,
+    compute_ready: torch.cuda.Event | None = None,
 ) -> None:
     """COLLECTIVE. Each layer is delivered to ``forwarding_rank`` alone, and layer k+1's gather is issued before layer k
     is forwarded (``HALO_WEIGHT_SYNC_GATHER_AHEAD`` layers ahead, 0 for strictly in turn), in one order on every rank.
@@ -545,6 +575,7 @@ def _send_ep_expert_weights(
                 retain=retain,
                 dst=forwarding_rank,
                 stream=stream,
+                compute_ready=compute_ready,
             )
             fast = True
         else:
@@ -634,6 +665,7 @@ def _send_dense_weights(
     forwarding_rank: int = FORWARDING_RANK,
     guard: DeferredRankFailure | None = None,
     packed_cuts: bool = False,
+    compute_ready: torch.cuda.Event | None = None,
 ) -> None:
     """COLLECTIVE. Coalesced ``Shard(0)`` gathers over FSDP2 DP, falling back to ``full_tensor()``, plus hand-sliced
     TP shards through their own drain; refuses a PEFT fold target the push did not send. ``packed_cuts`` (rank-uniform)
@@ -652,6 +684,7 @@ def _send_dense_weights(
         stream=stream,
         guard=guard,
         group_ends=group_ends,
+        compute_ready=compute_ready,
     ):
         if forwarder is not None and data is not None:
             forwarder.send(name, data, owned=is_owned)
@@ -673,6 +706,48 @@ def packed_dense_cuts(items: list[tuple[str, torch.nn.Parameter]], folds: LoraFo
     return packed_group_ends([param.numel() * param.element_size() for _, param in items])
 
 
+@dataclass(frozen=True)
+class _StaticModelSyncTopology:
+    """Per-model static weight-sync topology cached across steady-state incremental pushes (non-PEFT, no LoRA folds)
+    to avoid walking thousands of submodules 6+ times per step under the Python GIL."""
+
+    top_children_len: int
+    base_model: torch.nn.Module
+    model_config: object
+    fsdp2_mods: tuple[torch.nn.Module, ...]
+    ep_layers: dict[str, EPMoELayerBase]
+    dense_items: list[tuple[str, torch.nn.Parameter]]
+    has_hand_sliced: bool
+    conversions: object
+    renamings: object
+    converters: object
+
+
+_client_supports_owned_cache: dict[type, bool] = {}
+_model_sync_topology_cache: weakref.WeakKeyDictionary[torch.nn.Module, _StaticModelSyncTopology] = (
+    weakref.WeakKeyDictionary()
+)
+_streaming_manifest_cache: weakref.WeakKeyDictionary[
+    torch.nn.Module, tuple[tuple[object, ...], list[tuple[str, torch.dtype, tuple[int, ...]]]]
+] = weakref.WeakKeyDictionary()
+
+
+def _invalidate_model_sync_caches(model: torch.nn.Module) -> None:
+    _model_sync_topology_cache.pop(model, None)
+    _streaming_manifest_cache.pop(model, None)
+
+
+def _get_or_build_sync_topology(
+    model: torch.nn.Module, *, peft: bool, fold_adapters: bool, incremental: bool
+) -> tuple[_StaticModelSyncTopology | None, LoraFolds]:
+    """Return cached static topology on confirmed steady-state non-PEFT incremental pushes; otherwise compute fresh."""
+    if incremental and not peft and has_confirmed_sync_state(model):
+        cached = _model_sync_topology_cache.get(model)
+        if cached is not None and cached.top_children_len == len(model._modules):
+            return cached, {}
+    return None, {}
+
+
 def _try_begin_streaming_update(
     sender: WeightSyncSender,
     forwarder: _HubForwarder,
@@ -684,25 +759,46 @@ def _try_begin_streaming_update(
     *,
     all_ep_layers: dict[str, EPMoELayerBase] | None = None,
     buffer_entries: list[tuple[str, EPMoELayerBase, str]] | None = None,
+    has_hand_sliced: bool | None = None,
 ) -> None:
     """Enable overlapped multi-buffer vLLM streaming when the sender supports it and the manifest is static."""
-    if forwarder.has_conversions or hand_sliced_suffixes(model):
+    if forwarder.has_conversions or (hand_sliced_suffixes(model) if has_hand_sliced is None else has_hand_sliced):
         return
     checker = getattr(sender, "supports_streaming_manifest", None)
     if not (callable(checker) and checker()):
         return
-    manifest = plan_streaming_manifest(
-        ep_layers,
-        dense_items,
-        model_config,
-        peft_prefix=peft_prefix,
-        sync_device=getattr(sender, "sync_device", None),
-        all_ep_layers=all_ep_layers,
-        buffer_entries=buffer_entries,
+    sync_device = getattr(sender, "sync_device", None)
+    manifest_key: tuple[object, ...] = (
+        tuple((name, id(param), tuple(param.shape), param.dtype) for name, param in dense_items),
+        tuple(ep_layers.keys()),
+        tuple((layer_name, attr) for layer_name, _, attr in (buffer_entries or ())),
+        peft_prefix,
+        sync_device,
     )
+    cached_manifest = _streaming_manifest_cache.get(model)
+    if cached_manifest is not None and cached_manifest[0] == manifest_key:
+        manifest = cached_manifest[1]
+    else:
+        manifest = plan_streaming_manifest(
+            ep_layers,
+            dense_items,
+            model_config,
+            peft_prefix=peft_prefix,
+            sync_device=sync_device,
+            all_ep_layers=all_ep_layers,
+            buffer_entries=buffer_entries,
+        )
+        _streaming_manifest_cache[model] = (manifest_key, manifest)
     if manifest:
         sender.begin_streaming_update(manifest)
         forwarder.enable_streaming()
+
+
+def _meta_stream_context(device: torch.device | None = None):
+    """Run tiny CPU-built control verdicts on ``collective_meta_stream`` so they never wait behind trailing GPU work."""
+    resolved = collective_device() if device is None else device
+    stream = collective_meta_stream() if resolved.type == "cuda" else None
+    return torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
 
 
 def gather_and_send_weights(
@@ -718,22 +814,92 @@ def gather_and_send_weights(
     update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
     ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. When ``incremental=True``
     and the same live engine session already received a confirmed push, skips parameters guaranteed unchanged."""
-    # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
-    reshard_fsdp2_modules(model)
-    guard = DeferredRankFailure("weight-sync push to the rollout engine")
     peft = is_peft_model(model)
     peft_prefix = model.prefix if peft else None
-    # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
-    ep_layers = dict(named_ep_layers(model))
-    model_config = getattr(base_transformers_model(model), "config", None)
-    fp8_plan = Fp8RolloutPlan.for_config(model_config) if precision == "fp8_block" else None
-    forwarder = (
-        guard.run(partial(_HubForwarder, sender, model, ep_layers, peft_prefix, guard, fp8_plan)) if sender else None
-    )
-    dense_items = list(_dense_params(model, ep_layers))
-    # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
-    folds = lora_fold_targets(model) if fold_adapters else {}
-    all_dense_ids = {id(param) for _, param in dense_items if id(param) in folds}
+    topo, folds = _get_or_build_sync_topology(model, peft=peft, fold_adapters=fold_adapters, incremental=incremental)
+    # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
+    if topo is not None:
+        for mod in topo.fsdp2_mods:
+            mod.reshard()
+    else:
+        reshard_fsdp2_modules(model)
+    # Record one explicit event on the compute stream right after the trailing optimizer step so the side-stream
+    # gather cannot read any parameter byte before AdamW finishes, while allowing the CPU dirty-vote to run off-stream.
+    compute_ready: torch.cuda.Event | None = None
+    if torch.cuda.is_available():
+        compute_ready = torch.cuda.Event()
+        compute_ready.record(torch.cuda.current_stream())
+    guard = DeferredRankFailure("weight-sync push to the rollout engine")
+    if topo is not None:
+        ep_layers = topo.ep_layers
+        model_config = topo.model_config
+        dense_items = topo.dense_items
+        has_hand_sliced = topo.has_hand_sliced
+        fp8_plan = Fp8RolloutPlan.for_config(model_config) if precision == "fp8_block" else None
+        forwarder = (
+            guard.run(
+                partial(
+                    _HubForwarder,
+                    sender,
+                    model,
+                    ep_layers,
+                    peft_prefix,
+                    guard,
+                    fp8_plan,
+                    base_model=topo.base_model,
+                    conversions=topo.conversions,
+                    renamings=topo.renamings,
+                    converters=topo.converters,
+                )
+            )
+            if sender
+            else None
+        )
+    else:
+        # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
+        ep_layers = dict(named_ep_layers(model))
+        base_model = base_transformers_model(model)
+        model_config = getattr(base_model, "config", None)
+        fp8_plan = Fp8RolloutPlan.for_config(model_config) if precision == "fp8_block" else None
+        conversions = export_conversions(base_model)
+        renamings, converters = reversed_export_transforms(conversions)
+        forwarder = (
+            guard.run(
+                partial(
+                    _HubForwarder,
+                    sender,
+                    model,
+                    ep_layers,
+                    peft_prefix,
+                    guard,
+                    fp8_plan,
+                    base_model=base_model,
+                    conversions=conversions,
+                    renamings=renamings,
+                    converters=converters,
+                )
+            )
+            if sender
+            else None
+        )
+        dense_items = list(_dense_params(model, ep_layers))
+        # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
+        folds = lora_fold_targets(model) if fold_adapters else {}
+        has_hand_sliced = bool(hand_sliced_suffixes(model))
+        if incremental and not peft and not folds:
+            _model_sync_topology_cache[model] = _StaticModelSyncTopology(
+                top_children_len=len(model._modules),
+                base_model=base_model,
+                model_config=model_config,
+                fsdp2_mods=tuple(fsdp2_modules(model)),
+                ep_layers=ep_layers,
+                dense_items=dense_items,
+                has_hand_sliced=has_hand_sliced,
+                conversions=conversions,
+                renamings=renamings,
+                converters=converters,
+            )
+    all_dense_ids = {id(param) for _, param in dense_items if id(param) in folds} if folds else set()
 
     plan: IncrementalSyncPlan | None = None
     active_ep = ep_layers
@@ -743,7 +909,7 @@ def gather_and_send_weights(
         can_incremental_on_sender = (
             fold_adapters
             and fp8_plan is None
-            and not hand_sliced_suffixes(model)
+            and not has_hand_sliced
             and forwarder is not None
             and not forwarder.has_conversions
         )
@@ -755,7 +921,7 @@ def gather_and_send_weights(
             folds,
             model_config=model_config,
             peft_prefix=peft_prefix,
-            incremental=fold_adapters and fp8_plan is None and not hand_sliced_suffixes(model),
+            incremental=fold_adapters and fp8_plan is None and not has_hand_sliced,
             can_incremental_on_sender=can_incremental_on_sender,
             forwarding_rank=FORWARDING_RANK,
         )
@@ -769,7 +935,8 @@ def gather_and_send_weights(
             )
         if plan.incremental and not active_dense and not active_ep and not active_buffers:
             _reject_unpushed_folds(model, folds, all_dense_ids)
-            guard.reject()
+            with _meta_stream_context():
+                guard.reject()
             return plan
 
     if forwarder is not None and sender is not None and fp8_plan is None:
@@ -785,9 +952,15 @@ def gather_and_send_weights(
                 peft_prefix,
                 all_ep_layers=ep_layers,
                 buffer_entries=active_buffers,
+                has_hand_sliced=has_hand_sliced,
             )
         )
-    _send_ep_expert_weights(active_ep, forwarder, guard)
+    if sender is not None and (forwarder is None or not forwarder.is_streaming):
+        # A buffered push opens on its first chunk, which must find a pre-opened update open, not mid-flight.
+        join_pre_open = getattr(sender, "join_pre_open", None)
+        if callable(join_pre_open):
+            guard.run(join_pre_open)
+    _send_ep_expert_weights(active_ep, forwarder, guard, compute_ready=compute_ready)
     _send_engine_loaded_buffers(active_ep, forwarder, model_config, buffer_entries=active_buffers)
     _send_dense_weights(
         model,
@@ -799,9 +972,11 @@ def gather_and_send_weights(
         guard=guard,
         # The dense parameters open the streamed manifest only with no expert or engine-loaded tensor ahead of them;
         # both are rank-agreed, so every rank cuts the same.
-        packed_cuts=fp8_plan is None and not active_ep and not active_buffers and not hand_sliced_suffixes(model),
+        packed_cuts=fp8_plan is None and not active_ep and not active_buffers and not has_hand_sliced,
+        compute_ready=compute_ready,
     )
-    guard.reject()
+    with _meta_stream_context():
+        guard.reject()
     return plan
 
 
@@ -820,6 +995,13 @@ def _reject_missing_client() -> None:
         "send nothing, leaving the engine serving the old weights. The client must be formed before a push "
         "(the environmental trainer's _form_weight_sync_group; online GRPO's TRL vllm_client)."
     )
+
+
+def _start_early_open(sender: object) -> bool:
+    """Start the client's update open ahead of the push (``start_early_open``), which group senders and other backends
+    may lack; returns whether it started."""
+    hook = getattr(sender, "start_early_open", None)
+    return bool(hook()) if callable(hook) else False
 
 
 def _sender_needs_co_load_scope(sender: WeightSyncSender) -> bool:
@@ -849,29 +1031,41 @@ def sync_weights_to_client(
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
     incremental: bool = False,
+    early_open: bool = False,
     _allow_rotated_retry: bool = True,
+    _joined_by_caller: bool = False,
 ) -> None:
     """COLLECTIVE. Only the forwarding rank (global main, TP rank 0) sends; its missing ``client`` is refused on every
-    rank at the close's verdict."""
+    rank at the close's verdict. ``early_open`` pauses the engine and opens its update while the push still plans, for
+    an engine with no rollouts to pause; an update the push then sends nothing into is closed and resumed."""
     forwarding = is_main and is_tp_main
     sender = client if forwarding else None
     flush = DeferredRankFailure("weight-sync flush to the rollout engine")
     if forwarding and client is None:
         flush.run(_reject_missing_client)
+    opened_early = False
     if sender is not None:
-        # The engine identity read overlaps the dirty-skip snapshot and vote; the update's open consumes it.
-        _identity_read(sender, "prefetch_engine_identity")
+        has_pre_open = bool(getattr(sender, "has_pending_pre_open", False))
+        if not has_pre_open:
+            # When opening early on an idle engine, run identity verification + pause + session open on ONE background
+            # thread instead of spawning a second prefetch thread that hops the GIL before the open starts.
+            opened_early = early_open and _start_early_open(sender)
+            if not opened_early:
+                # Otherwise overlap just the engine identity read with the dirty-skip snapshot and vote.
+                _identity_read(sender, "prefetch_engine_identity")
         if _sender_needs_co_load_scope(sender):
             sender.scope_co_load_groups(name for name, _ in model.named_modules())
     if not fold_adapters or precision != "bf16":
         # Non-folded base pushes or quantized pushes replace engine state outside the bf16 folded incremental baseline.
         clear_confirmed_sync_state(model)
+        _invalidate_model_sync_caches(model)
     try:
         plan = gather_and_send_weights(
             model, sender, fold_adapters=fold_adapters, precision=precision, incremental=incremental
         )
     except BaseException:
         clear_confirmed_sync_state(model)
+        _invalidate_model_sync_caches(model)
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
             _identity_read(sender, "clear_prefetched_identity")
@@ -879,8 +1073,14 @@ def sync_weights_to_client(
         raise
     # After every gather, so no peer waits in a collective, but a peer must not roll out against a paused engine.
     sent_any = plan is None or not plan.incremental or bool(plan.dirty_dense or plan.dirty_ep or plan.dirty_buffers)
-    if sender is not None and sent_any:
+    if sender is not None and (sent_any or opened_early):
+        # An all-clean push into an early-opened update closes it empty: the engine keeps its weights and resumes.
         flush.run(partial(_finish_and_close, sender))
+    elif sender is not None and getattr(sender, "has_pending_pre_open", False):
+        # An all-clean push adopted no pre-opened update: close it so the engine serves again.
+        cancel_pre_open = getattr(sender, "cancel_pre_open", None)
+        if callable(cancel_pre_open):
+            flush.run(cancel_pre_open)
     if sender is not None:
         # A read this sync left unconsumed is stale for the next one.
         _identity_read(sender, "clear_prefetched_identity")
@@ -890,23 +1090,32 @@ def sync_weights_to_client(
     rotated = False
     try:
         if check_rotated and dist.is_initialized() and dist.get_world_size() > 1:
-            # Collapse flush error check + session rotation check into one collective instead of two.
+            # Collapse flush error check + session rotation check into one off-stream pinned collective.
             local_failed = 1 if flush.reason is not None else 0
             local_rotated = (
                 1 if (sender is not None and getattr(sender, "sync_session_id", None) != plan.start_session_id) else 0
             )
-            verdict = torch.tensor([local_failed, local_rotated], dtype=torch.uint8, device=collective_device())
-            dist.all_reduce(verdict, op=dist.ReduceOp.MAX)
-            any_failed, any_rotated = verdict.tolist()
+            any_failed, any_rotated = meta_stream_all_reduce_uint8([local_failed, local_rotated], op=dist.ReduceOp.MAX)
             if any_failed:
-                flush.reject()
+                with _meta_stream_context():
+                    flush.reject()
             rotated = bool(any_rotated)
+            if not rotated:
+                mark_exit_barrier_joined()
+        elif _joined_by_caller and not check_rotated:
+            # Caller wraps this push in ``barrier_on_exit``, which joins any local flush failure in one collective.
+            if flush.reason is not None:
+                raise flush.exc_type(flush.reason)
         else:
-            flush.reject()
+            with _meta_stream_context():
+                flush.reject()
             if check_rotated:
                 rotated = session_rotated_during_sync(sender, plan.start_session_id)
+            if not rotated:
+                mark_exit_barrier_joined()
     except BaseException:
         clear_confirmed_sync_state(model)
+        _invalidate_model_sync_caches(model)
         raise
 
     if rotated:
@@ -916,6 +1125,7 @@ def sync_weights_to_client(
                 "pushing full weights to bring the new engine session up to date."
             )
         clear_confirmed_sync_state(model)
+        _invalidate_model_sync_caches(model)
         sync_weights_to_client(
             model,
             client,
@@ -924,7 +1134,9 @@ def sync_weights_to_client(
             fold_adapters=fold_adapters,
             precision=precision,
             incremental=True,
+            early_open=early_open,
             _allow_rotated_retry=False,
+            _joined_by_caller=_joined_by_caller,
         )
         return
 
@@ -934,6 +1146,7 @@ def sync_weights_to_client(
             record_confirmed_sync_state(model, plan.snapshot, session_id=commit_session_id)
         else:
             clear_confirmed_sync_state(model)
+            _invalidate_model_sync_caches(model)
 
 
 def sync_trainer_weights(
@@ -943,8 +1156,10 @@ def sync_trainer_weights(
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
     incremental: bool | None = None,
+    idle_engine: bool = False,
 ) -> None:
-    """COLLECTIVE. ``client`` is the caller's handle on the main process."""
+    """COLLECTIVE. ``client`` is the caller's handle on the main process. ``idle_engine`` says no rollouts run through
+    the push, so its update opens early (``HALO_WEIGHT_SYNC_EARLY_OPEN``) at no cost in generation."""
     model = unwrap_framework_wrappers(trainer.model)
     config = trainer.parallelism_config
     is_main = trainer.accelerator.is_main_process
@@ -965,6 +1180,8 @@ def sync_trainer_weights(
             fold_adapters=fold_adapters,
             precision=precision,
             incremental=use_incremental,
+            early_open=idle_engine and EARLY_OPEN,
+            _joined_by_caller=True,
         )
 
     if log_memory:
