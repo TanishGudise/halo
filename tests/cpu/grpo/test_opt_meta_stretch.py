@@ -462,14 +462,14 @@ def test_coalesced_single_slab_p2p_627_tensors_and_static_pointer_cache(tmp_path
     assert r0["exact"] == [True, True, True], r0
 
 
-def test_2stage_event_chained_broadcast_ring_zero_host_syncs_and_cancel_safety(monkeypatch):
-    """Default ``PACKED_NUM_BUFFERS == 2``, steady-state broadcasts rotate across 2 streams with ZERO
+def test_3stage_event_chained_broadcast_ring_zero_host_syncs_and_cancel_safety(monkeypatch):
+    """Default ``PACKED_NUM_BUFFERS == 3``, steady-state broadcasts rotate across 3 streams with ZERO
     ``bounded_stream_sync`` / ``bounded_event_sync`` host waits when completed events query True, and stalled or
     cancelled broadcasts abort cleanly."""
-    assert packed_broadcast.PACKED_NUM_BUFFERS == 2
+    assert packed_broadcast.PACKED_NUM_BUFFERS == 3
 
     log: list[str] = []
-    streams = [_FakeCudaStream(f"s{i}", log) for i in range(2)]
+    streams = [_FakeCudaStream(f"s{i}", log) for i in range(3)]
     active_stream = [streams[0]]
 
     @contextlib.contextmanager
@@ -523,13 +523,13 @@ def test_2stage_event_chained_broadcast_ring_zero_host_syncs_and_cancel_safety(m
     for idx in range(6):
         packed_broadcast.broadcast_packed_buffer(buf, idx, group=group, streams=streams, ready=None)
 
-    assert group.sent_streams == ["s0", "s1", "s0", "s1", "s0", "s1"]
-    assert sync_calls == [], f"Steady-state 2-stage ring must perform ZERO host syncs, saw {sync_calls}"
+    assert group.sent_streams == ["s0", "s1", "s2", "s0", "s1", "s2"]
+    assert sync_calls == [], f"Steady-state 3-stage ring must perform ZERO host syncs, saw {sync_calls}"
     packed_broadcast.clear_packed_ring(group)
 
-    # Stalled ring slot (oldest.query() == False) triggers bounded_event_sync at index == len(streams) == 2!
+    # Stalled ring slot (oldest.query() == False) triggers bounded_event_sync at index == len(streams) == 3!
     event_ready[0] = False
-    for idx in range(3):
+    for idx in range(4):
         packed_broadcast.broadcast_packed_buffer(buf, idx, group=group, streams=streams, ready=None)
     assert sync_calls == ["event_sync"], sync_calls
     packed_broadcast.clear_packed_ring(group)

@@ -570,8 +570,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         device = communicator.device
         if self._packed_streams is None and torch.device(device).type == "cuda":
             with torch.cuda.device(device):
-                # High-priority streams keep trainer->vLLM NCCL broadcasts ahead of local gather/pack copies.
-                self._packed_streams = [torch.cuda.Stream(priority=-1) for _ in range(PACKED_NUM_BUFFERS)]
+                # Default priority (0) avoids high-priority stream preemption that serializes GPU 1->GPU 0 drain.
+                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
 
     def _join_pending_open(self) -> None:
         if self._stream_pending_open is None:
@@ -922,7 +922,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         device = communicator.device
         if self._packed_streams is None and torch.device(device).type == "cuda":
             with torch.cuda.device(device):
-                self._packed_streams = [torch.cuda.Stream(priority=-1) for _ in range(PACKED_NUM_BUFFERS)]
+                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
         # A copy made on a pack stream would stay in that stream's pool, so the producer copies nothing.
         misplaced = [name for name, param in chunk if param.device != device]
         if misplaced:

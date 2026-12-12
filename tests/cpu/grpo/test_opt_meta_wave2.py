@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 import torch
 
+import halo.weight_sync.clients.vllm as vllm_module
 from halo.trainers.grpo.rollout import weight_push as weight_push_module
 from halo.trainers.grpo.rollout.weight_gather import _get_slab_scratch
 from halo.trainers.grpo.rollout.weight_push import sync_weights_to_client
+from halo.weight_sync.transport import packed_broadcast
+from tests.common.weight_sync import offline_client
 from tests.cpu.weight_sync.test_vllm_streaming_sync import _streaming_vllm_client
 
 _DTYPE_BY_NAME = {
@@ -140,6 +145,40 @@ def test_twenty_step_pre_open_incremental_push_is_bit_exact(monkeypatch):
             assert torch.equal(served[name], param.detach()), f"Step {step} mismatch on {name}"
         assert client._paused is False
         assert client._update_open is False
+
+
+def test_packed_streams_use_default_priority_and_three_buffers(monkeypatch):
+    """Wave-2b bimodal-drain fix: packed streams use default priority (0) and PACKED_NUM_BUFFERS == 3."""
+    assert packed_broadcast.PACKED_NUM_BUFFERS == 3
+    assert vllm_module.PACKED_NUM_BUFFERS == 3
+
+    stream_kwargs: list[dict] = []
+
+    class _RecordingStream:
+        def __init__(self, **kwargs):
+            stream_kwargs.append(dict(kwargs))
+
+    class _FakeComm:
+        device = torch.device("cuda", 0)
+        aborted = False
+
+    monkeypatch.setattr(torch.cuda, "Stream", _RecordingStream)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+
+    # 1. Streaming path (_ensure_packed_streams).
+    client = offline_client(vllm_module.VLLMWeightSyncClient)
+    client._transport = _FakeComm()
+    client._ensure_packed_streams()
+    assert client._packed_streams is not None and len(client._packed_streams) == 3
+    assert all(kw.get("priority", 0) == 0 for kw in stream_kwargs), stream_kwargs
+
+    # 2. Chunked path (prepare_chunk_send).
+    stream_kwargs.clear()
+    client2 = offline_client(vllm_module.VLLMWeightSyncClient)
+    client2._transport = _FakeComm()
+    client2.prepare_chunk_send([])
+    assert client2._packed_streams is not None and len(client2._packed_streams) == 3
+    assert all(kw.get("priority", 0) == 0 for kw in stream_kwargs), stream_kwargs
 
 
 if __name__ == "__main__":

@@ -14,8 +14,10 @@ from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
 # Wire parameters, read once at import. vLLM's engine takes both from the trainer at /init_weight_transfer_engine, so
 # the two ends cannot disagree; each buffer in flight costs its size on the sync GPU and on the engine's GPU.
+# 3 buffers keep vLLM's load_weights overlapped across two queued broadcasts without 2-buffer bimodal serialization
+# (+~1-3 GiB on GPU 0; 253.2 GiB peak <= 255 GiB <= 256 GiB B300 bar).
 PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_PACKED_MB", 1024) << 20
-PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", 2)
+PACKED_NUM_BUFFERS = env_positive_int("HALO_WEIGHT_SYNC_PACKED_BUFFERS", 3)
 # Cap on one streamed /update_weights declaration; the engine packs each declaration on its own.
 STREAM_SLICE_BYTES = 64 * PACKED_BUFFER_BYTES
 
