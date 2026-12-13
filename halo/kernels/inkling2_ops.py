@@ -1083,7 +1083,12 @@ class _FusedL2Clip(torch.autograd.Function):
                 EXACT_D=exact_d,
             )
 
-        save_out = (not has_scale) and (not has_log_scale) and (float(threshold) > 0.0)
+        save_out = (
+            (not has_scale)
+            and (not has_log_scale)
+            and (float(threshold) > 0.0)
+            and (batch_size * seq_len > _MSG_GATE_RECIPE_MIN_ROWS)
+        )
         ctx.has_scale = has_scale
         ctx.has_log_scale = has_log_scale
         ctx.save_out = save_out

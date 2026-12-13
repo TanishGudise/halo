@@ -291,22 +291,15 @@ def test_every_stack_padding_compiles_to_sm90_ptx_without_spills(stack_pad):
     backward = {**pointers, "grad_ptr": "*fp32", "rstd_ptr": "*fp32", "weight_ptr": "*fp32"}
     backward.update(dblocks_ptr="*bf16", dpartial_ptr="*fp32", dscore_ptr="*fp32", **counts, scale="fp32")
     for query_pad in (1, 4):
-        fwd_tiles = {
-            "STACK_PAD": stack_pad,
-            "QUERY_PAD": query_pad,
-            "BLOCK": kernels._columns_fwd(stack_pad, query_pad),
-            "STRIDE_SCALE": 8,
-        }
-        bwd_tiles = {
+        tiles = {
             "STACK_PAD": stack_pad,
             "QUERY_PAD": query_pad,
             "BLOCK": kernels._columns(stack_pad, query_pad),
             "STRIDE_SCALE": 8,
-            "STORE_DSCORE": True,
         }
         for name, fn, signature, constexprs in (
-            ("fwd", kernels._residual_fwd_kernel, forward, fwd_tiles),
-            ("bwd", kernels._residual_bwd_kernel, backward, bwd_tiles),
+            ("fwd", kernels._residual_fwd_kernel, forward, tiles),
+            ("bwd", kernels._residual_bwd_kernel, backward, {**tiles, "STORE_DSCORE": True}),
         ):
             attrs = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(signature.values()) if ty.startswith("*")}
             source = tc.ASTSource(fn=fn, signature=signature, constexprs=constexprs, attrs=attrs)

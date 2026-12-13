@@ -215,9 +215,12 @@ def test_fused_l2_clip_save_out_triton_interpret_parity():
             return out
 
         x_opt = x0.clone().requires_grad_(True)
-        with patch.object(ops_mod._FusedL2Clip, "forward", staticmethod(spy_fwd)):
+        with (
+            patch.object(ops_mod, "_MSG_GATE_RECIPE_MIN_ROWS", 0),
+            patch.object(ops_mod._FusedL2Clip, "forward", staticmethod(spy_fwd)),
+        ):
             y_opt = ops_mod.fused_l2_clip(x_opt, threshold=threshold)
-        assert saved_first[0].data_ptr() == y_opt.data_ptr(), "Plain L2Clip must save out (not x_s)"
+        assert saved_first[0].data_ptr() == y_opt.data_ptr(), "Plain L2Clip must save out (not x_s) above threshold"
         assert saved_first[0].data_ptr() != x_opt.data_ptr()
 
         y_opt.backward(dy)
@@ -229,6 +232,25 @@ def test_fused_l2_clip_save_out_triton_interpret_parity():
         # Unclipped and zero rows MUST be exact (dx == dy, finite on zero row)
         assert torch.equal(x_opt.grad[0, 0], dy[0, 0])
         assert torch.equal(x_opt.grad[0, 2], dy[0, 2])
+
+        # Wave-14: On small shapes (batch_size * seq_len <= _MSG_GATE_RECIPE_MIN_ROWS, e.g. 2048x1),
+        # plain L2Clip MUST stay on SAVE_OUT=False (saving x_s directly) for bit-exact Wave-11 parity.
+        saved_small: list[torch.Tensor] = []
+
+        def spy_fwd_small(ctx, *args):
+            out = orig_fwd(ctx, *args)
+            saved_small.append(ctx.to_save[0])
+            return out
+
+        x_small = x0.clone().requires_grad_(True)
+        with patch.object(ops_mod._FusedL2Clip, "forward", staticmethod(spy_fwd_small)):
+            y_small = ops_mod.fused_l2_clip(x_small, threshold=threshold)
+        assert saved_small[0].data_ptr() == x_small.data_ptr(), "Small-shape L2Clip must save x_s directly"
+        y_small.backward(dy)
+        assert torch.equal(y_small, y_opt)
+        assert torch.allclose(
+            x_small.grad[nonzero_mask].float(), x_ref.grad[nonzero_mask].float(), rtol=rtol, atol=atol
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +370,7 @@ def test_wave12_kernels_compile_sm90a_zero_spills_and_v4_vectorized():
                     ptxas,
                 )
 
-    # 1b. W13-3: 2D-reduced _residual_fwd_kernel & _residual_bwd_kernel across ALL STACK_PAD (2,4,8,16) x QUERY_PAD (1,4)
+    # 1b. Exact 3D-accumulator _residual_fwd_kernel & _residual_bwd_kernel across ALL STACK_PAD (2,4,8,16) x QUERY_PAD (1,4)
     for sp in (2, 4, 8, 16):
         for qp in (1, 4):
             _compile_and_audit_sm90a(
@@ -369,7 +391,7 @@ def test_wave12_kernels_compile_sm90a_zero_spills_and_v4_vectorized():
                 {
                     "STACK_PAD": sp,
                     "QUERY_PAD": qp,
-                    "BLOCK": ar_mod._columns_fwd(sp, qp),
+                    "BLOCK": ar_mod._columns(sp, qp),
                     "STRIDE_SCALE": 8,
                 },
                 {(i,): div16 for i in (0, 1, 2, 3)},
