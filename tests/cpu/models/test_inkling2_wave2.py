@@ -867,6 +867,7 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
                 "HAS_LOG_SCALE": True,
                 "STRIDE_SCALE": 8,
                 "EXACT_D": True,
+                "SAVE_OUT": False,
             },
             4,
         ),

@@ -509,7 +509,7 @@ def _glu_backward_weighted_dot(
     u_2d = u.contiguous().view(n_rows, width)
     w_c = weights.contiguous().view(n_rows)
     block_m = 128
-    tile_r = 8
+    tile_r = 4
     stride_scale = _glu_stride_scale(
         width,
         gate,
@@ -541,7 +541,7 @@ def _glu_backward_weighted_dot(
         TILE_R=tile_r,
         EXACT_W=(width % block_m == 0),
         STRIDE_SCALE=stride_scale,
-        num_warps=4,
+        num_warps=2,
         **_kernel_args(combine),
     )
     return dw

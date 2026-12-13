@@ -48,18 +48,20 @@ _DEFAULT_GRAPH_MAX_TOKENS = 8192
 # H200 peaks safely <= 133.5 GiB reserved (+6.3 GiB headroom on 139.8 GiB) while unlocking 16/48 uncheckpointed calls
 # on 16k shapes, 48/48 SAC on 4096x5, 20/48 SAC + 48/48 keep_attention on 32768x1, and 48/48 unified graphs <= 8192.
 _DEFAULT_GC_SAFETY_GIB = 4.5
-# Memory model of one Inkling-2-Mini training step on one GPU, refit on a10a41be live H200 lock measurements
-# (139.8 GiB H200, 49.3 GiB base alloc, empirical checkpoint floor 0.441 GiB/1k) + Wave 11's exact activation cuts
-# (W11-1 adjoint frozen-expert MoE: -36.0 KiB/tok per call; W11-2 fused sink+sigmoid+o_proj sharing raw_out: -6.0
-# KiB/tok per non-split call; W11-3b STACK_PAD=8 Gram-fused AttentionResidual+RMSNorm on post-loop calls 42..47):
+# Memory model of one Inkling-2-Mini training step on one GPU, refit on 1a120b88 live H200 lock measurements
+# (139.8 GiB H200, 49.3 GiB base alloc, empirical checkpoint floor 0.441 GiB/1k) + Wave 12's exact activation cuts
+# (W12-1 recipe-reconstructed AttentionResidual inputs in fused MessageGate+RMSNorm above 8,192 tokens: -54.0 to -72.0
+# KiB/tok per looped call, -57.0 KiB/tok mean; W12-2 zero-x_s plain L2Clip backward sharing attention's K/V output:
+# -4.0 KiB/tok per call):
 # - Checkpointed step floor: 0.441 GiB/1k empirical -> 0.47 GiB/1k (+6.6% margin).
-# - Uncheckpointed call delta over checkpointed floor: 0.0868 non-looped / 0.1588 looped empirical ->
-#   0.130 GiB/1k mean (0.094 non-looped, 0.166 looped), unlocking 32/48 uncheckpointed calls on 16k shapes,
-#   6/48 uncheckpointed + 42/48 SAC on 4096x5, and 21/48 SAC on 32768x1 while holding peak reserved <= 134.1 GiB.
+# - Uncheckpointed call delta over checkpointed floor: 0.0793 non-looped / 0.1029 looped empirical ->
+#   0.098 GiB/1k mean (0.086 non-looped, 0.110 looped), unlocking 48/48 full uncheckpointed calls on all four 16k
+#   shapes (zero recomputation at <= 132 GiB rsvd), 12-13/48 uncheckpointed + 35-36/48 SAC on 4096x5 (<= 133.6 GiB
+#   rsvd), and 21/48 SAC + 48/48 keep_attention on 32768x1 (<= 131.5 GiB rsvd).
 # - Selective call kept matmuls (inkling2_sac.py): 0.0564 empirical -> 0.057 GiB/1k.
-_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.130
-_NON_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.094
-_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.166
+_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.098
+_NON_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.086
+_LOOPED_ACTIVATION_GIB_PER_1K_TOK_PER_CALL = 0.110
 _CHECKPOINTED_GIB_PER_1K_TOK = 0.47
 _SAC_GIB_PER_1K_TOK_PER_CALL = 0.057
 # What a checkpointed call keeps of its attention under ``HALO_INKLING2_KEEP_ATTENTION``, per 1k tokens: priced by
@@ -953,8 +955,8 @@ def _select_gc_plan(
         keep_total_gib = n_full * full_keep_gib + n_sliding * sliding_keep_gib
         avail_gib -= keep_total_gib
         # A lifted call keeps its attention anyway: charged the difference, at the calls' mean kept price.
+        # A selective call still pays its kept matmuls on top of kept attention, so ``sac_call_gib`` is not clamped.
         per_call_gib = max(1e-9, per_call_gib - keep_total_gib / total_calls)
-        sac_call_gib = min(sac_call_gib, per_call_gib)
 
     if not sac:
         uncheckpointed, selective = min(total_calls, int(avail_gib // per_call_gib)), 0

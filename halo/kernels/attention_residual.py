@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import threading
 
 import torch
 import triton
@@ -20,6 +21,11 @@ _MAX_QUERIES = 4
 _MAX_STACK_PAD = 16
 # fp32 elements of one program's elementwise partial sums: the columns it sweeps at a time follow from it.
 _ACCUMULATOR = 8192
+# Attribute carrying the already-saved ``(blocks, partial, rstd, weights)`` recipe so downstream fused
+# MessageGate+RMSNorm can drop fp32 ``h_2d``/``m_2d`` saves and reconstruct them in one streaming pass.
+_RESIDUAL_RECIPE_ATTR = "_halo_res_recipe"
+_RECONSTRUCT_BLOCK = 256
+_recipe_tls = threading.local()
 
 
 def _stack_pad(rows: int) -> int:
@@ -262,6 +268,7 @@ class _AttentionResidual(torch.autograd.Function):
             )  # fmt: skip
         ctx.save_for_backward(blocks, partial, queries, rstd, weights)
         ctx.eps, ctx.scale = eps, scale
+        _recipe_tls.last = (out.data_ptr(), blocks, partial, rstd, weights, finished)
         return out
 
     @staticmethod
@@ -290,6 +297,124 @@ class _AttentionResidual(torch.autograd.Function):
             dscore = dscore[:, : finished + 1, : queries.shape[0]]
             dqueries = ctx.scale * torch.einsum("tnq,tnh->qh", dscore, normalized)
         return dblocks, dpartial, dqueries, None, None
+
+
+@triton.jit(do_not_specialize=["n_finished", "q_idx", "hidden_units"])
+def _reconstruct_residual_query_kernel(
+    blocks_ptr,
+    partial_ptr,
+    rstd_ptr,
+    weight_ptr,
+    out_ptr,
+    n_finished,
+    q_idx,
+    hidden_units,
+    STACK_PAD: tl.constexpr,
+    QUERY_PAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EXACT_COL: tl.constexpr = False,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Single-pass 128-bit ``v4.b32`` reconstruction of one ``AttentionResidual`` query output ``[N, H]`` fp32 from
+    its already-saved ``(blocks, partial, rstd, weights)`` stack (zero softmax, zero cross-column reduction)."""
+    token = tl.program_id(0).to(tl.int64)
+    hidden = hidden_units * STRIDE_SCALE
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_col = tl.full((BLOCK,), True, dtype=tl.int1) if EXACT_COL else (cols < hidden)
+    rows = tl.arange(0, STACK_PAD)
+    in_stack = rows <= n_finished
+    rstd = tl.load(rstd_ptr + token * STACK_PAD + rows)
+    w_q = tl.load(weight_ptr + (token * STACK_PAD + rows) * QUERY_PAD + q_idx)
+    w_q = tl.where(in_stack, w_q, 0.0)
+    y = (
+        _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col, EVICT_FIRST=True)
+        * rstd[:, None]
+    )
+    out = tl.sum(w_q[:, None] * y, axis=0)
+    tl.store(out_ptr + token * hidden + cols, out, mask=in_col, eviction_policy="evict_first")
+
+
+def reconstruct_attention_residual_query(
+    blocks: torch.Tensor,
+    partial: torch.Tensor,
+    rstd: torch.Tensor,
+    weights: torch.Tensor,
+    q_idx: int,
+) -> torch.Tensor:
+    """Reconstruct ``attention_residual(...)[..., q_idx, :]`` as contiguous ``[N, H]`` fp32 from saved stack state."""
+    tokens, finished, hidden = blocks.shape
+    out = torch.empty((tokens, hidden), device=blocks.device, dtype=torch.float32)
+    if tokens == 0 or hidden == 0:
+        return out
+    if blocks.is_cuda:
+        stack_pad, query_pad = rstd.shape[1], weights.shape[2]
+        stride_scale = 8 if hidden % 8 == 0 else 1
+        grid = (tokens, triton.cdiv(hidden, _RECONSTRUCT_BLOCK))
+        _reconstruct_residual_query_kernel[grid](
+            blocks if finished else blocks.new_empty(1),
+            partial,
+            rstd,
+            weights,
+            out,
+            finished,
+            int(q_idx),
+            hidden // stride_scale,
+            STACK_PAD=stack_pad,
+            QUERY_PAD=query_pad,
+            BLOCK=_RECONSTRUCT_BLOCK,
+            EXACT_COL=(hidden % _RECONSTRUCT_BLOCK == 0),
+            STRIDE_SCALE=stride_scale,
+            num_warps=2,
+        )
+        return out
+    if finished:
+        stack = torch.cat([blocks.float(), partial.float().unsqueeze(1)], dim=1)
+    else:
+        stack = partial.float().unsqueeze(1)
+    y = stack * rstd[:, : finished + 1, None]
+    w_q = weights[:, : finished + 1, int(q_idx), None]
+    out.copy_((w_q * y).sum(dim=1))
+    return out
+
+
+def propagate_residual_recipes(out: torch.Tensor, slices: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    """Propagate a multi-query ``attention_residual`` recipe onto each ``unbind(-2)`` slice ``q_idx``."""
+    raw = getattr(out, _RESIDUAL_RECIPE_ATTR, None)
+    if raw is not None and len(raw) == 7 and raw[0] == out.data_ptr() and raw[1] == out._version:
+        blocks, partial, rstd, weights, finished = raw[2], raw[3], raw[4], raw[5], raw[6]
+        for q_idx, s in enumerate(slices):
+            setattr(
+                s,
+                _RESIDUAL_RECIPE_ATTR,
+                (s.data_ptr(), s._version, blocks, partial, rstd, weights, finished, q_idx),
+            )
+    return slices
+
+
+def get_query_residual_recipe(
+    tensor: torch.Tensor, n_rows: int, hidden_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+    """Return ``(blocks, partial, rstd, weights, q_idx)`` if ``tensor`` carries an unmutated residual recipe."""
+    if tensor.dtype != torch.float32:
+        return None
+    raw = getattr(tensor, _RESIDUAL_RECIPE_ATTR, None)
+    if raw is None or len(raw) != 8:
+        return None
+    ptr, ver, blocks, partial, rstd, weights, finished, q_idx = raw
+    if ptr != tensor.data_ptr() or ver != tensor._version:
+        return None
+    if (
+        blocks.ndim != 3
+        or blocks.shape[0] != n_rows
+        or blocks.shape[1] != finished
+        or blocks.shape[2] != hidden_size
+        or partial.shape != (n_rows, hidden_size)
+        or rstd.shape[0] != n_rows
+        or weights.shape[0] != n_rows
+        or not (0 <= q_idx < weights.shape[2])
+    ):
+        return None
+    return blocks, partial, rstd, weights, q_idx
 
 
 def _columns_gram(stack_pad: int, query_pad: int) -> int:
@@ -605,8 +730,17 @@ def attention_residual(
     # Keep ``partial`` in its native dtype (bf16 or fp32): ``_stack_tile`` upcasts to fp32 in registers and the
     # backward rounds ``dpartial`` back to ``partial.dtype`` in-kernel, saving eager bf16<->fp32 casts and activation HBM.
     flat_partial = _aligned(partial.reshape(tokens, hidden))
-    out = _AttentionResidual.apply(blocks, flat_partial, _aligned(queries.float()), eps, scale)
-    return out.view(*lead, queries.shape[0], hidden)
+    _recipe_tls.last = None
+    try:
+        out = _AttentionResidual.apply(blocks, flat_partial, _aligned(queries.float()), eps, scale)
+        last = _recipe_tls.last
+    finally:
+        _recipe_tls.last = None
+    view = out.view(*lead, queries.shape[0], hidden)
+    if last is not None and last[0] == out.data_ptr():
+        _, b_r, p_r, rstd_r, w_r, fin_r = last
+        setattr(view, _RESIDUAL_RECIPE_ATTR, (view.data_ptr(), view._version, b_r, p_r, rstd_r, w_r, fin_r))
+    return view
 
 
 def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hidden: int, max_finished: int) -> None:
@@ -626,9 +760,13 @@ def warm_attention_residual_kernels(device: torch.device, dtype: torch.dtype, hi
             for n_queries, trained in itertools.product((1, _MAX_QUERIES), (False, True)):
                 queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32, requires_grad=trained)
                 out = attention_residual(blocks, partial, queries, 1e-6, hidden**-0.5)
+                if not trained:
+                    raw = getattr(out, _RESIDUAL_RECIPE_ATTR, None)
+                    if raw is not None:
+                        reconstruct_attention_residual_query(raw[2], raw[3], raw[4], raw[5], 0)
                 inputs = (blocks, partial, queries) if trained else (blocks, partial)
                 torch.autograd.grad(out, inputs, torch.ones_like(out))
-            # Also warm the Wave-10 fused AttentionResidual + RMSNorm->bf16 kernels for STACK_PAD <= 4.
+            # Also warm the Wave-10 fused AttentionResidual + RMSNorm->bf16 kernels for STACK_PAD <= 8.
             if _stack_pad(finished + 1) <= _MAX_FUSED_NORM_STACK_PAD:
                 for n_queries in (1, 3):
                     queries = torch.zeros(n_queries, hidden, device=device, dtype=torch.float32)

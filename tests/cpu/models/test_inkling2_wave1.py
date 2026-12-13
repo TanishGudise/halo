@@ -228,17 +228,17 @@ def _mini_48_call_schedule() -> tuple[bool, ...]:
 # One H200: the card's total and what the plan saw allocated.
 _H200_TOTAL = int(139.8 * _GIB)
 _H200_PLAN_ALLOC = int(49.3 * _GIB)
-# 71b1af03 lock peaks adjusted by Wave 9's exact byte-level cuts (-54 KiB/tok frozen grouped_mm zero-save, -35.5 KiB/tok
-# compact MessageGate gate_in on 24 looped calls, -0.844 GiB/1k deferred checkpointed message_input):
-# (uncheckpointed, selective, attention kept, expected true peak GiB).
+# 1a120b88 lock peaks adjusted by Wave 12's exact byte-level cuts (recipe-reconstructed AttentionResidual inputs in
+# fused MessageGate+RMSNorm above 8,192 tokens: -57 KiB/tok mean on 24 looped calls; zero-x_s plain L2Clip backward:
+# -4 KiB/tok per call): (uncheckpointed, selective, attention kept, expected true peak GiB).
 _WAVE9_EXPECTED_PEAKS = {
-    (1, 1024): (48, 0, 0, 56.0),
-    (1, 2048): (48, 0, 0, 62.5),
-    (1, 4096): (48, 0, 0, 75.5),
-    (1, 8192): (48, 0, 0, 101.0),
-    (5, 4096): (2, 46, 46, 131.5),
-    (16, 1024): (21, 27, 27, 130.0),
-    (2, 8192): (21, 27, 27, 130.0),
+    (1, 1024): (48, 0, 0, 54.0),
+    (1, 2048): (48, 0, 0, 58.0),
+    (1, 4096): (48, 0, 0, 68.0),
+    (1, 8192): (48, 0, 0, 88.0),
+    (5, 4096): (5, 43, 43, 132.0),
+    (16, 1024): (48, 0, 0, 130.0),
+    (2, 8192): (48, 0, 0, 130.5),
 }
 _WAVE9_KEPT_GIB_PER_1K_TOK = 16.8 * 1024 * 1024 / _GIB * 1.15
 
@@ -250,15 +250,16 @@ def _predicted_peak_gib(n_tokens: int, skipped: int) -> float:
 
 
 def test_gc_memory_model_matches_the_c71753a6_gate():
-    """The Wave-9 memory model covers every point's expected true peak conservatively and flags full uncheckpointed 16k."""
+    """The Wave-12 memory model covers every point's expected true peak conservatively and flags full uncheckpointed 20k."""
     for (batch, seq), (skipped, selective, kept, expected_true) in _WAVE9_EXPECTED_PEAKS.items():
         n_tokens = batch * seq
         predicted = _predicted_peak_gib(n_tokens, skipped) + n_tokens / 1024 * (
             selective * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + kept * _WAVE9_KEPT_GIB_PER_1K_TOK
         )
         assert expected_true <= predicted <= expected_true + 6.0, (batch, seq, predicted, expected_true)
-    for n_tokens, skipped in ((16384, 48), (20480, 48)):
-        assert _predicted_peak_gib(n_tokens, skipped) > _H200_TOTAL / _GIB, n_tokens
+    # Full uncheckpointed 4096x5 (20,480 tok) still exceeds H200, while 16k now fits 48/48 cleanly.
+    assert _predicted_peak_gib(20480, 48) > _H200_TOTAL / _GIB
+    assert _predicted_peak_gib(16384, 48) <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
 
 
 def test_plan_reads_allocated_memory_once_per_geometry(monkeypatch):
@@ -279,7 +280,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 48, 16384: 37, 20480: 29, 32768: 16}
+    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 48, 16384: 48, 20480: 38, 32768: 22}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens

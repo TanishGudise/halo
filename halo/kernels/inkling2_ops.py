@@ -7,9 +7,19 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.attention_residual import (
+    get_query_residual_recipe,
+    propagate_residual_recipes,
+    reconstruct_attention_residual_query,
+)
+
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _ELEM_BLOCK = 256
 _MSG_GATE_BLOCK = 1024
+# Above the unified CUDA graph ceiling (8,192 tokens), drop fp32 h_2d/m_2d saves from MessageGate+RMSNorm
+# (-54 to -72 KiB/tok per looped call) and reconstruct them in backward from AttentionResidual's already-saved
+# (blocks, partial, rstd, weights) stack. Below this threshold unified graphs keep h_2d/m_2d with zero extra work.
+_MSG_GATE_RECIPE_MIN_ROWS = 8192
 _GATE_BLOCK = 1024
 _NORM_BLOCK = 256
 _DUAL_NORM_SINGLE_PASS_MAX_H = 4096
@@ -632,10 +642,17 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
         need_down_w = bool(ctx.needs_input_grad[2])
         need_gate_w = bool(ctx.needs_input_grad[3])
         compact_gate = gate_in.shape[-1] * 8 <= raw_gates.shape[-1]
+        use_recipe = n_rows > _MSG_GATE_RECIPE_MIN_ROWS and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        h_recipe = get_query_residual_recipe(hidden_states, n_rows, hidden_size) if use_recipe else None
+        m_recipe = get_query_residual_recipe(message, n_rows, hidden_size) if use_recipe else None
         ctx.orig_shape = orig_shape
+        ctx.h_q_idx = h_recipe[4] if h_recipe is not None else -1
+        ctx.m_q_idx = m_recipe[4] if m_recipe is not None else -1
         ctx.save_for_backward(
-            h_2d,
-            m_2d,
+            None if h_recipe is not None else h_2d,
+            None if m_recipe is not None else m_2d,
             rstd_h,
             rstd_m,
             None if compact_gate else raw_gates,
@@ -645,6 +662,8 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
             gate_in if (compact_gate or need_gate_w) else None,
             norm_w_c,
             rstd_out,
+            *(h_recipe[:4] if h_recipe is not None else (None, None, None, None)),
+            *(m_recipe[:4] if m_recipe is not None else (None, None, None, None)),
         )
         return out.view(orig_shape)
 
@@ -662,7 +681,19 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
             gate_in,
             norm_w_c,
             rstd_out,
+            h_blocks,
+            h_partial,
+            h_rstd,
+            h_weights,
+            m_blocks,
+            m_partial,
+            m_rstd,
+            m_weights,
         ) = ctx.saved_tensors
+        if h_2d is None:
+            h_2d = reconstruct_attention_residual_query(h_blocks, h_partial, h_rstd, h_weights, ctx.h_q_idx)
+        if m_2d is None:
+            m_2d = reconstruct_attention_residual_query(m_blocks, m_partial, m_rstd, m_weights, ctx.m_q_idx)
         if raw_gates is None:
             raw_gates = torch.mm(gate_in, gate_w.t())
         n_rows, hidden_size = h_2d.shape
@@ -793,7 +824,7 @@ class _FastUnbind4(torch.autograd.Function):
 
 def fast_unbind4(messages: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``messages.unbind(-2)`` on ``[..., 4, H]`` with a fused 128-bit Triton backward stack on CUDA."""
-    return _FastUnbind4.apply(messages)
+    return propagate_residual_recipes(messages, _FastUnbind4.apply(messages))
 
 
 # ---------------------------------------------------------------------------
@@ -931,6 +962,7 @@ def _l2_clip_bwd_dx_kernel(
     HAS_LOG_SCALE: tl.constexpr,
     STRIDE_SCALE: tl.constexpr = 1,
     EXACT_D: tl.constexpr = False,
+    SAVE_OUT: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
@@ -955,14 +987,20 @@ def _l2_clip_bwd_dx_kernel(
     else:
         g = dy
 
-    x = tl.load(x_ptr + x_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    if HAS_SCALE:
-        sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
-        v = x * sc
-    else:
-        v = x
-
     norm = tl.load(norm_ptr + rows, mask=row_mask, other=1.0).to(tl.float32)
+    if SAVE_OUT:
+        # Plain L2Clip (HAS_SCALE=False, HAS_LOG_SCALE=False): x_ptr holds the forward output (already shared with
+        # attention's saved K/V), so unclipped rows return g exactly and clipped rows invert out = x * threshold/(r+eps).
+        out_val = tl.load(x_ptr + x_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        v = out_val * tl.div_rn(norm + 1e-6, threshold)[:, None]
+    else:
+        x = tl.load(x_ptr + x_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if HAS_SCALE:
+            sc = tl.load(scale_ptr + h[:, None] * head_dim + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+            v = x * sc
+        else:
+            v = x
+
     ratio = tl.div_rn(threshold, norm + 1e-6)
     clipped = ratio < 1.0
     dot = tl.sum(g * v, axis=1)
@@ -1025,18 +1063,25 @@ class _FusedL2Clip(torch.autograd.Function):
                 EXACT_D=exact_d,
             )
 
+        save_out = (not has_scale) and (not has_log_scale) and (float(threshold) > 0.0)
         ctx.has_scale = has_scale
         ctx.has_log_scale = has_log_scale
+        ctx.save_out = save_out
         ctx.threshold = float(threshold)
         ctx.log_alpha = float(log_alpha)
         ctx.log_n_floor = float(log_n_floor)
         ctx.block_d = block_d
         ctx.rows_per_program = rows_per_program
-        ctx.stride_scale = stride_scale
-        ctx.x_tok_stride = x_tok_stride
         ctx.exact_d = exact_d
         ctx.pos_rows = pos_rows
-        ctx.save_for_backward(x_s, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
+        if save_out:
+            ctx.x_tok_stride = num_heads * head_dim
+            ctx.stride_scale = 8 if (head_dim % 8 == 0 and out.data_ptr() % 16 == 0) else 1
+            ctx.save_for_backward(out, None, None, norms)
+        else:
+            ctx.x_tok_stride = x_tok_stride
+            ctx.stride_scale = stride_scale
+            ctx.save_for_backward(x_s, scale_c if has_scale else None, pos_c if has_log_scale else None, norms)
         return out
 
     @staticmethod
@@ -1073,6 +1118,7 @@ class _FusedL2Clip(torch.autograd.Function):
                     HAS_LOG_SCALE=ctx.has_log_scale,
                     STRIDE_SCALE=stride_scale,
                     EXACT_D=ctx.exact_d,
+                    SAVE_OUT=ctx.save_out,
                 )
 
         d_scale = None

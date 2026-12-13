@@ -15,7 +15,11 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
-from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
+from halo.kernels.attention_residual import (
+    attention_residual,
+    propagate_residual_recipes,
+    warm_attention_residual_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, relative_logits
 from halo.models.families.inkling2_wave1 import (
     defer_message_input_if_checkpointed,
@@ -106,7 +110,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
         out = attention_residual(
             block_states, partial_block_states, queries, _residual_norm_eps(self.norm), hidden_size**-0.5
         )
-        return out.unbind(-2)
+        return propagate_residual_recipes(out, out.unbind(-2))
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
