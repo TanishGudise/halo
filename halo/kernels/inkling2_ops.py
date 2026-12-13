@@ -12,6 +12,7 @@ from halo.kernels.attention_residual import (
     propagate_residual_recipes,
     reconstruct_attention_residual_query,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _ELEM_BLOCK = 256
@@ -602,6 +603,7 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
         norm_weight: torch.Tensor,
         norm_eps: float,
         out_dtype: torch.dtype,
+        allow_h_recipe: bool = True,
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_size = orig_shape[-1]
@@ -642,10 +644,17 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
         need_down_w = bool(ctx.needs_input_grad[2])
         need_gate_w = bool(ctx.needs_input_grad[3])
         compact_gate = gate_in.shape[-1] * 8 <= raw_gates.shape[-1]
-        use_recipe = n_rows > _MSG_GATE_RECIPE_MIN_ROWS and not (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        # Only drop fp32 h_2d/m_2d on uncheckpointed calls (active_recompute_scope() is None): inside SAC or full GC
+        # checkpoints, activations are discarded after the single layer's recompute anyway so recipe reconstruction
+        # would save 0 GiB while burning ~88-140 ms/step on 4096x5 and 32768x1.
+        use_recipe = (
+            n_rows > _MSG_GATE_RECIPE_MIN_ROWS
+            and active_recompute_scope() is None
+            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
         )
-        h_recipe = get_query_residual_recipe(hidden_states, n_rows, hidden_size) if use_recipe else None
+        h_recipe = (
+            get_query_residual_recipe(hidden_states, n_rows, hidden_size) if (use_recipe and allow_h_recipe) else None
+        )
         m_recipe = get_query_residual_recipe(message, n_rows, hidden_size) if use_recipe else None
         ctx.orig_shape = orig_shape
         ctx.h_q_idx = h_recipe[4] if h_recipe is not None else -1
@@ -733,6 +742,7 @@ class _FusedMessageGateRMSNormCast(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -745,10 +755,20 @@ def fused_message_gate_rms_norm_cast(
     norm_weight: torch.Tensor,
     norm_eps: float,
     out_dtype: torch.dtype,
+    *,
+    allow_h_recipe: bool = True,
 ) -> torch.Tensor:
     """Fused ``MessageGate + frozen weighted RMSNorm(fp32)->out_dtype`` with zero fp32 intermediate save."""
     return _FusedMessageGateRMSNormCast.apply(
-        hidden_states, message, down_weight, packed_gate_weight, gate_eps, norm_weight, norm_eps, out_dtype
+        hidden_states,
+        message,
+        down_weight,
+        packed_gate_weight,
+        gate_eps,
+        norm_weight,
+        norm_eps,
+        out_dtype,
+        allow_h_recipe,
     )
 
 

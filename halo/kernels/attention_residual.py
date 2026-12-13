@@ -24,8 +24,14 @@ _ACCUMULATOR = 8192
 # Attribute carrying the already-saved ``(blocks, partial, rstd, weights)`` recipe so downstream fused
 # MessageGate+RMSNorm can drop fp32 ``h_2d``/``m_2d`` saves and reconstruct them in one streaming pass.
 _RESIDUAL_RECIPE_ATTR = "_halo_res_recipe"
-_RECONSTRUCT_BLOCK = 256
 _recipe_tls = threading.local()
+
+
+def _reconstruct_block(stack_pad: int) -> int:
+    """1-CTA/token sweep width for ``_reconstruct_residual_query_kernel`` at 4 warps: 1024 for ``STACK_PAD <= 8``
+    (32-80 regs, 0 B spills, 128-bit ``v4.b32`` on both bf16 loads and fp32 stores, 3 tiles across H=2304) and
+    512 for ``STACK_PAD == 16`` (164 regs, 0 B spills)."""
+    return 1024 if stack_pad <= 8 else 512
 
 
 def _stack_pad(rows: int) -> int:
@@ -45,12 +51,23 @@ def _query_pad(queries: int) -> int:
 
 
 def _columns(stack_pad: int, query_pad: int) -> int:
-    """The widest power-of-two sweep (capped at 512) whose accumulators fit ``_ACCUMULATOR``: the forward keeps one
-    row-by-column sum of squares and one per query, the backward two per query. Capping at 512 keeps every load/store
-    128-bit ``v4.b32`` at 4 warps while holding registers to 48-106 on ``STACK_PAD <= 4`` (0 B spills in Triton 3.6/3.7
-    and 2-2.7x higher CTA occupancy)."""
-    per_column = stack_pad * max(1 + query_pad, 2 * query_pad)
-    return min(512, max(32, 1 << ((_ACCUMULATOR // per_column).bit_length() - 1)))
+    """Backward sweep width with 2D per-tile ``[STACK_PAD, QUERY_PAD]`` accumulators at 4 warps: keeps ``BLOCK=512``
+    through ``S*Q <= 16`` (56-150 regs, 2x wider on ``S=4,Q=4``), ``BLOCK=256`` at ``S*Q == 32`` (2x wider on
+    ``S=8,Q=4``), and ``BLOCK=128`` at ``S=16,Q=4`` — all 0 B spills with 128-bit ``v4.b32`` on sm_90a."""
+    product = stack_pad * query_pad
+    if product <= 16:
+        return 512
+    if product <= 32:
+        return 256
+    return 128
+
+
+def _columns_fwd(stack_pad: int, query_pad: int) -> int:
+    """Forward sweep width with 2D per-tile accumulators at 4 warps: ``BLOCK=512`` across all ``STACK_PAD <= 8``
+    (40-116 regs, 0 B spills, 4x wider than Wave-12 on ``S=8,Q=4``), ``256`` at ``(16,1)``, ``128`` at ``(16,4)``."""
+    if stack_pad <= 8:
+        return 512
+    return 256 if query_pad == 1 else 128
 
 
 def _aligned(tensor: torch.Tensor) -> torch.Tensor:
@@ -121,20 +138,20 @@ def _residual_fwd_kernel(
     lanes = tl.arange(0, QUERY_PAD)
     in_stack = rows <= n_finished
     in_query = lanes < n_queries
-    # Elementwise partial sums over the sweep, each reduced across the columns once after it: a reduction across the
-    # program's threads inside the sweep would stall it every tile.
-    squares = tl.zeros((STACK_PAD, BLOCK), dtype=tl.float32)
-    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    # Per-tile 2D reduction keeps register footprint tiny (40-116 regs across STACK_PAD <= 8 -> 2-4x higher occupancy)
+    # while sweeping BLOCK=512 across hidden (only 5 tiles at H=2304).
+    sq_sum = tl.zeros((STACK_PAD,), dtype=tl.float32)
+    dots_sum = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col)
         q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
-        squares += x * x
-        dots += x[:, None, :] * q[None, :, :]
-    rstd = tl.rsqrt(tl.sum(squares, axis=1) / hidden + eps)
+        sq_sum += tl.sum(x * x, axis=1)
+        dots_sum += tl.sum(x[:, None, :] * q[None, :, :], axis=2)
+    rstd = tl.rsqrt(sq_sum / hidden + eps)
     # (r * x) . q = r * (x . q): the score of the normalized row.
-    scores = tl.where(in_stack[:, None], tl.sum(dots, axis=2) * rstd[:, None] * scale, float("-inf"))
+    scores = tl.where(in_stack[:, None], dots_sum * rstd[:, None] * scale, float("-inf"))
     exps = tl.exp(scores - tl.max(scores, axis=0)[None, :])
     weights = exps / tl.sum(exps, axis=0)[None, :]
     tl.store(rstd_ptr + token * STACK_PAD + rows, rstd)
@@ -190,9 +207,10 @@ def _residual_bwd_kernel(
     rstd = tl.load(rstd_ptr + token * STACK_PAD + rows)
     weights = tl.load(weight_ptr + (token * STACK_PAD + rows[:, None]) * QUERY_PAD + lanes[None, :])
     weights = tl.where(in_stack[:, None] & in_query[None, :], weights, 0.0)
-    # Elementwise partial sums, reduced across the columns once after the sweep, as in the forward.
-    g = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
-    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    # Per-tile 2D reduction drops 3D [STACK_PAD, QUERY_PAD, BLOCK] register accumulators, cutting regs 20-35% and
+    # doubling tile width on S=4..8, Q=4.
+    g_sum = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
+    dots_sum = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
@@ -203,10 +221,9 @@ def _residual_bwd_kernel(
             other=0.0,
         )
         q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
-        g += y[:, None, :] * dout[None, :, :]
-        dots += y[:, None, :] * q[None, :, :]
-    g_sum = tl.sum(g, axis=2)
-    scores = tl.sum(dots, axis=2) * scale
+        g_sum += tl.sum(y[:, None, :] * dout[None, :, :], axis=2)
+        dots_sum += tl.sum(y[:, None, :] * q[None, :, :], axis=2)
+    scores = dots_sum * scale
     dscore = weights * (g_sum - tl.sum(weights * g_sum, axis=0)[None, :])
     y_dot_dy = tl.sum(weights * g_sum + dscore * scores, axis=1)
     if STORE_DSCORE:
@@ -263,7 +280,7 @@ class _AttentionResidual(torch.autograd.Function):
             _residual_fwd_kernel[(tokens,)](
                 blocks if finished else blocks.new_empty(1), partial, queries, out, rstd, weights,
                 finished, queries.shape[0], hidden // stride_scale, eps, scale,
-                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns(stack_pad, query_pad),
+                STACK_PAD=stack_pad, QUERY_PAD=query_pad, BLOCK=_columns_fwd(stack_pad, query_pad),
                 STRIDE_SCALE=stride_scale,
             )  # fmt: skip
         ctx.save_for_backward(blocks, partial, queries, rstd, weights)
@@ -312,26 +329,27 @@ def _reconstruct_residual_query_kernel(
     STACK_PAD: tl.constexpr,
     QUERY_PAD: tl.constexpr,
     BLOCK: tl.constexpr,
-    EXACT_COL: tl.constexpr = False,
     STRIDE_SCALE: tl.constexpr = 1,
 ):
-    """Single-pass 128-bit ``v4.b32`` reconstruction of one ``AttentionResidual`` query output ``[N, H]`` fp32 from
-    its already-saved ``(blocks, partial, rstd, weights)`` stack (zero softmax, zero cross-column reduction)."""
+    """1-CTA/token 128-bit ``v4.b32`` reconstruction of one ``AttentionResidual`` query output ``[N, H]`` fp32 from
+    its already-saved ``(blocks, partial, rstd, weights)`` stack: loads ``rstd``/``weights`` once per token and sweeps
+    ``BLOCK=1024`` (3 tiles at H=2304, 32-80 regs, 0 B spills)."""
     token = tl.program_id(0).to(tl.int64)
     hidden = hidden_units * STRIDE_SCALE
-    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    in_col = tl.full((BLOCK,), True, dtype=tl.int1) if EXACT_COL else (cols < hidden)
     rows = tl.arange(0, STACK_PAD)
     in_stack = rows <= n_finished
     rstd = tl.load(rstd_ptr + token * STACK_PAD + rows)
     w_q = tl.load(weight_ptr + (token * STACK_PAD + rows) * QUERY_PAD + q_idx)
     w_q = tl.where(in_stack, w_q, 0.0)
-    y = (
-        _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col, EVICT_FIRST=True)
-        * rstd[:, None]
-    )
-    out = tl.sum(w_q[:, None] * y, axis=0)
-    tl.store(out_ptr + token * hidden + cols, out, mask=in_col, eviction_policy="evict_first")
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        y = (
+            _stack_tile(blocks_ptr, partial_ptr, token, rows, cols, n_finished, hidden, in_col, EVICT_FIRST=True)
+            * rstd[:, None]
+        )
+        out = tl.sum(w_q[:, None] * y, axis=0)
+        tl.store(out_ptr + token * hidden + cols, out, mask=in_col, eviction_policy="evict_first")
 
 
 def reconstruct_attention_residual_query(
@@ -349,8 +367,8 @@ def reconstruct_attention_residual_query(
     if blocks.is_cuda:
         stack_pad, query_pad = rstd.shape[1], weights.shape[2]
         stride_scale = 8 if hidden % 8 == 0 else 1
-        grid = (tokens, triton.cdiv(hidden, _RECONSTRUCT_BLOCK))
-        _reconstruct_residual_query_kernel[grid](
+        block = _reconstruct_block(stack_pad)
+        _reconstruct_residual_query_kernel[(tokens,)](
             blocks if finished else blocks.new_empty(1),
             partial,
             rstd,
@@ -361,10 +379,9 @@ def reconstruct_attention_residual_query(
             hidden // stride_scale,
             STACK_PAD=stack_pad,
             QUERY_PAD=query_pad,
-            BLOCK=_RECONSTRUCT_BLOCK,
-            EXACT_COL=(hidden % _RECONSTRUCT_BLOCK == 0),
+            BLOCK=block,
             STRIDE_SCALE=stride_scale,
-            num_warps=2,
+            num_warps=4,
         )
         return out
     if finished:
@@ -547,8 +564,8 @@ def _residual_rms_norm_cast_bwd_kernel(
     norm_rstd = tl.load(norm_rstd_ptr + token * QUERY_PAD + lanes)
     y_dot_y = tl.load(y_dot_y_ptr + (token * STACK_PAD + rows[:, None]) * STACK_PAD + rows[None, :])
 
-    g = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
-    dots = tl.zeros((STACK_PAD, QUERY_PAD, BLOCK), dtype=tl.float32)
+    g_m = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
+    dots_sum = tl.zeros((STACK_PAD, QUERY_PAD), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
@@ -561,16 +578,15 @@ def _residual_rms_norm_cast_bwd_kernel(
         nw = _query_tile(norm_w_ptr, lanes, cols, in_query, in_col, hidden).to(tl.float32)
         m = dout * nw
         q = _query_tile(query_ptr, lanes, cols, in_query, in_col, hidden)
-        g += y[:, None, :] * m[None, :, :]
-        dots += y[:, None, :] * q[None, :, :]
+        g_m += tl.sum(y[:, None, :] * m[None, :, :], axis=2)
+        dots_sum += tl.sum(y[:, None, :] * q[None, :, :], axis=2)
 
-    g_m = tl.sum(g, axis=2)
     out_dot_m = tl.sum(w_valid * g_m, axis=0)
     c_q = out_dot_m * norm_rstd * norm_rstd / hidden
     t_iq = tl.sum(y_dot_y[:, :, None] * w_valid[None, :, :], axis=1)
     g_eff = norm_rstd[None, :] * (g_m - c_q[None, :] * t_iq)
 
-    scores = tl.sum(dots, axis=2) * scale
+    scores = dots_sum * scale
     dscore = w_valid * (g_eff - tl.sum(w_valid * g_eff, axis=0)[None, :])
     y_dot_dy = tl.sum(w_valid * g_eff + dscore * scores, axis=1)
     if STORE_DSCORE:

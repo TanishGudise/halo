@@ -682,6 +682,8 @@ def _message_gate_norm_to_dtype(
     message: torch.Tensor,
     norm: nn.Module,
     target_dtype: torch.dtype,
+    *,
+    allow_h_recipe: bool = True,
 ) -> torch.Tensor:
     """Fuse ``MessageGate + frozen weighted RMSNorm(fp32)->bf16`` in registers (zero fp32 intermediate save)."""
     norm_params = _extract_rms_norm_for_cast(norm)
@@ -722,6 +724,7 @@ def _message_gate_norm_to_dtype(
             norm_w,
             norm_eps,
             target_dtype,
+            allow_h_recipe=allow_h_recipe,
         )
     return _norm_to_dtype(norm, msg_gate(hidden_states, message), target_dtype)
 
@@ -866,14 +869,16 @@ def try_fused_decoder_layer_forward(
             if layer.attention_input is not None:
                 hidden_states = layer.attention_input(block_states, hidden_states)[0]
             q_msg, k_msg, v_msg, mlp_msg = fast_unbind4(messages)
+            # Sliding looped layers share one 9 KiB/tok hidden_states across q/k/v: keeping h_2d directly saves 60
+            # redundant backward reconstructions at only +2.81 GiB across 20 calls at 16k (peak <= 133.0 GiB).
             q_norm = _message_gate_norm_to_dtype(
-                layer.q_message_gate, hidden_states, q_msg, layer.input_layernorm, dtype
+                layer.q_message_gate, hidden_states, q_msg, layer.input_layernorm, dtype, allow_h_recipe=False
             )
             k_norm = _message_gate_norm_to_dtype(
-                layer.k_message_gate, hidden_states, k_msg, layer.input_layernorm, dtype
+                layer.k_message_gate, hidden_states, k_msg, layer.input_layernorm, dtype, allow_h_recipe=False
             )
             v_norm = _message_gate_norm_to_dtype(
-                layer.v_message_gate, hidden_states, v_msg, layer.input_layernorm, dtype
+                layer.v_message_gate, hidden_states, v_msg, layer.input_layernorm, dtype, allow_h_recipe=False
             )
             attn_out, _ = layer.self_attn(
                 hidden_states=q_norm,

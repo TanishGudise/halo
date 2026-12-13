@@ -16,6 +16,7 @@ from halo.kernels import attention_residual as ar_mod
 from halo.kernels import fused_glu as glu_mod
 from halo.kernels import inkling2_ops as ops_mod
 from halo.models.families import inkling2_wave1 as wave1
+from halo.models.gradient_checkpointing import RecomputeScope
 
 try:
     import triton
@@ -93,7 +94,7 @@ def test_fused_message_gate_rms_norm_recipe_drops_h_m_and_matches_eager():
     norm_w = torch.randn(hidden, dtype=torch.bfloat16) * 0.5 + 1.0
     grad_y = torch.randn(b, s, hidden, dtype=torch.bfloat16)
 
-    def _run(*, min_rows: int, mutate_h: bool = False):
+    def _run(*, min_rows: int, mutate_h: bool = False, allow_h_recipe: bool = True, in_checkpoint: bool = False):
         hb = h_blocks0.clone().requires_grad_(True)
         hp = h_partial0.clone().requires_grad_(True)
         mb = m_blocks0.clone().requires_grad_(True)
@@ -109,20 +110,37 @@ def test_fused_message_gate_rms_norm_recipe_drops_h_m_and_matches_eager():
             saved_capture.append(ctx.to_save)
             return res
 
+        scope_ctx = RecomputeScope() if in_checkpoint else None
         with (
             patch.object(ops_mod, "_MSG_GATE_RECIPE_MIN_ROWS", min_rows),
             patch.object(ops_mod._FusedMessageGateRMSNormCast, "forward", staticmethod(spy_forward)),
             patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
         ):
-            h_res = ar_mod.attention_residual(hb, hp, h_queries, 1e-6, hidden**-0.5)
-            h_slices = ar_mod.propagate_residual_recipes(h_res, h_res.unbind(-2))
-            m_res = ar_mod.attention_residual(mb, mp, m_queries, 1e-6, hidden**-0.5)
-            m_slices = ops_mod.fast_unbind4(m_res)
-            h_in = h_slices[1]
-            if mutate_h:
-                h_in = h_in.clone()
-                h_in.add_(0.0)
-            y = ops_mod.fused_message_gate_rms_norm_cast(h_in, m_slices[2], dw, gw, 1e-6, norm_w, 1e-6, torch.bfloat16)
+            if scope_ctx is not None:
+                scope_ctx.__enter__()
+            try:
+                h_res = ar_mod.attention_residual(hb, hp, h_queries, 1e-6, hidden**-0.5)
+                h_slices = ar_mod.propagate_residual_recipes(h_res, h_res.unbind(-2))
+                m_res = ar_mod.attention_residual(mb, mp, m_queries, 1e-6, hidden**-0.5)
+                m_slices = ops_mod.fast_unbind4(m_res)
+                h_in = h_slices[1]
+                if mutate_h:
+                    h_in = h_in.clone()
+                    h_in.add_(0.0)
+                y = ops_mod.fused_message_gate_rms_norm_cast(
+                    h_in,
+                    m_slices[2],
+                    dw,
+                    gw,
+                    1e-6,
+                    norm_w,
+                    1e-6,
+                    torch.bfloat16,
+                    allow_h_recipe=allow_h_recipe,
+                )
+            finally:
+                if scope_ctx is not None:
+                    scope_ctx.__exit__(None, None, None)
             y.backward(grad_y)
         return y.detach(), (hb.grad, hp.grad, mb.grad, mp.grad, dw.grad, gw.grad), saved_capture[0]
 
@@ -137,6 +155,20 @@ def test_fused_message_gate_rms_norm_recipe_drops_h_m_and_matches_eager():
     assert torch.equal(y_opt, y_ref)
     for idx, (g_opt, g_ref) in enumerate(zip(grads_opt, grads_ref, strict=True)):
         assert torch.allclose(g_opt.float(), g_ref.float(), rtol=1e-4, atol=1e-4), f"grad mismatch at {idx}"
+
+    # Wave-13-1: Inside a checkpointed (SAC / full GC) call, recipe MUST stay OFF so zero wasted reconstructions run.
+    y_ckpt, grads_ckpt, saved_ckpt = _run(min_rows=0, in_checkpoint=True)
+    assert saved_ckpt[0] is not None and saved_ckpt[1] is not None
+    assert torch.equal(y_ckpt, y_ref)
+    for idx, (g_c, g_ref) in enumerate(zip(grads_ckpt, grads_ref, strict=True)):
+        assert torch.allclose(g_c.float(), g_ref.float(), rtol=1e-4, atol=1e-4), f"ckpt grad mismatch at {idx}"
+
+    # Wave-13-2a: Sliding looped layers pass allow_h_recipe=False (keep shared h_2d, still drop m_2d).
+    y_noh, grads_noh, saved_noh = _run(min_rows=0, allow_h_recipe=False)
+    assert saved_noh[0] is not None and saved_noh[1] is None
+    assert torch.equal(y_noh, y_ref)
+    for idx, (g_nh, g_ref) in enumerate(zip(grads_noh, grads_ref, strict=True)):
+        assert torch.allclose(g_nh.float(), g_ref.float(), rtol=1e-4, atol=1e-4), f"no-h grad mismatch at {idx}"
 
     # Mutated/cloned tensor drops recipe safely (only m_2d dropped, h_2d saved directly)
     y_mut, _, saved_mut = _run(min_rows=0, mutate_h=True)
@@ -289,7 +321,7 @@ def test_wave12_kernels_compile_sm90a_zero_spills_and_v4_vectorized():
 
     div16 = [["tt.divisibility", 16]]
 
-    # 1. W12-1: _reconstruct_residual_query_kernel across STACK_PAD in (2,4,8,16) x QUERY_PAD (1,4) x partial dtype
+    # 1. W12-1 / W13-2b: 1-CTA/token _reconstruct_residual_query_kernel across STACK_PAD (2,4,8,16) x QUERY_PAD (1,4)
     for sp in (2, 4, 8, 16):
         for qp in (1, 4):
             for p_ty in ("*bf16", "*fp32"):
@@ -308,14 +340,70 @@ def test_wave12_kernels_compile_sm90a_zero_spills_and_v4_vectorized():
                     {
                         "STACK_PAD": sp,
                         "QUERY_PAD": qp,
-                        "BLOCK": ar_mod._RECONSTRUCT_BLOCK,
-                        "EXACT_COL": True,
+                        "BLOCK": ar_mod._reconstruct_block(sp),
                         "STRIDE_SCALE": 8,
                     },
                     {(0,): div16, (1,): div16, (4,): div16},
-                    2,
+                    4,
                     ptxas,
                 )
+
+    # 1b. W13-3: 2D-reduced _residual_fwd_kernel & _residual_bwd_kernel across ALL STACK_PAD (2,4,8,16) x QUERY_PAD (1,4)
+    for sp in (2, 4, 8, 16):
+        for qp in (1, 4):
+            _compile_and_audit_sm90a(
+                ar_mod._residual_fwd_kernel,
+                {
+                    "blocks_ptr": "*bf16",
+                    "partial_ptr": "*fp32",
+                    "query_ptr": "*fp32",
+                    "out_ptr": "*fp32",
+                    "rstd_ptr": "*fp32",
+                    "weight_ptr": "*fp32",
+                    "n_finished": "i32",
+                    "n_queries": "i32",
+                    "hidden_units": "i32",
+                    "eps": "fp32",
+                    "scale": "fp32",
+                },
+                {
+                    "STACK_PAD": sp,
+                    "QUERY_PAD": qp,
+                    "BLOCK": ar_mod._columns_fwd(sp, qp),
+                    "STRIDE_SCALE": 8,
+                },
+                {(i,): div16 for i in (0, 1, 2, 3)},
+                4,
+                ptxas,
+            )
+            _compile_and_audit_sm90a(
+                ar_mod._residual_bwd_kernel,
+                {
+                    "blocks_ptr": "*bf16",
+                    "partial_ptr": "*fp32",
+                    "query_ptr": "*fp32",
+                    "grad_ptr": "*fp32",
+                    "rstd_ptr": "*fp32",
+                    "weight_ptr": "*fp32",
+                    "dblocks_ptr": "*bf16",
+                    "dpartial_ptr": "*fp32",
+                    "dscore_ptr": "*fp32",
+                    "n_finished": "i32",
+                    "n_queries": "i32",
+                    "hidden_units": "i32",
+                    "scale": "fp32",
+                },
+                {
+                    "STACK_PAD": sp,
+                    "QUERY_PAD": qp,
+                    "BLOCK": ar_mod._columns(sp, qp),
+                    "STORE_DSCORE": False,
+                    "STRIDE_SCALE": 8,
+                },
+                {(i,): div16 for i in (0, 1, 2, 3, 6, 7)},
+                4,
+                ptxas,
+            )
 
     # 2. W12-2: _l2_clip_bwd_dx_kernel with SAVE_OUT=True (K/V plain L2Clip at D=128 and D=64)
     for d_head, rows in ((128, 8), (64, 16)):
