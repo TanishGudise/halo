@@ -318,6 +318,115 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 
+class _FrozenMoEGluDownUnpermute(torch.autograd.Function):
+    """Fused ``packed_glu -> frozen down_proj grouped_mm -> MoEWeightedUnpermute`` using the exact adjoint identity
+    ``dw[r] = <g[r], act[r] @ W_down[e]> = <g[r] @ W_down[e]^T, act[r]>``:
+
+    Eliminates saving ``expert_out`` (``-36.0 KiB/tok`` per call at Inkling-2-Mini dims, ``-27.0 GiB`` across 48 calls
+    at 16k tokens), eliminates reading ``expert_out`` during backward (``-34.6 GB/step`` at 4096x5), and fuses the
+    router-weight gradient inner product into the GLU backward pass with zero extra ``grouped_mm`` calls."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        down_weight: torch.Tensor,
+        offs: torch.Tensor,
+        weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        combine,
+    ) -> torch.Tensor:
+        from halo.kernels.fused_glu import _as_rows, _glu_forward  # noqa: PLC0415
+
+        rows2d = _as_rows(gate_up)
+        width = rows2d.shape[-1] // 2
+        offs_i32 = offs.to(torch.int32)
+        weights_c = weights.contiguous()
+        if rows2d.is_cuda:
+            act = _glu_forward(rows2d[:, :width], rows2d[:, width:], combine)
+            expert_out = torch.nn.functional.grouped_mm(act, down_weight, offs=offs_i32)
+        else:
+            act = combine(rows2d[:, :width], rows2d[:, width:])
+            expert_out = _cpu_grouped_mm_2d_3d(act, down_weight, offs_i32)
+        del act
+        out = gather_reduce_rows(expert_out.contiguous(), inv_map, weights_c)
+        del expert_out
+
+        ctx.combine = combine
+        ctx.orig_shape = gate_up.shape
+        ctx.weight_grad = ctx.needs_input_grad[3]
+        ctx.save_for_backward(rows2d, down_weight, offs_i32, weights_c, sorted_token_idx.contiguous())
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        from halo.kernels.fused_glu import _glu_backward_weighted_dot  # noqa: PLC0415
+
+        rows2d, down_weight, offs_i32, weights_c, sorted_token_idx = ctx.saved_tensors
+        width = rows2d.shape[-1] // 2
+        if any(s == 0 for s in grad_out.stride()):
+            if grad_out.numel() == 0:
+                grad_out = torch.empty(grad_out.shape, dtype=grad_out.dtype, device=grad_out.device)
+            else:
+                grad_out = grad_out.contiguous()
+
+        if grad_out.is_cuda:
+            g_perm = _gather_permute(grad_out, sorted_token_idx)
+            u = torch.nn.functional.grouped_mm(g_perm, down_weight.transpose(-2, -1), offs=offs_i32)
+            del g_perm
+            d_rows2d = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+            dw_fp32 = _glu_backward_weighted_dot(
+                rows2d[:, :width],
+                rows2d[:, width:],
+                u,
+                weights_c,
+                d_rows2d[:, :width],
+                d_rows2d[:, width:],
+                ctx.combine,
+                compute_dw=ctx.weight_grad,
+            )
+            del u
+            d_weights = dw_fp32.to(weights_c.dtype) if dw_fp32 is not None else None
+            return d_rows2d.view(ctx.orig_shape), None, None, d_weights, None, None, None
+
+        # CPU fallback for unit tests (exact same adjoint identity).
+        g_perm = grad_out.index_select(0, sorted_token_idx)
+        u = _cpu_grouped_mm_2d_3d(g_perm, down_weight.transpose(-2, -1), offs_i32)
+        with torch.enable_grad():
+            g_in = rows2d[:, :width].detach().requires_grad_(True)
+            u_in = rows2d[:, width:].detach().requires_grad_(True)
+            act = ctx.combine(g_in, u_in)
+            dout = u * weights_c.unsqueeze(-1).to(u.dtype)
+            d_g, d_u = torch.autograd.grad(act, (g_in, u_in), dout)
+        d_rows2d = torch.cat([d_g, d_u], dim=-1)
+        d_weights = None
+        if ctx.weight_grad:
+            acc = torch.promote_types(u.dtype, torch.float32)
+            d_weights = (u.to(acc) * act.detach().to(acc)).sum(-1).to(weights_c.dtype)
+        return d_rows2d.view(ctx.orig_shape), None, None, d_weights, None, None, None
+
+
+def _cpu_grouped_mm_2d_3d(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    starts = [0] + offs[:-1].tolist()
+    ends = offs.tolist()
+    chunks = [mat_a[s:e] @ mat_b[i] for i, (s, e) in enumerate(zip(starts, ends, strict=True))]
+    return torch.cat(chunks, dim=0) if chunks else mat_a.new_empty((0, mat_b.shape[-1]))
+
+
+def frozen_moe_glu_down_unpermute(
+    gate_up: torch.Tensor,
+    down_weight: torch.Tensor,
+    offs: torch.Tensor,
+    weights: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+    combine,
+) -> torch.Tensor:
+    """Fused adjoint ``GLU -> frozen down_proj -> MoEWeightedUnpermute`` (zero ``expert_out`` HBM save)."""
+    return _FrozenMoEGluDownUnpermute.apply(gate_up, down_weight, offs, weights, sorted_token_idx, inv_map, combine)
+
+
 class MoEExpertBiasGather(torch.autograd.Function):
     """``bias[eids]`` to expert-sorted tokens. The default index_add_ backward is a bf16 atomic scatter that
     serializes, as all of an expert's tokens hit one bias row; here ``grad_bias`` is the one GEMM

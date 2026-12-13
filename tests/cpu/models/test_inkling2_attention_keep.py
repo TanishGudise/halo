@@ -431,10 +431,10 @@ _FIRST = wave1._KEEP_ATTENTION_GIB_PER_1K_TOK_PER_CALL
 _WHOLE = 65 * 1024 * 1024 / _GIB * 1.15
 _REBUILT = 17.2 * 1024 * 1024 / _GIB * 1.15
 _H200_PLANS = {
-    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 0, 39), 20480: (0, 0, 31)},
-    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 22, 48), 20480: (0, 3, 48)},
+    _FIRST: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 0, 40), 20480: (0, 0, 31)},
+    _WHOLE: {1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (0, 23, 48), 20480: (0, 4, 48)},
     _REBUILT: {
-        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (12, 36, 36), 20480: (0, 48, 48)
+        1024: (48, 0, 0), 2048: (48, 0, 0), 4096: (48, 0, 0), 8192: (48, 0, 0), 16384: (21, 27, 27), 20480: (2, 46, 46)
     },
 }  # fmt: skip
 # bd493915's failures (HF job 6b175f36, pre-Wave-9 checkpointed baseline 1.75 GiB/1k): (selective, kept) and the GiB
@@ -522,10 +522,13 @@ def test_the_plan_charges_each_kind_its_own_price():
         schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=(full, sliding)
     )
     single = wave1._select_gc_plan(schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=full)
-    assert len(split[2]) == len(single[2]) == 48
-    assert len(split[1]) > len(single[1])
+    assert len(split[0]) + len(split[2]) == len(single[0]) + len(single[2]) == 48
+    assert (len(split[0]), len(split[1])) > (len(single[0]), len(single[1]))
     peak = wave1._checkpointed_step_gib(20480, _H200_PLAN_ALLOC) + 20 * (
-        len(split[1]) * wave1._SAC_GIB_PER_1K_TOK_PER_CALL + 8 * full + 40 * sliding
+        len(split[0]) * wave1._ACTIVATION_GIB_PER_1K_TOK_PER_CALL
+        + len(split[1]) * wave1._SAC_GIB_PER_1K_TOK_PER_CALL
+        + (8 - sum(schedule[i] for i in split[0])) * full
+        + (40 - sum(not schedule[i] for i in split[0])) * sliding
     )
     assert peak <= _H200_TOTAL / _GIB - wave1._DEFAULT_GC_SAFETY_GIB
     # A tight budget keeps the full-attention calls before any sliding one.

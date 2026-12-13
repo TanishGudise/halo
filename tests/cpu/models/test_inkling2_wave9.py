@@ -300,7 +300,7 @@ def test_w9_h200_8192x1_unlocks_unified_graph_and_4096x5_reaches_46_sac():
     skip_20k, sac_20k, keep_20k = wave1._select_gc_plan(
         schedule, 20480, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=(full_p, slid_p)
     )
-    assert len(skip_20k) == 0 and len(sac_20k) >= 45 and len(keep_20k) == 48
+    assert len(skip_20k) + len(sac_20k) == 48 and len(keep_20k) == 48 - len(skip_20k)
 
     skip_16k, sac_16k, keep_16k = wave1._select_gc_plan(
         schedule, 16384, _H200_TOTAL, _H200_PLAN_ALLOC, keep_gib_per_1k_tok_per_call=(full_p, slid_p)

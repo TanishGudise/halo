@@ -1384,6 +1384,515 @@ class _FusedSigmoidGateLoraLinear(torch.autograd.Function):
         )
 
 
+@triton.jit(do_not_specialize=["seq_len", "heads", "width_units", "gate_stride_units"])
+def _sink_sigmoid_gate_mul_fwd_kernel(
+    raw_out_ptr,
+    share_ptr,
+    gate_ptr,
+    gated_ptr,
+    seq_len,
+    heads,
+    width_units,
+    gate_stride_units,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TILE_S: tl.constexpr,
+    EXACT_D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Fused ``((raw_out[b,h,s,d] * share[b,h,s]).to(bf16) * sigmoid(gate[b,s,h*D+d])).to(bf16)`` in one pass,
+    eliminating ``_SinkScaledTransposed``'s ``[B,S,H,D]`` allocation and saved ``a_2d`` copy (``-6.0 KiB/tok``)."""
+    s0 = tl.program_id(0).to(tl.int64) * TILE_S
+    bh = tl.program_id(1).to(tl.int64)
+    b = bh // heads
+    h = bh - b * heads
+    s_offs = s0 + tl.arange(0, TILE_S).to(tl.int64)
+    d_offs = tl.arange(0, BLOCK_D)
+    s_mask = s_offs < seq_len
+    d_mask = True if EXACT_D else (d_offs < HEAD_DIM)
+    mask = s_mask[:, None] if EXACT_D else (s_mask[:, None] & d_mask[None, :])
+
+    width = width_units * STRIDE_SCALE
+    gate_stride = gate_stride_units * STRIDE_SCALE
+    raw_offs = (bh * seq_len + s_offs[:, None]) * HEAD_DIM + d_offs[None, :]
+    raw = tl.load(raw_out_ptr + raw_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sh = tl.load(share_ptr + bh * seq_len + s_offs, mask=s_mask, other=0.0).to(tl.float32)
+    a = (raw * sh[:, None]).to(gated_ptr.dtype.element_ty).to(tl.float32)
+
+    tok = b * seq_len + s_offs[:, None]
+    col = h * HEAD_DIM + d_offs[None, :]
+    g = tl.load(gate_ptr + tok * gate_stride + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    gated = a * tl.sigmoid(g)
+    tl.store(gated_ptr + tok * width + col, gated, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["seq_len", "heads", "width_units", "gate_stride_units"])
+def _sink_sigmoid_gate_mul_bwd_recompute_kernel(
+    d_gated_ptr,
+    raw_out_ptr,
+    share_ptr,
+    gate_ptr,
+    d_raw_ptr,
+    d_share_ptr,
+    d_gate_ptr,
+    gated_ptr,
+    seq_len,
+    heads,
+    width_units,
+    gate_stride_units,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TILE_S: tl.constexpr,
+    EXACT_D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+    STORE_GATED: tl.constexpr = True,
+    NEED_D_RAW: tl.constexpr = True,
+    NEED_D_SHARE: tl.constexpr = True,
+):
+    """Single-pass fused backward for ``_FusedSinkSigmoidGateLoraLinear``: writes ``d_raw_out [B,H,S,D]``,
+    ``d_share [B,H,S]``, ``d_gate [N,H*D]`` and optional recomputed ``gated`` with zero atomics and 128-bit ``v4.b32``."""
+    s0 = tl.program_id(0).to(tl.int64) * TILE_S
+    bh = tl.program_id(1).to(tl.int64)
+    b = bh // heads
+    h = bh - b * heads
+    s_offs = s0 + tl.arange(0, TILE_S).to(tl.int64)
+    d_offs = tl.arange(0, BLOCK_D)
+    s_mask = s_offs < seq_len
+    d_mask = True if EXACT_D else (d_offs < HEAD_DIM)
+    mask = s_mask[:, None] if EXACT_D else (s_mask[:, None] & d_mask[None, :])
+
+    width = width_units * STRIDE_SCALE
+    gate_stride = gate_stride_units * STRIDE_SCALE
+    tok = b * seq_len + s_offs[:, None]
+    col = h * HEAD_DIM + d_offs[None, :]
+    raw_offs = (bh * seq_len + s_offs[:, None]) * HEAD_DIM + d_offs[None, :]
+
+    dg = tl.load(d_gated_ptr + tok * width + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    raw = tl.load(raw_out_ptr + raw_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sh = tl.load(share_ptr + bh * seq_len + s_offs, mask=s_mask, other=0.0).to(tl.float32)
+    g = tl.load(gate_ptr + tok * gate_stride + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    a = (raw * sh[:, None]).to(d_gated_ptr.dtype.element_ty).to(tl.float32)
+    sig = tl.sigmoid(g)
+    d_a = (dg * sig).to(d_gated_ptr.dtype.element_ty).to(tl.float32)
+
+    if NEED_D_RAW:
+        tl.store(d_raw_ptr + raw_offs, d_a * sh[:, None], mask=mask, eviction_policy="evict_first")
+    if NEED_D_SHARE:
+        prod = d_a * raw if EXACT_D else tl.where(mask, d_a * raw, 0.0)
+        tl.store(d_share_ptr + bh * seq_len + s_offs, tl.sum(prod, axis=1), mask=s_mask)
+    tl.store(d_gate_ptr + tok * width + col, dg * a * sig * (1.0 - sig), mask=mask, eviction_policy="evict_first")
+    if STORE_GATED:
+        tl.store(gated_ptr + tok * width + col, a * sig, mask=mask, eviction_policy="evict_first")
+
+
+class _FusedSinkSigmoidGateLoraLinear(torch.autograd.Function):
+    """Wave 11 single-autograd ``o_proj(((raw_out * sink_share).T) * sigmoid(gate_logits))`` sharing ``raw_out``
+    with attention (zero ``_SinkScaledTransposed`` allocation/copy, ``-6.0 KiB/tok`` per non-split call)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        raw_out: torch.Tensor,
+        sink_share: torch.Tensor,
+        gate_logits: torch.Tensor,
+        base_weight: torch.Tensor,
+        lora_a_weight: torch.Tensor | None,
+        lora_b_weight: torch.Tensor | None,
+        scaling: float,
+    ) -> torch.Tensor:
+        from halo.models.families.inkling2_sac import SAC_MIN_CONTRACTION, is_sac_active  # noqa: PLC0415
+
+        raw_c = raw_out.contiguous()
+        share_c = sink_share.contiguous()
+        batch, heads, seq_len, head_dim = raw_c.shape
+        width = heads * head_dim
+        n_rows = batch * seq_len
+        g_2d = _strided_rows(gate_logits)
+        gate_stride = g_2d.stride(0)
+        gated = torch.empty((n_rows, width), device=raw_c.device, dtype=raw_c.dtype)
+
+        block_d = triton.next_power_of_2(head_dim)
+        tile_s = max(1, min(8, 1024 // block_d))
+        stride_scale = (
+            8
+            if (
+                width % 8 == 0
+                and head_dim % 8 == 0
+                and gate_stride % 8 == 0
+                and raw_c.data_ptr() % 16 == 0
+                and g_2d.data_ptr() % 16 == 0
+            )
+            else 1
+        )
+        if n_rows > 0 and width > 0:
+            grid = (triton.cdiv(seq_len, tile_s), batch * heads)
+            _sink_sigmoid_gate_mul_fwd_kernel[grid](
+                raw_c,
+                share_c,
+                g_2d,
+                gated,
+                seq_len,
+                heads,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+                TILE_S=tile_s,
+                EXACT_D=(head_dim == block_d),
+                STRIDE_SCALE=stride_scale,
+                num_warps=4,
+            )
+
+        base_2d = torch.mm(gated, base_weight.t())
+        has_lora = lora_a_weight is not None and lora_b_weight is not None
+        h_a = None
+        if has_lora:
+            assert lora_a_weight is not None and lora_b_weight is not None
+            a_in = gated if gated.dtype == lora_a_weight.dtype else gated.to(lora_a_weight.dtype)
+            h_a = torch.mm(a_in, lora_a_weight.t())
+            h_a_b = h_a if h_a.dtype == base_2d.dtype else h_a.to(base_2d.dtype)
+            b_w = lora_b_weight if lora_b_weight.dtype == base_2d.dtype else lora_b_weight.to(base_2d.dtype)
+            sac_cached = is_sac_active() and width >= SAC_MIN_CONTRACTION
+            if sac_cached:
+                out_2d = torch.addmm(base_2d, h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+            else:
+                out_2d = base_2d.addmm_(h_a_b, b_w.t(), beta=1.0, alpha=float(scaling))
+        else:
+            out_2d = base_2d
+
+        ctx.scaling = float(scaling)
+        ctx.has_lora = has_lora
+        ctx.gate_shape = gate_logits.shape
+        ctx.block_d = block_d
+        ctx.tile_s = tile_s
+        ctx.stride_scale = stride_scale
+        ctx.save_for_backward(raw_c, share_c, g_2d, base_weight, lora_a_weight, lora_b_weight, h_a)
+        return out_2d.view(batch, seq_len, base_weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        raw_c, share_c, g_2d, base_w, lora_a, lora_b, h_a = ctx.saved_tensors
+        batch, heads, seq_len, head_dim = raw_c.shape
+        width = heads * head_dim
+        n_rows = batch * seq_len
+        g_out = grad_out.contiguous().view(n_rows, grad_out.shape[-1])
+        scaling = ctx.scaling
+
+        d_gated = torch.mm(g_out, base_w)
+        d_h_a = None
+        d_b = None
+        if ctx.has_lora:
+            b_g = lora_b if lora_b.dtype == g_out.dtype else lora_b.to(g_out.dtype)
+            d_h_a = torch.mm(g_out, b_g).mul_(scaling)
+            d_gated.addmm_(
+                d_h_a if d_h_a.dtype == d_gated.dtype else d_h_a.to(d_gated.dtype),
+                lora_a if lora_a.dtype == d_gated.dtype else lora_a.to(d_gated.dtype),
+                beta=1.0,
+                alpha=1.0,
+            )
+            if ctx.needs_input_grad[5]:
+                g_b = g_out if g_out.dtype == lora_b.dtype else g_out.to(lora_b.dtype)
+                h_b = h_a if h_a.dtype == lora_b.dtype else h_a.to(lora_b.dtype)
+                d_b = torch.mm(g_b.t(), h_b).mul_(scaling)
+
+        need_da = bool(ctx.has_lora and ctx.needs_input_grad[4])
+        need_d_raw = bool(ctx.needs_input_grad[0])
+        need_d_share = bool(ctx.needs_input_grad[1])
+        d_raw = torch.empty_like(raw_c) if need_d_raw else raw_c
+        d_share = torch.empty_like(share_c) if need_d_share else share_c
+        d_gate = torch.empty((n_rows, width), device=g_2d.device, dtype=g_2d.dtype)
+        gated_rec = torch.empty((n_rows, width), device=raw_c.device, dtype=raw_c.dtype) if need_da else d_gate
+        gate_stride = g_2d.stride(0)
+        stride_scale = ctx.stride_scale if d_gated.data_ptr() % 16 == 0 else 1
+        if n_rows > 0 and width > 0:
+            grid = (triton.cdiv(seq_len, ctx.tile_s), batch * heads)
+            _sink_sigmoid_gate_mul_bwd_recompute_kernel[grid](
+                d_gated,
+                raw_c,
+                share_c,
+                g_2d,
+                d_raw,
+                d_share,
+                d_gate,
+                gated_rec,
+                seq_len,
+                heads,
+                width // stride_scale,
+                gate_stride // stride_scale,
+                HEAD_DIM=head_dim,
+                BLOCK_D=ctx.block_d,
+                TILE_S=ctx.tile_s,
+                EXACT_D=(head_dim == ctx.block_d),
+                STRIDE_SCALE=stride_scale,
+                STORE_GATED=need_da,
+                NEED_D_RAW=need_d_raw,
+                NEED_D_SHARE=need_d_share,
+                num_warps=4,
+            )
+
+        d_a = None
+        if need_da and d_h_a is not None:
+            d_h_a_a = d_h_a if d_h_a.dtype == lora_a.dtype else d_h_a.to(lora_a.dtype)
+            x_a = gated_rec if gated_rec.dtype == lora_a.dtype else gated_rec.to(lora_a.dtype)
+            d_a = torch.mm(d_h_a_a.t(), x_a)
+
+        return (
+            d_raw if need_d_raw else None,
+            d_share if need_d_share else None,
+            d_gate.view(ctx.gate_shape),
+            None,
+            d_a,
+            d_b,
+            None,
+        )
+
+
+@triton.jit
+def _logaddexp(a, b):
+    """Exact IEEE ``log(exp(a) + exp(b))`` handling ``-inf`` safely with zero NaN intermediates."""
+    hi = tl.maximum(a, b)
+    lo = tl.minimum(a, b)
+    diff = tl.where(hi == float("-inf"), 0.0, lo - hi)
+    return tl.where(hi == float("-inf"), float("-inf"), hi + tl.log(1.0 + tl.exp(diff)))
+
+
+@triton.jit(
+    do_not_specialize=[
+        "seq_len",
+        "heads",
+        "extent",
+        "far_seq_len",
+        "sinks_stride_b",
+        "sinks_stride_h",
+        "sinks_stride_s",
+    ]
+)
+def _split_merge_fwd_kernel(
+    near_out_ptr,
+    near_lse_ptr,
+    far_out_ptr,
+    far_lse_ptr,
+    sinks_ptr,
+    out_ptr,
+    lse_ptr,
+    sink_share_ptr,
+    seq_len,
+    heads,
+    extent,
+    far_seq_len,
+    sinks_stride_b,
+    sinks_stride_h,
+    sinks_stride_s,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TILE_S: tl.constexpr,
+    EXACT_D: tl.constexpr,
+):
+    """Single-pass fused ``_SplitMerge`` forward merging near ``[B,H,S,D]``, far FA3 ``[B,S-E,H,D]``, and sinks
+    into ``out [B,S,H,D]``, ``lse [B,H,S]``, and ``sink_share [B,H,S]`` with zero fp32 intermediate sweeps."""
+    s0 = tl.program_id(0).to(tl.int64) * TILE_S
+    bh = tl.program_id(1).to(tl.int64)
+    b = bh // heads
+    h = bh - b * heads
+    s_offs = s0 + tl.arange(0, TILE_S).to(tl.int64)
+    d_offs = tl.arange(0, BLOCK_D)
+    s_mask = s_offs < seq_len
+    d_mask = True if EXACT_D else (d_offs < HEAD_DIM)
+    mask = s_mask[:, None] if EXACT_D else (s_mask[:, None] & d_mask[None, :])
+
+    lse_offs = bh * seq_len + s_offs
+    nl = tl.load(near_lse_ptr + lse_offs, mask=s_mask, other=float("-inf")).to(tl.float32)
+    sk_offs = b * sinks_stride_b + h * sinks_stride_h + s_offs * sinks_stride_s
+    sk = tl.load(sinks_ptr + sk_offs, mask=s_mask, other=float("-inf")).to(tl.float32)
+    lse_ns = _logaddexp(nl, sk)
+
+    far_mask_s = s_mask & (s_offs >= extent)
+    far_s = tl.where(far_mask_s, s_offs - extent, 0)
+    fl = tl.load(far_lse_ptr + bh * far_seq_len + far_s, mask=far_mask_s, other=float("-inf")).to(tl.float32)
+    lse_val = tl.where(far_mask_s, _logaddexp(lse_ns, fl), lse_ns)
+
+    w_near = tl.where(s_mask, tl.exp(nl - lse_val), 0.0)
+    w_far = tl.where(far_mask_s, tl.exp(fl - lse_val), 0.0)
+    s_share = tl.where(s_mask, tl.exp(sk - lse_val), 0.0)
+
+    tl.store(lse_ptr + lse_offs, lse_val, mask=s_mask)
+    tl.store(sink_share_ptr + lse_offs, s_share, mask=s_mask)
+
+    near_offs = (bh * seq_len + s_offs[:, None]) * HEAD_DIM + d_offs[None, :]
+    near_v = tl.load(near_out_ptr + near_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    merged = near_v * w_near[:, None]
+
+    if s0 + TILE_S > extent:
+        far_mask = far_mask_s[:, None] if EXACT_D else (far_mask_s[:, None] & d_mask[None, :])
+        far_offs = ((b * far_seq_len + far_s[:, None]) * heads + h) * HEAD_DIM + d_offs[None, :]
+        far_v = tl.load(far_out_ptr + far_offs, mask=far_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        merged = merged + far_v * w_far[:, None]
+
+    out_offs = ((b * seq_len + s_offs[:, None]) * heads + h) * HEAD_DIM + d_offs[None, :]
+    tl.store(out_ptr + out_offs, merged, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["seq_len", "heads"])
+def _split_merge_bwd_kernel(
+    grad_ptr,
+    out_ptr,
+    near_out_ptr,
+    near_lse_ptr,
+    lse_ptr,
+    sink_share_ptr,
+    grad_near_out_ptr,
+    grad_near_lse_ptr,
+    grad_sinks_ptr,
+    seq_len,
+    heads,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TILE_S: tl.constexpr,
+    EXACT_D: tl.constexpr,
+):
+    """Single-pass fused ``_SplitMerge`` backward computing ``grad_near_out``, ``grad_near_lse``, and ``grad_sinks``
+    in fp32 registers with zero intermediate fp32 allocations and 128-bit ``v4.b32`` streaming access."""
+    s0 = tl.program_id(0).to(tl.int64) * TILE_S
+    bh = tl.program_id(1).to(tl.int64)
+    b = bh // heads
+    h = bh - b * heads
+    s_offs = s0 + tl.arange(0, TILE_S).to(tl.int64)
+    d_offs = tl.arange(0, BLOCK_D)
+    s_mask = s_offs < seq_len
+    d_mask = True if EXACT_D else (d_offs < HEAD_DIM)
+    mask = s_mask[:, None] if EXACT_D else (s_mask[:, None] & d_mask[None, :])
+
+    lse_offs = bh * seq_len + s_offs
+    nl = tl.load(near_lse_ptr + lse_offs, mask=s_mask, other=0.0).to(tl.float32)
+    lv = tl.load(lse_ptr + lse_offs, mask=s_mask, other=0.0).to(tl.float32)
+    sh = tl.load(sink_share_ptr + lse_offs, mask=s_mask, other=0.0).to(tl.float32)
+    nw = tl.where(s_mask, tl.exp(nl - lv), 0.0)
+
+    bshd_offs = ((b * seq_len + s_offs[:, None]) * heads + h) * HEAD_DIM + d_offs[None, :]
+    bhsd_offs = (bh * seq_len + s_offs[:, None]) * HEAD_DIM + d_offs[None, :]
+    g = tl.load(grad_ptr + bshd_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    o = tl.load(out_ptr + bshd_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    no = tl.load(near_out_ptr + bhsd_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    tl.store(grad_near_out_ptr + bhsd_offs, g * nw[:, None], mask=mask, eviction_policy="evict_first")
+
+    go = g * o if EXACT_D else tl.where(mask, g * o, 0.0)
+    gno = g * no if EXACT_D else tl.where(mask, g * no, 0.0)
+    dot = tl.sum(go, axis=1)
+    near_dot = tl.sum(gno, axis=1)
+    tl.store(grad_near_lse_ptr + lse_offs, nw * (near_dot - dot), mask=s_mask)
+    tl.store(grad_sinks_ptr + lse_offs, -sh * dot, mask=s_mask)
+
+
+def fused_split_merge_fwd(
+    near_out: torch.Tensor,
+    near_lse: torch.Tensor,
+    far_out: torch.Tensor,
+    far_lse: torch.Tensor,
+    sinks: torch.Tensor,
+    extent: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass CUDA Triton merge for ``_SplitMerge.forward`` (exact fp32 math, zero fp32 intermediate sweeps)."""
+    near_c = near_out.contiguous()
+    near_lse_c = near_lse.contiguous()
+    far_c = far_out.contiguous()
+    far_lse_c = far_lse.contiguous()
+    sinks_3d = sinks.squeeze(-1)
+    batch, heads, seq_len, head_dim = near_c.shape
+    far_seq_len = far_c.shape[1]
+    out = torch.empty((batch, seq_len, heads, head_dim), device=near_c.device, dtype=near_c.dtype)
+    lse = torch.empty((batch, heads, seq_len), device=near_c.device, dtype=torch.float32)
+    sink_share = torch.empty((batch, heads, seq_len), device=near_c.device, dtype=torch.float32)
+    if batch and heads and seq_len and head_dim:
+        block_d = triton.next_power_of_2(head_dim)
+        tile_s = max(1, min(8, 1024 // block_d))
+        grid = (triton.cdiv(seq_len, tile_s), batch * heads)
+        _split_merge_fwd_kernel[grid](
+            near_c,
+            near_lse_c,
+            far_c,
+            far_lse_c,
+            sinks_3d,
+            out,
+            lse,
+            sink_share,
+            seq_len,
+            heads,
+            extent,
+            far_seq_len,
+            sinks_3d.stride(0),
+            sinks_3d.stride(1),
+            sinks_3d.stride(2),
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            TILE_S=tile_s,
+            EXACT_D=(head_dim == block_d),
+            num_warps=4,
+        )
+    return out, lse, sink_share
+
+
+def fused_split_merge_bwd(
+    grad: torch.Tensor,
+    out: torch.Tensor,
+    near_out: torch.Tensor,
+    near_lse: torch.Tensor,
+    lse: torch.Tensor,
+    sink_share: torch.Tensor,
+    sinks_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass CUDA Triton backward for ``_SplitMerge.backward`` (exact fp32 math, zero fp32 intermediate sweeps)."""
+    grad_c = grad.contiguous()
+    out_c = out.contiguous()
+    near_c = near_out.contiguous()
+    near_lse_c = near_lse.contiguous()
+    lse_c = lse.contiguous()
+    share_c = sink_share.contiguous()
+    batch, heads, seq_len, head_dim = near_c.shape
+    grad_near_out = torch.empty_like(near_c)
+    grad_near_lse = torch.empty((batch, heads, seq_len), device=near_c.device, dtype=torch.float32)
+    grad_sinks = torch.empty((batch, heads, seq_len), device=near_c.device, dtype=sinks_dtype)
+    if batch and heads and seq_len and head_dim:
+        block_d = triton.next_power_of_2(head_dim)
+        tile_s = max(1, min(8, 1024 // block_d))
+        grid = (triton.cdiv(seq_len, tile_s), batch * heads)
+        _split_merge_bwd_kernel[grid](
+            grad_c,
+            out_c,
+            near_c,
+            near_lse_c,
+            lse_c,
+            share_c,
+            grad_near_out,
+            grad_near_lse,
+            grad_sinks,
+            seq_len,
+            heads,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            TILE_S=tile_s,
+            EXACT_D=(head_dim == block_d),
+            num_warps=4,
+        )
+    return grad_near_out, grad_near_lse, grad_sinks.unsqueeze(-1)
+
+
+def fused_sink_sigmoid_gate_lora_linear(
+    raw_out: torch.Tensor,
+    sink_share: torch.Tensor,
+    gate_logits: torch.Tensor,
+    base_weight: torch.Tensor,
+    lora_a_weight: torch.Tensor | None,
+    lora_b_weight: torch.Tensor | None,
+    scaling: float,
+) -> torch.Tensor:
+    """Fused ``o_proj(((raw_out * sink_share).T) * sigmoid(gate_logits))`` sharing ``raw_out`` with attention."""
+    return _FusedSinkSigmoidGateLoraLinear.apply(
+        raw_out, sink_share, gate_logits, base_weight, lora_a_weight, lora_b_weight, float(scaling)
+    )
+
+
 def fused_sigmoid_gate_lora_linear(
     attn_output: torch.Tensor,
     gate_logits: torch.Tensor,

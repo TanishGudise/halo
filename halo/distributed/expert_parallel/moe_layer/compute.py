@@ -11,12 +11,17 @@ from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, _glu_backward_weighted_dot, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    frozen_moe_glu_down_unpermute,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -172,6 +177,24 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    if device.type == "cuda" and self._can_use_adjoint_frozen_moe_unpermute(dtype):
+                        half_w = width // 2
+                        g_buf = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype)
+                        u_buf = torch.zeros((_WARMUP_TOKENS, half_w), device=device, dtype=dtype)
+                        w_buf = torch.ones((_WARMUP_TOKENS,), device=device, dtype=dtype)
+                        dg_buf = torch.empty_like(g_buf)
+                        assert isinstance(self._fused_glu_mul, GluCombine)
+                        for compute_dw in (True, False):
+                            _glu_backward_weighted_dot(
+                                g_buf[:, :half_w],
+                                g_buf[:, half_w:],
+                                u_buf,
+                                w_buf,
+                                dg_buf[:, :half_w],
+                                dg_buf[:, half_w:],
+                                self._fused_glu_mul,
+                                compute_dw=compute_dw,
+                            )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -233,6 +256,36 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _can_use_adjoint_frozen_moe_unpermute(self, output_dtype: torch.dtype) -> bool:
+        """True when ``GLU -> frozen down_proj grouped_mm -> MoEWeightedUnpermute`` can run through the zero-save
+        adjoint identity (``-36 KiB/tok`` per call, zero extra GEMMs) without changing forward or SAC semantics."""
+        if not (
+            self._stores_fused_glu
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and fused_glu_enabled()
+            and self._lowp is None
+            and not getattr(self, "has_frozen_banks", False)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and getattr(self, "down_proj_bias", None) is None
+        ):
+            return False
+        if self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs:
+            return False
+        down_w = getattr(self, "down_proj", None)
+        if (
+            down_w is None
+            or not isinstance(down_w, torch.Tensor)
+            or down_w.ndim != 3
+            or down_w.requires_grad
+            or down_w.dtype != output_dtype
+            or hasattr(down_w, "to_local")
+        ):
+            return False
+        # Preserve SAC's MUST_SAVE contract if a model's expert intermediate width reaches SAC_MIN_CONTRACTION.
+        from halo.models.families.inkling2_sac import SAC_MIN_CONTRACTION, is_sac_active  # noqa: PLC0415
+
+        return not (is_sac_active() and down_w.shape[1] >= SAC_MIN_CONTRACTION)
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -247,6 +300,19 @@ class EPExpertComputeMixin:
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
+
+        if self._can_use_adjoint_frozen_moe_unpermute(output_dtype):
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            return frozen_moe_glu_down_unpermute(
+                gate_up,
+                self.down_proj,
+                offs,
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                self._fused_glu_mul,
+            )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)

@@ -33,8 +33,9 @@ from halo.kernels.inkling2_ops import (
     fused_sigmoid_gate_lora_linear,
     fused_sigmoid_gate_mul,
     fused_sigmoid_topk_renorm,
+    fused_sink_sigmoid_gate_lora_linear,
 )
-from halo.models.attention.inkling2_relative_flex import relative_logits
+from halo.models.attention.inkling2_relative_flex import deferred_sink_scope, relative_logits
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
 from halo.runtime.ranks import is_global_main_process
 
@@ -452,31 +453,56 @@ def _try_fused_attention(
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
         self.config._attn_implementation, eager_attention_forward
     )
-    attn_output, attn_weights = attention_interface(
-        self,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        dropout=0.0 if not self.training else self.attention_dropout,
-        scaling=self.scaling,
-        sliding_window=self.sliding_window,
-        position_bias=position_bias,
-        sinks=sinks,
-        **kwargs,
-    )
-
-    attn_output = attn_output.reshape(*input_shape, -1)
     if o_spec.base_weight.is_cuda:
-        out = fused_sigmoid_gate_lora_linear(
-            attn_output,
-            gate_logits,
-            o_spec.base_weight,
-            o_spec.lora_a,
-            o_spec.lora_b,
-            o_spec.scaling,
-        )
+        with deferred_sink_scope() as deferred_sink:
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                position_bias=position_bias,
+                sinks=sinks,
+                **kwargs,
+            )
+        if deferred_sink.raw_out is not None and deferred_sink.sink_share is not None:
+            out = fused_sink_sigmoid_gate_lora_linear(
+                deferred_sink.raw_out,
+                deferred_sink.sink_share,
+                gate_logits,
+                o_spec.base_weight,
+                o_spec.lora_a,
+                o_spec.lora_b,
+                o_spec.scaling,
+            )
+        else:
+            attn_output = attn_output.reshape(*input_shape, -1)
+            out = fused_sigmoid_gate_lora_linear(
+                attn_output,
+                gate_logits,
+                o_spec.base_weight,
+                o_spec.lora_a,
+                o_spec.lora_b,
+                o_spec.scaling,
+            )
     else:
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            position_bias=position_bias,
+            sinks=sinks,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1)
         gated = fused_sigmoid_gate_mul(attn_output, gate_logits)
         out = _apply_single_spec(gated, o_spec)
     _log_once(

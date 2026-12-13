@@ -305,6 +305,112 @@ def _glu_bwd_kernel(
         tl.store(dup_ptr + rows[:, None] * stride_dup + cols[None, :], dup, mask=mask, eviction_policy="evict_first")
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_bwd_weighted_dot_kernel(
+    gate_ptr,
+    up_ptr,
+    u_ptr,
+    weights_ptr,
+    dgate_ptr,
+    dup_ptr,
+    dw_ptr,
+    n_rows,
+    width_units,
+    stride_gate_units,
+    stride_up_units,
+    stride_dgate_units,
+    stride_dup_units,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    TILE_R: tl.constexpr,
+    EXACT_W: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr = 1,
+):
+    """Fused adjoint backward for frozen-expert ``GLU -> down_proj -> MoEWeightedUnpermute``:
+    reads ``u = g_perm @ W_down^T`` once, scales ``dout = w * u`` for ``(dgate, dup)`` and simultaneously
+    accumulates exact fp32 ``dw[r] = <u[r], act(gate[r], up[r])> = <g_perm[r], expert_out[r]>`` with zero atomics."""
+    row0 = tl.program_id(0).to(tl.int64) * TILE_R
+    rows = row0 + tl.arange(0, TILE_R).to(tl.int64)
+    row_mask = rows < n_rows
+    width = width_units * STRIDE_SCALE
+    stride_gate = stride_gate_units * STRIDE_SCALE
+    stride_up = stride_up_units * STRIDE_SCALE
+    stride_dgate = stride_dgate_units * STRIDE_SCALE
+    stride_dup = stride_dup_units * STRIDE_SCALE
+
+    w = tl.load(weights_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
+    dot_acc = tl.zeros((TILE_R, BLOCK_M), dtype=tl.float32)
+    c_offs = tl.arange(0, BLOCK_M)
+    for c0 in range(0, width, BLOCK_M):
+        cols = c0 + c_offs
+        col_mask = True if EXACT_W else (cols < width)
+        mask = row_mask[:, None] if EXACT_W else (row_mask[:, None] & col_mask[None, :])
+        gate = tl.load(
+            gate_ptr + rows[:, None] * stride_gate + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        up = tl.load(
+            up_ptr + rows[:, None] * stride_up + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        u = tl.load(
+            u_ptr + rows[:, None] * width + cols[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        dout = u * w[:, None]
+        if ACTIVATION == 0:
+            sigmoid = tl.sigmoid(gate)
+            activated = gate * sigmoid
+            act_val = activated * up
+            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+            dup = dout * activated
+        elif ACTIVATION == 1:
+            activated, tanh_inner = _gelu_tanh_terms(gate)
+            act_val = activated * up
+            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+            dgate = dout * up * activation_grad
+            dup = dout * activated
+        elif ACTIVATION == 3:
+            capped_gate, sigmoid, capped_up, tanh_gate, tanh_up = _softcapped_swiglu_terms(gate, up, alpha, limit)
+            act_val = capped_gate * sigmoid * capped_up
+            dgate = (
+                dout * capped_up * ((1.0 - tanh_gate * tanh_gate) * sigmoid + capped_gate * sigmoid * (1.0 - sigmoid))
+            )
+            dup = dout * capped_gate * sigmoid * (1.0 - tanh_up * tanh_up)
+        else:
+            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            act_val = activated * up_g
+            dglu = s + gate_a * alpha * s * (1.0 - s)
+            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+            dgate = dout * up_g * dglu * gate_in
+            dup = dout * activated * up_in
+        if COMPUTE_DW:
+            if EXACT_W:
+                dot_acc += u * act_val
+            else:
+                dot_acc += tl.where(col_mask[None, :], u * act_val, 0.0)
+        tl.store(
+            dgate_ptr + rows[:, None] * stride_dgate + cols[None, :], dgate, mask=mask, eviction_policy="evict_first"
+        )
+        tl.store(dup_ptr + rows[:, None] * stride_dup + cols[None, :], dup, mask=mask, eviction_policy="evict_first")
+
+    if COMPUTE_DW:
+        tl.store(dw_ptr + rows, tl.sum(dot_acc, axis=1), mask=row_mask)
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()
@@ -380,6 +486,65 @@ def _glu_backward(
         **_kernel_args(combine),
         **tile,
     )
+
+
+def _glu_backward_weighted_dot(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    u: torch.Tensor,
+    weights: torch.Tensor,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    combine: GluCombine,
+    *,
+    compute_dw: bool,
+) -> torch.Tensor | None:
+    """Fused adjoint GLU backward + exact fp32 ``dw[r] = <u[r], act(gate[r], up[r])>``."""
+    n_rows, width = gate.shape
+    dw = torch.empty(n_rows if compute_dw else 0, device=gate.device, dtype=torch.float32) if compute_dw else None
+    if n_rows == 0 or width == 0:
+        if dw is not None:
+            dw.zero_()
+        return dw
+    u_2d = u.contiguous().view(n_rows, width)
+    w_c = weights.contiguous().view(n_rows)
+    block_m = 128
+    tile_r = 8
+    stride_scale = _glu_stride_scale(
+        width,
+        gate,
+        up,
+        u_2d,
+        dgate,
+        dup,
+        gate.stride(0),
+        up.stride(0),
+        dgate.stride(0),
+        dup.stride(0),
+    )
+    _glu_bwd_weighted_dot_kernel[(triton.cdiv(n_rows, tile_r),)](
+        gate,
+        up,
+        u_2d,
+        w_c,
+        dgate,
+        dup,
+        dw if dw is not None else w_c,
+        n_rows,
+        width // stride_scale,
+        gate.stride(0) // stride_scale,
+        up.stride(0) // stride_scale,
+        dgate.stride(0) // stride_scale,
+        dup.stride(0) // stride_scale,
+        COMPUTE_DW=compute_dw,
+        BLOCK_M=block_m,
+        TILE_R=tile_r,
+        EXACT_W=(width % block_m == 0),
+        STRIDE_SCALE=stride_scale,
+        num_warps=4,
+        **_kernel_args(combine),
+    )
+    return dw
 
 
 class _FusedGLU(torch.autograd.Function):

@@ -232,13 +232,13 @@ _H200_PLAN_ALLOC = int(49.3 * _GIB)
 # compact MessageGate gate_in on 24 looped calls, -0.844 GiB/1k deferred checkpointed message_input):
 # (uncheckpointed, selective, attention kept, expected true peak GiB).
 _WAVE9_EXPECTED_PEAKS = {
-    (1, 1024): (48, 0, 0, 58.5),
-    (1, 2048): (48, 0, 0, 66.5),
-    (1, 4096): (48, 0, 0, 82.4),
-    (1, 8192): (48, 0, 0, 114.2),
-    (5, 4096): (0, 48, 48, 131.5),
-    (16, 1024): (12, 36, 36, 131.1),
-    (2, 8192): (12, 36, 36, 131.1),
+    (1, 1024): (48, 0, 0, 56.0),
+    (1, 2048): (48, 0, 0, 62.5),
+    (1, 4096): (48, 0, 0, 75.5),
+    (1, 8192): (48, 0, 0, 101.0),
+    (5, 4096): (2, 46, 46, 131.5),
+    (16, 1024): (21, 27, 27, 130.0),
+    (2, 8192): (21, 27, 27, 130.0),
 }
 _WAVE9_KEPT_GIB_PER_1K_TOK = 16.8 * 1024 * 1024 / _GIB * 1.15
 
@@ -279,7 +279,7 @@ def test_select_skip_gc_calls_h200_and_80gb_profiles():
     schedule = _mini_48_call_schedule()
     full_indices = {i for i, is_full in enumerate(schedule) if is_full}
     safety = wave1._DEFAULT_GC_SAFETY_GIB
-    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 48, 16384: 28, 20480: 22, 32768: 12}
+    expected = {1024: 48, 2048: 48, 4096: 48, 8192: 48, 16384: 37, 20480: 29, 32768: 16}
     for n_tokens, count in expected.items():
         chosen = wave1._select_skip_gc_calls(schedule, n_tokens, _H200_TOTAL, _H200_PLAN_ALLOC, safety_gib=safety)
         assert len(chosen) == count, n_tokens

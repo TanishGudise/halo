@@ -11,6 +11,7 @@ import itertools
 import logging
 import threading
 import weakref
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
@@ -191,6 +192,28 @@ class AttentionKeep:
 
 
 _keep_state = threading.local()
+_deferred_sink_state = threading.local()
+
+
+@dataclass
+class DeferredSink:
+    """Holds ``(raw_out [B,H,S,D], sink_share [B,H,S])`` when the caller fuses sink scaling into ``o_proj``."""
+
+    raw_out: torch.Tensor | None = None
+    sink_share: torch.Tensor | None = None
+
+
+@contextlib.contextmanager
+def deferred_sink_scope():
+    """Allow non-split ``inkling2_relative_flex`` calls to hand ``(raw_out, sink_share)`` directly to a fused
+    sink+sigmoid-gate+``o_proj`` kernel without allocating ``_SinkScaledTransposed``'s ``[B,S,H,D]`` buffer."""
+    holder = DeferredSink()
+    prev = getattr(_deferred_sink_state, "holder", None)
+    _deferred_sink_state.holder = holder
+    try:
+        yield holder
+    finally:
+        _deferred_sink_state.holder = prev
 
 
 @contextlib.contextmanager
@@ -445,7 +468,13 @@ def inkling2_relative_flex_attention(
             keep.record(out, lse)
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    return _SinkScaledTransposed.apply(out.to(query.dtype), sink_share), None
+    out_q = out.to(query.dtype)
+    deferred = getattr(_deferred_sink_state, "holder", None)
+    if deferred is not None and out_q.is_cuda and out_q.dtype == torch.bfloat16:
+        deferred.raw_out = out_q
+        deferred.sink_share = sink_share
+        return out_q, None
+    return _SinkScaledTransposed.apply(out_q, sink_share), None
 
 
 class _SinkScaledTransposed(torch.autograd.Function):
@@ -724,17 +753,22 @@ class _SplitMerge(torch.autograd.Function):
         far_k = key.transpose(1, 2)[:, : length - extent]
         far_v = value.transpose(1, 2)[:, : length - extent]
         far_out, far_lse, *_ = forward(far_q, far_k, far_v, softmax_scale=scale, causal=True)
-        sink = sinks.squeeze(-1).float()
-        lse = torch.logaddexp(near_lse.float(), sink)
-        lse[..., extent:] = torch.logaddexp(lse[..., extent:], far_lse)
-        merged = near_out.float() * torch.exp(near_lse - lse).unsqueeze(-1)
-        merged = merged.transpose(1, 2).contiguous()
-        far_weight = torch.exp(far_lse - lse[..., extent:]).transpose(1, 2).unsqueeze(-1)
-        merged[:, extent:] += far_out.float() * far_weight
-        out = merged.to(near_out.dtype)
-        # The sinks' share of each softmax, not the sinks: they are a view of the packed projection's output (about
-        # 13 KiB a token at Mini's dims), which saving them would hold through the backward under kept attention.
-        sink_share = torch.exp(sink - lse)
+        if near_out.is_cuda:
+            from halo.kernels.inkling2_ops import fused_split_merge_fwd  # noqa: PLC0415
+
+            out, lse, sink_share = fused_split_merge_fwd(near_out, near_lse, far_out, far_lse, sinks, extent)
+        else:
+            sink = sinks.squeeze(-1).float()
+            lse = torch.logaddexp(near_lse.float(), sink)
+            lse[..., extent:] = torch.logaddexp(lse[..., extent:], far_lse)
+            merged = near_out.float() * torch.exp(near_lse - lse).unsqueeze(-1)
+            merged = merged.transpose(1, 2).contiguous()
+            far_weight = torch.exp(far_lse - lse[..., extent:]).transpose(1, 2).unsqueeze(-1)
+            merged[:, extent:] += far_out.float() * far_weight
+            out = merged.to(near_out.dtype)
+            # The sinks' share of each softmax, not the sinks: they are a view of the packed projection's output (about
+            # 13 KiB a token at Mini's dims), which saving them would hold through the backward under kept attention.
+            sink_share = torch.exp(sink - lse)
         ctx.save_for_backward(near_out, near_lse, query, key, value, sink_share, out, lse)
         ctx.scale, ctx.extent, ctx.sinks_dtype = scale, extent, sinks.dtype
         return out
@@ -745,12 +779,19 @@ class _SplitMerge(torch.autograd.Function):
         _, backward = _far_kernels(query.device, query.dtype)
         extent, length = ctx.extent, query.shape[2]
         grad = grad.contiguous()
-        grad_f = grad.float().transpose(1, 2)  # [batch, heads, seq, head_dim]
-        dot = (grad_f * out.float().transpose(1, 2)).sum(-1)
-        near_weight = torch.exp(near_lse - lse)
-        grad_near_out = (grad_f * near_weight.unsqueeze(-1)).to(near_out.dtype)
-        grad_near_lse = near_weight * ((grad_f * near_out.float()).sum(-1) - dot)
-        grad_sinks = (-sink_share * dot).unsqueeze(-1).to(ctx.sinks_dtype)
+        if grad.is_cuda:
+            from halo.kernels.inkling2_ops import fused_split_merge_bwd  # noqa: PLC0415
+
+            grad_near_out, grad_near_lse, grad_sinks = fused_split_merge_bwd(
+                grad, out, near_out, near_lse, lse, sink_share, ctx.sinks_dtype
+            )
+        else:
+            grad_f = grad.float().transpose(1, 2)  # [batch, heads, seq, head_dim]
+            dot = (grad_f * out.float().transpose(1, 2)).sum(-1)
+            near_weight = torch.exp(near_lse - lse)
+            grad_near_out = (grad_f * near_weight.unsqueeze(-1)).to(near_out.dtype)
+            grad_near_lse = near_weight * ((grad_f * near_out.float()).sum(-1) - dot)
+            grad_sinks = (-sink_share * dot).unsqueeze(-1).to(ctx.sinks_dtype)
         far_q = query.transpose(1, 2)[:, extent:]
         far_k = key.transpose(1, 2)[:, : length - extent]
         far_v = value.transpose(1, 2)[:, : length - extent]

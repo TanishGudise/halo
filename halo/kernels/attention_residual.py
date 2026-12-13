@@ -293,10 +293,11 @@ class _AttentionResidual(torch.autograd.Function):
 
 
 def _columns_gram(stack_pad: int, query_pad: int) -> int:
-    """Sweep width for the Gram-matrix fused ``AttentionResidual + RMSNorm->bf16`` forward kernel (``STACK_PAD <= 4``):
-    keeps ``gram`` (``S*S*B``) + ``dots`` (``S*Q*B``) inside 32 floats/thread at 4 warps (0 B spills on sm_90a)."""
+    """Sweep width for the Gram-matrix fused ``AttentionResidual + RMSNorm->bf16`` forward kernel (``STACK_PAD <= 8``):
+    keeps ``gram`` (``S*S*B``) + ``dots`` (``S*Q*B``) inside 32-48 floats/thread at 4 warps (0 B spills on sm_90a)."""
     per_column = stack_pad * (stack_pad + query_pad)
-    return min(256, max(32, 1 << ((_ACCUMULATOR // per_column).bit_length() - 1)))
+    cap = 64 if stack_pad >= 8 else 256
+    return min(cap, max(32, 1 << ((_ACCUMULATOR // per_column).bit_length() - 1)))
 
 
 @triton.jit(do_not_specialize=["n_finished", "n_queries", "hidden_units"])
@@ -548,7 +549,7 @@ class _AttentionResidualRMSNormCast(torch.autograd.Function):
         return dblocks, dpartial, dqueries, None, None, None, None, None
 
 
-_MAX_FUSED_NORM_STACK_PAD = 4
+_MAX_FUSED_NORM_STACK_PAD = 8
 
 
 def attention_residual_rms_norm_cast(

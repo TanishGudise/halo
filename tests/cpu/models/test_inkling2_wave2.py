@@ -1346,11 +1346,99 @@ def test_all_inkling2_and_moe_triton_kernels_compile_sm90_ptx():
             {"BLOCK": 1024, "STRIDE_SCALE": 8, "STORE_GATED": True},
             4,
         ),
+        # Wave 11 kernels (fused sink+sigmoid+o_proj + fused SplitMerge)
+        (
+            "sink_sigmoid_gate_mul_fwd",
+            inkling2_ops._sink_sigmoid_gate_mul_fwd_kernel,
+            {
+                "raw_out_ptr": "*bf16",
+                "share_ptr": "*fp32",
+                "gate_ptr": "*bf16",
+                "gated_ptr": "*bf16",
+                "seq_len": "i32",
+                "heads": "i32",
+                "width_units": "i32",
+                "gate_stride_units": "i32",
+            },
+            {"HEAD_DIM": 128, "BLOCK_D": 128, "TILE_S": 8, "EXACT_D": True, "STRIDE_SCALE": 8},
+            4,
+        ),
+        (
+            "sink_sigmoid_gate_mul_bwd_recompute",
+            inkling2_ops._sink_sigmoid_gate_mul_bwd_recompute_kernel,
+            {
+                "d_gated_ptr": "*bf16",
+                "raw_out_ptr": "*bf16",
+                "share_ptr": "*fp32",
+                "gate_ptr": "*bf16",
+                "d_raw_ptr": "*bf16",
+                "d_share_ptr": "*fp32",
+                "d_gate_ptr": "*bf16",
+                "gated_ptr": "*bf16",
+                "seq_len": "i32",
+                "heads": "i32",
+                "width_units": "i32",
+                "gate_stride_units": "i32",
+            },
+            {
+                "HEAD_DIM": 128,
+                "BLOCK_D": 128,
+                "TILE_S": 8,
+                "EXACT_D": True,
+                "STRIDE_SCALE": 8,
+                "STORE_GATED": True,
+                "NEED_D_RAW": True,
+                "NEED_D_SHARE": True,
+            },
+            4,
+        ),
+        (
+            "split_merge_fwd",
+            inkling2_ops._split_merge_fwd_kernel,
+            {
+                "near_out_ptr": "*bf16",
+                "near_lse_ptr": "*fp32",
+                "far_out_ptr": "*bf16",
+                "far_lse_ptr": "*fp32",
+                "sinks_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "lse_ptr": "*fp32",
+                "sink_share_ptr": "*fp32",
+                "seq_len": "i32",
+                "heads": "i32",
+                "extent": "i32",
+                "far_seq_len": "i32",
+                "sinks_stride_b": "i32",
+                "sinks_stride_h": "i32",
+                "sinks_stride_s": "i32",
+            },
+            {"HEAD_DIM": 128, "BLOCK_D": 128, "TILE_S": 8, "EXACT_D": True},
+            4,
+        ),
+        (
+            "split_merge_bwd",
+            inkling2_ops._split_merge_bwd_kernel,
+            {
+                "grad_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "near_out_ptr": "*bf16",
+                "near_lse_ptr": "*fp32",
+                "lse_ptr": "*fp32",
+                "sink_share_ptr": "*fp32",
+                "grad_near_out_ptr": "*bf16",
+                "grad_near_lse_ptr": "*fp32",
+                "grad_sinks_ptr": "*bf16",
+                "seq_len": "i32",
+                "heads": "i32",
+            },
+            {"HEAD_DIM": 128, "BLOCK_D": 128, "TILE_S": 8, "EXACT_D": True},
+            4,
+        ),
     ]
 
     # Assert every standalone @triton.jit kernel across all 4 modules is covered.
     tested_fns = {fn for _, fn, _, _, _ in specs}
-    helper_only = {moe_route_sort._block_slots, inkling2_ops._round_to_bf16}
+    helper_only = {moe_route_sort._block_slots, inkling2_ops._round_to_bf16, inkling2_ops._logaddexp}
     for mod in (inkling2_conv, inkling2_ops, moe_permute, moe_route_sort):
         for attr_name, obj in vars(mod).items():
             if isinstance(obj, JITFunction) and obj not in helper_only:
