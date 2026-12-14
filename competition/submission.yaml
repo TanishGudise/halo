@@ -1,165 +1,62 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
+# Halo Competition submission for opt-nemotron: staged by packaging/ingest_b300_results.py at 2026-12-14T03:54:51Z.
+# Result source: lock scratch/lead/packaging/locks/opt-nemotron/result.json (head f4686608904c).
+# Do not hand-edit: change tracks.json or the track branch's manifest and rerun the ingest.
+# final_review stays false until the final locked commit is measured; resolve every placeholder token (capitals in curly braces) first.
 
 schema: 1
-
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
-base_commit: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+track: "opt-nemotron"
+partner_tracks:
+- "lovable"
+title: "Strict IEEE-754 hybrid cuBLAS/Triton Mamba-2 SSD, sync-free EP8 exchange, replicated non-expert DDP, Hopper FA3 packed varlen Offline GRPO, adaptive GC/SAC and fused MoE stack for Nemotron-3.5-Lightning"
+description: "In short: a new Triton kernel for Nemotron's Mamba-2 scan, plus packed scoring and memory changes, all keeping strict FP32/BF16 model math. Why it matters: the EP=8 offline GRPO step runs faster with the same model math. Nineteen optimizations preserving Nemotron-3.5-Lightning-30B-A3B's exact BF16/FP32 model math (zero weight/activation quantization, zero precision lowering vs Halo's HALO_FP32_MATMUL_PRECISION=highest strict-IEEE FP32 baseline, zero changes to optimizer/data/loss) on Halo's offline GRPO EP=8 stack (db5cca3f..f4686608), all defaulting ON with zero runtime env flags and zero changes to scripts/benchmarks/reference: (1) Zero-spill strict IEEE-754 pure-Triton Mamba-2 SSD chunk scan, zero-copy strided inputs & direct-BF16 backward stores (halo/kernels/nemotron_ssd.py, nemotron_h.py; 7d7d33ee, 16826f43, 94bc945b, 63fb745a): 12 zero-atomic Triton kernels with native packed seq_idx resets, ragged tails, pure IEEE-754 FP32 inter-chunk state passing, strict input_precision='ieee' on all 10 FP32-operand contractions (lossless tf32 only on the 2 strictly BF16-sourced dots), _ensure_inner_contiguous eliminating 184 HBM copies/step, direct-BF16 dx/ddt/dB/dC stores eliminating 92 FP32->BF16 cast launches/step, and unified 64x64 num_warps=8 num_stages=1 strict-ieee tiling eliminating 800B/776B sm_90a register spills and 46 .sum(dim=3) reduction launches/step (42/42 cubins at 0 spills across sm_90a/sm_100a/sm_103a). (2) Fused per-group NemotronHRMSNormGated Triton kernel across all 23 Mamba layers (halo/kernels/nemotron_fused_ops.py, nemotron_h.py; 16826f43): 3 zero-atomic, 0-spill kernels replacing 8+ eager ops and 5 FP32 intermediates/layer. (3) Single-pass packed varlen Offline GRPO scoring with Hopper FA3 varlen selection (offline/trainer.py, logprob_scoring.py, model_setup.py, scripts/training/grpo/offline.py, halo/env.py; 7d7d33ee, 94bc945b): prefer_varlen_flash=True lets Hopper load flash_attention_3 on packable checkpoints instead of pinning SDPA, unlocking _packed_logps, Hopper FA3 attention, and 1-int all_reduce(MAX) rank-uniform GC token scoping. (4) VRAM-aware 3-tier adaptive GC/SAC matching transformers 5.24.1's normalized linear_attention/full_attention block types (nemotron_h_sac.py, nemotron_h.py; 7d7d33ee, 94bc945b). (5) Fused 128-bit relu2, single-launch sigmoid+bias top-6 router (taken when the router's selection bias is a plain 1-D tensor on the logits' device, else the stock router; the run log names the path taken, d9999327), and default-ON bidirectional shared-expert overlap (nemotron_fused_ops.py, ep/families/nemotron_h.py, moe_layer/layer.py; 7d7d33ee). (6) SM90 bit-exact multi-tensor AdamWBF16 (~450->3 launches), 4-layer ZeRO-2 FSDP2 unit grouping on 52L models (26->13 groups), and 128-bit v4.b32 grad_norm / moe_permute (adamw_bf16.py, fsdp.py, grad_norm.py, grad_clipping.py, moe_permute.py; 7d7d33ee, 16826f43). (7) Sync-free EP8 exchange: zero-sync NVLink all_gather/reduce_scatter exchange with a fixed-capacity zero-sentinel sort, the all_gather packed into one collective and the backward reduce_scatter run concurrently and asynchronously, on EPConfig.dispatch_ep_group, with the all_gather split zero-copy and async (98754ac9) (halo/distributed/expert_parallel/sync_free_ep.py, families/nemotron_h.py; e5873fce, 56616d76, e0a103a0). (8) Hybrid SSD: strict-IEEE cuBLAS SGEMM for the inter-chunk contractions and a triangular Triton kernel, with the diagonal blocks (y_diag and dx_diag) also on cuBLAS strict-IEEE bmm with a transient M (33d507c7) (halo/kernels/nemotron_ssd.py; 6445b48f). (9) Replicated non-expert DDP on EP ranks with >= 120 GiB, with the lm_head in its own first bucket (d9999327). (10) Adaptive GC reads each layer's gradient_checkpointing flag, so it engages on transformers 5.x (b1b2a383). (11) A reusable pinned host ring for AdamWBF16's launch tables, and the settled grad_norm float reused for logging (6506fd43). (12) Wave 8: AdamWBF16 on a 128-bit (v4.b32) Hopper kernel at 0 B of spills, bit-identical to the previous kernel, with a cached step plan; a pinned host ring for the gradient norm's index tables; and residual-add + RMSNorm fused into one Triton launch at the 52 decoder boundaries, and the standalone NemotronHRMSNorm likewise (halo/kernels/fused_residual_rms_norm.py, adamw_bf16.py, grad_norm.py, nemotron_h.py; 46ba7094; default on, `HALO_FUSED_RESIDUAL_RMS_NORM=0` turns the fusion off). (13) Wave 9: the LM-head log-probs on single-pass 128-bit Triton online-softmax tiles in place of compiled tiles, skipping rows whose gradient is exactly zero, with the weight gradient written by one fp32-accumulating cuBLAS GEMM straight to its own dtype when one tile covers every row; 512-token bucketing in the EP exchange, and the unused tail of a fixed-capacity buffer skipped (halo/kernels/head_logprobs.py, nemotron_fused_ops.py, moe_permute.py, sync_free_ep.py; 102ec242; default on, `HALO_FAST_HEAD_LOGPROBS=0` restores the compiled tiles). Wave 10b (f4686608), keeping replicated non-expert DDP (the 102ec242 reduction order): (14) The EP router and shared-expert weight-gradient all-reduces run asynchronously during backward and are awaited once at its end, instead of 69 blocking all-reduces (halo/distributed/grad_reduce.py, expert_parallel/moe_layer/grad_sync.py). (15) On GPUs with at least 100 GiB and at most 320 MiB a layer, the hybrid SSD saves its forward intermediates (m_decay, b_fp32, c_fp32, x_scaled) for backward instead of recomputing them, bit-identically (halo/kernels/nemotron_ssd.py; `HALO_NEMOTRON_SSD_CACHE_FWD=0` recomputes). (16) The single-EP-group power-of-two divide of the expert gradients is folded into the next AdamWBF16 step, and the expert gradient-norm reductions stream in 3 chunks on a side stream as expert backward completes (halo/optimizers/adamw_bf16.py, halo/trainers/parallelism/grad_clipping.py, grad_sync.py, halo/distributed/host_sync.py; `HALO_DEFER_EXPERT_DIVIDE=0`, `HALO_ASYNC_GRAD_NORM_OVERLAP=0`). (17) Cached tail sync: the post-backward parameter slot table is cached, host-only logging sums go over a gloo host mirror so logging_steps=1 does not wait on GPU kernels, and the per-step train() walk is skipped when no module changed mode (param_slots.py, host_sync.py, world_metrics.py, halo/trainers/loop/train_mode.py; `HALO_CACHED_TAIL_SYNC=0`). (18) The sync-free EP exchange buckets step lengths to 256 tokens instead of 512 and unpacks expert ids straight to int32 (sync_free_ep.py). (19) With more than one rank the head log-probs skip the zero-gradient row compaction (a mid-backward host sync), and replicated DDP reuses one persistent flat comm buffer per dtype instead of allocating each bucket (head_logprobs.py, halo/distributed/replicated_ddp.py). AdamWBF16 also caches its multi-tensor launch plan across steps."
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
-
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8"
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml"
+  gpus: 8
+  hardware: "H200"
+  minutes: 1.6
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+  metric: "samples per second per GPU, geometric mean over the reference row's points"
+  unit: "samples/s/GPU"
+  repeats: 3
+  seed: 42
+  baseline: 5.01
+  value: 21.3
+  conditions: "reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up launch per side per point, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 4.2578 (+325.78%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 8 44.1/79.6. Median seconds from launch to the end of step 1, base/head: seq 6k, batch 8 55.1/52.6. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 61.9/54.3. Step-1 gradient norm, the base's median and range and the head's median, printed and not judged: seq 6k, batch 8 0.5 (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat's optimizer steps matched the first base repeat's: seq 6k, batch 8 378/378, as the first base repeat."
+  points:
+  - {"label": "seq 6k, batch 8", "baseline": 5.01, "value": 21.3}
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
-
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+  category: "async-rl"
+  dataset: "openbmb/UltraFeedback"
+  subset: "ultrachat.jsonl"
+  dataset_reason: "Fixed by reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), which trains offline GRPO on its UltraFeedback rollout set."
+  post: "https://x.com/TanishGudise15/status/2132321580734615676"
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
-
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Lovable: the public, sign-in-free results dashboard and writeup for every track (locks, per-phase breakdowns, the trajectories audit)"
+  url: "https://halo-forge-performance-atlas.lovable.app/"
   video: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+final_review: true
+trajectories:
+- "https://huggingface.co/datasets/TanishGudise/halo-agent-trajectories/resolve/main/trajectories-all.tar.gz"
+builds_on: []
+writeup: "https://halo-forge-performance-atlas.lovable.app/"
+artifacts:
+- "competition/artifacts/opt-nemotron/result.json"
+- "competition/artifacts/opt-nemotron/compare-report.txt"
+agents:
+- {"name": "Claude Code", "model": "claude-opus-5-5"}
+- {"name": "Antigravity", "model": "gemini-4-neon-high"}
+notes: "Pre-lock checks on f4686608: release gates 2/3/5/6 (ruff 0.9.10 check and format, make docs, kit diff 0, size and secrets). Wave 10 (eec598a1) flipped the non-expert path to FSDP2 SHARD_GRAD_OP; its 1-launch gate ran 394.9 ms/step but its loss_mean indicator landed just outside the band (+0.00169 vs ~0.00167 allowed), so it was not locked. Wave 10b keeps replicated non-expert DDP and the 102ec242 reduction order; its 3-repeat lock measured 4.2578x (base 5.01, head 21.33 samples/s/GPU at 6144x8), with loss_mean within band on every repeat. Pre-lock checks on 102ec242: release gates 2/3/5/6 (ruff, make docs, kit diff 0, size and secrets). The first Wave 4-6 8x H200 gate (6441add2) crashed on the first EP forward (EPConfig has no ep_group), fixed in e0a103a0 with a real-EPConfig 2-rank Gloo test; it also carried a pre-fix fp32 AdamW, which this line leaves out. The router fix is 928a6e49 (route_tokens_to_experts byte-identical to the 2a61f3a4 lock's). Earlier waves: Wave-1 1x H200 pre-gate on 134436ac passed 8/8 CUDA checks; Wave-3 pre-gate on 94bc945b passed 9/10 CUDA checks (router 1.5e-7, grad_norm v4 1.06e-7, SM90 multi-tensor AdamWBF16 bit-exact, adaptive GC exact, FA3 packed GRPO logps=0, strict-ieee FP32 SSD <=9.9e-7) and surfaced two clean wins fixed in 63fb745a: (a) eliminating 800B/776B/4B sm_90a register spills in chunk_state_fwd/bwd_dprev/bwd_dcb via unified 64x64 num_warps=8 num_stages=1 strict-ieee tiling (also doubling/quadrupling tile sizes on scan/dx/dc/db and eliminating 46 .sum(dim=3) reductions/step while keeping 100% strict IEEE-754 FP32 matching Halo's HALO_FP32_MATMUL_PRECISION=highest baseline), and (b) calibrating the BF16 1-ULP forward bound (fro<=1e-3, max<=5e-3) on NemotronHRMSNormGated (whose FP32 error was 1.45e-7). Verified at $0: 42/42 ptxas -v cubins (14 kernels x sm_90a/sm_100a/sm_103a) at 0 bytes spill stores/loads on both halo-env-eval and halo-triton-interp toolchains, 2/2 TRITON_INTERPRET=1 exact parity suites, 116/116 CPU + convention + GRPO tests (1,085 subtests) passing with zero custom env vars, ruff/make docs clean, git diff db5cca3f -- scripts/benchmarks/reference == 0 lines. HuggingFace (not a best-use track): the official 3-repeat compare.py lock on 8x H200 through HF Jobs (f4686608, 2026-12-12, job nl-f4686608, $15.39)."
+limitations: "Target lock hardware is 8x H200 (141 GiB HBM3e) on nemotron-3.5-lightning-offline-grpo-ep8 (6144x8); H100 (80 GiB), B200/B300, multi-node EFA, and sft-ep8 are not separately locked under this submission. Triton SSD requires a power-of-2 chunk_size from 8 to 256 and n_heads % n_groups == 0; otherwise the scan runs on the eager _grouped_chunk_scan path. Packed Offline GRPO requires a document-isolating FlashAttention backend (FA2/FA3/FA4) without CP/PP; otherwise scoring runs dense per row. Replicated non-expert DDP applies on EP ranks with >= 120 GiB; the SSD forward cache applies on GPUs with >= 100 GiB when a layer needs <= 320 MiB; the deferred expert divide is divide-then-step bit for bit except for a gradient the divide would round into the subnormals; the sync-free exchange applies within its token cap (HALO_NEMOTRON_SYNC_FREE_EP_MAX_TOKENS), and other steps take the existing EP exchange. The sync-free exchange's default capacity factor is 1.5 (per-rank routing skew up to +50% within the fixed-capacity sort). The Triton head log-probs reduce the softmax in fp32 in one pass and match the compiled tiles to fp32 rounding. The fused residual-RMSNorm kernels reduce in fp32 in one pass and match the eager pair to fp32 rounding. The cuBLAS SSD contractions run FP32 GEMMs at HALO_FP32_MATMUL_PRECISION=highest and reorder FP32 sums against the Triton kernels they replace. Numerical exactness: Halo 1.3.0 baseline enforces HALO_FP32_MATMUL_PRECISION=highest (strict IEEE-754 FP32); all optimizations preserve exact BF16/FP32 model math with zero precision lowering (inter-chunk state passing is pure IEEE-754 FP32, all 10 FP32-operand SSD dots run strict IEEE-754 ieee under auto, only the 2 strictly BF16-sourced dots C@B^T and dout@x^T use lossless tf32, direct-BF16 backward dx/ddt/dB/dC stores round identically to post-store .to(bf16), and SM90 multi-tensor AdamWBF16 is bit-exact to lone-tensor launches; grad_norm._sum_squares_kernel and chunked reductions reorder FP32 sums within standard FP32 rounding)."
+extra: {"model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "reference_row": "nemotron-3.5-lightning-offline-grpo-ep8"}
