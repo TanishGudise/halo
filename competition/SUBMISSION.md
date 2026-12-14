@@ -9,34 +9,51 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): weight-sync
 - Reference row (optimization tracks): muse-glimmer-30b-weight-sync-fsdp2
-- Best-use tracks: none
+- Best-use tracks: modal, lovable
 - Team lead: @TanishGudise
-- Branch of the public fork that holds the final code: opt-meta
+- Branch of the public fork that holds the final code: submit/opt-meta
 
 ## What changed and why
 
-Four model-agnostic optimizations accelerate Halo's trainer-to-vLLM weight push while keeping all training forward, backward, and optimizer math bit-identical to `base_commit`. (1) **Multi-buffer async vLLM streaming** (`halo/weight_sync/clients/vllm.py`, `packed_broadcast.py`, `bounded_waits.py`, `clients/base.py`): pre-declares up to 64 GiB per `/update_weights` RPC instead of ~60 sequential 1 GiB RPCs, overlaps `/pause` + `/start_weight_update` with first-buffer gathering, offloads double-buffered NCCL broadcasts onto a bounded per-sync worker thread with zero-copy contiguous views, lowers `bounded_event_sync` polling ceiling to 100 us, and reuses a keep-alive HTTP session for single-shot RPCs. (2) **Pipelined 1 GiB FSDP2 gather** (`halo/trainers/grpo/rollout/weight_gather.py`, `weight_push.py`): coalesces 1D `Shard(0)` FSDP2 parameters into 1 GiB `broadcast_cat_to_rank` collectives pipelined `ahead=2` on `collective_side_stream` and unpacks into contiguous buffers so downstream packing copies zero bytes. (3) **Bit-exact incremental dirty-skip** (`halo/trainers/grpo/rollout/weight_dirty_tracker.py`): tracks rank-agreed `_version`/storage fingerprints across confirmed syncs to the same live vLLM session, skipping untouched sub-towers (809 frozen vision-tower and projector tensors = 3.84 GB on Muse-Glimmer-30B) while preserving atomic reload groups and falling back to 100% full pushes on step 1, failure, or server restart. (4) **Static sync metadata caching and collapsed sync-boundary collectives** (`WeakKeyDictionary` layout cache and single `all_reduce` for flush status + session rotation).
+In short: the trainer streams its weights to the vLLM server through one pre-declared update and a background broadcast thread, instead of one blocking request per chunk. Why it matters: online RL spends less time waiting on weight syncs, and the training forward, backward and optimizer math stay bit-identical to the base commit. Model-agnostic optimizations to Halo's trainer-to-vLLM weight push (db5cca3f..db9e7317), leaving the training forward, backward and optimizer math bit-identical to base_commit. (1) Multi-buffer manifest streaming with a bounded async broadcast worker (halo/weight_sync/clients/vllm.py, halo/weight_sync/transport/packed_broadcast.py, halo/weight_sync/transport/bounded_waits.py, halo/weight_sync/clients/base.py): one /update_weights RPC pre-declares up to 64 GiB of weights instead of one synchronous RPC per 1 GiB chunk, the session open (/pause + /start_weight_update) overlaps the first gathers, a strictly joined per-sync worker thread runs the NCCL broadcasts, and the packed geometry is set by HALO_WEIGHT_SYNC_PACKED_MB and HALO_WEIGHT_SYNC_PACKED_BUFFERS, which the trainer sends to the engine at /init_weight_transfer_engine. (2) Direct-to-buffer FSDP2 gather (halo/trainers/grpo/rollout/weight_gather.py, halo/trainers/grpo/rollout/weight_push.py): each batch of 1D Shard(0) parameters is gathered with grouped point-to-point sends straight into its slot of the packed send buffer on the forwarding rank (HALO_WEIGHT_SYNC_DIRECT_GATHER, on by default), batches are cut where the packed vLLM buffers close so packing copies nothing, and gathers run ahead of the batch being sent up to a byte cap (HALO_WEIGHT_SYNC_DENSE_AHEAD_MB) and the free memory. (3) Bit-exact incremental dirty-skip (halo/trainers/grpo/rollout/weight_dirty_tracker.py): rank-agreed parameter _version/storage fingerprints across confirmed pushes to the same live vLLM session skip unchanged tensors (on Muse-Glimmer-30B, 809 of 1,436 dense parameters every step after the first), with atomic reload groups and a full push on the first sync, after any failure and after a server restart. (4) Fewer round trips at the sync boundary: the engine identity read runs during the dirty-skip vote, each manifest slice's declaration is encoded once and reused, the static sync layout is cached, and the flush-error and session-rotation checks share one all_reduce. (5) Wave 2 (774c449d): on a training round the next push's engine open (identity read, /pause, /start_weight_update) starts right after generation, alongside the loss, backward and optimizer step, and the push adopts it; it is HTTP only and reads no tensor (HALO_WEIGHT_SYNC_EARLY_OPEN, on by default, governs when a synchronous push opens the update). Each gather batch lands in one coalesced slab through 128-bit Triton pack and scatter kernels with a scoped scratch buffer, so no batch allocates; the topology and manifest are cached, the exit vote is one pinned host all_reduce, and Python's thread switch interval is lowered while a push streams and restored after (halo/weight_sync/clients/vllm.py, halo/trainers/grpo/rollout/weight_gather.py, weight_push.py). (6) Wave 2b (db9e7317): the packed broadcasts run on default-priority streams with a 3-buffer ring that matches vLLM's 3-buffer receive ring, which removes a bimodal drain where most steps serialized the NCCL send and the engine's load (halo/weight_sync/clients/vllm.py, halo/weight_sync/transport/packed_broadcast.py). On muse-glimmer-30b-weight-sync-fsdp2 (3x B300) the official 3-repeat compare.py rl lock measured 1.47 -> 6.38 syncs/s (4.3465x) with every kit check passing. Its interleaved base ran faster than the e543473e lock's (1.47 vs 0.89 syncs/s), so the gain is quoted against this lock's own base; head to head across the two locks, a push went from 0.326 to 0.157 s.
 
 ## Result
 
-Official `compare.py rl muse-glimmer-30b-weight-sync-fsdp2 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32` on 3x NVIDIA B300 (1 vLLM server GPU + 2 FSDP2 trainer GPUs, `public.ecr.aws/whitecircle/halo:blackwell` and `halo:vllm-0.32.0`, 20 steps, seed 42, 3 interleaved repeats per side, `kit_modified: false`): **0.939 → 2.96 syncs/s**, a **3.149x (+214.90%)** speedup (median push time **1065.5 ms → 338.4 ms**, +/-1.9 ms spread across head repeats).
+`compare.py` on the reference row `muse-glimmer-30b-weight-sync-fsdp2`, 3 interleaved repeats per side, seed 42, 3 GPUs (head `db9e7317e0ad`). Headline weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file: 1.47 without the change, 6.38 with it (syncs/s).
 
-| Point | Base syncs/s | Head syncs/s | Speedup | Checks |
-|---|---|---|---|---|
-| steps 3 to 20 | 0.939 | 2.96 | 3.149x (+214.90%) | workload ok, reward ok, logprob_gap ok, generation_length ok |
+| Point | Base syncs/s | Head syncs/s |
+|---|---|---|
+| steps 3 to 20 | 1.47 | 6.38 |
 
-- **Per-repeat push medians (steps 3 to 20):** base `1062.9 / 1091.9 / 1065.5 ms` (rewards `0.9236 / 0.9097 / 0.7292`); head `338.4 / 340.0 / 336.1 ms` (rewards `0.8542 / 0.9028 / 0.9792`).
-- **Bit-exact live push gate (`test_weight_push_exact.py --family muse_glimmer --backend vllm`, `HALO_TEST_PUSH_EXACT_FRESH=1`):** **10/10 PASS** (`unchanged/max = 0.0`, `unchanged/differ = 0`, `restored_after_scaling/max = 0.0`, `restored_after_the_real_step/max = 0.0`, `server_answers_after_the_close = PASS`).
+The `result:` block as `compare.py report` printed it, unchanged (`competition/artifacts/opt-meta/compare-report.txt`):
+
+```yaml
+result:
+  metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
+  unit: syncs/s
+  repeats: 3
+  seed: 42
+  baseline: 1.47
+  value: 6.38
+  conditions: 'reference row muse-glimmer-30b-weight-sync-fsdp2 (scripts/benchmarks/reference/rows.yaml), 20 steps on 3 GPUs,
+    each launch scored by rl_metrics.py, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain
+    4.3465 (+334.65%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: workload, reward, logprob_gap, generation_length.'
+  points:
+  - label: steps 3 to 20
+    baseline: 1.47
+    value: 6.38
+```
 
 ## How to reproduce
 
-Start a fresh `halo:vllm-0.32.0` server on GPU 0 per `scripts/benchmarks/reference/rows.yaml` (`muse-glimmer-30b-weight-sync-fsdp2`), wait for `/health`, then run on GPUs 1 and 2:
+Start a fresh `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0` server on GPU 0 per `scripts/benchmarks/reference/rows.yaml` (`muse-glimmer-30b-weight-sync-fsdp2`), wait for `/health`, then run on GPUs 1 and 2:
 
 ```bash
 torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --output_dir=checkpoints/opt-meta-sync-$(date +%s)
 ```
 
-Each launch writes a new git-ignored directory `checkpoints/opt-meta-sync-<unix time>`. Requires 3x B300 GPUs. In the measured run a launch took about 10 minutes with the fresh server's restart (the trainer itself 6.5 to 9.5 minutes, the restart 3.1 to 3.4), on a warm model cache, so the rerun's 2 base + 2 head launches take about 40 minutes. The README lists this row among those whose four launches take more than 30 minutes and allows 2 repeats per side through `competition/relaxed_repeats.py`; the result above is at 3. Score each interleaved base/head launch with `base_commit`'s `scripts/benchmarks/reference/rl_metrics.py grpo-online <launch_dir> --sync --config scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --gpus 3 --log <launch_dir>/log/run.log --out <launch_dir>/sync_result.json --tree <measured_tree>`, where `<launch_dir>` is that launch's directory, and aggregate 3 repeats per side with `python scripts/benchmarks/reference/compare.py rl muse-glimmer-30b-weight-sync-fsdp2`. The measured run's `result.json` and report are in `competition/artifacts/opt-meta/`.
+Each launch writes a new git-ignored directory `checkpoints/opt-meta-sync-<unix time>`. It needs 3x B300. In the lock a head launch took 7.7 minutes at the median from server start to its score; the README notes that four launches of this row take more than 30 minutes.
 
 ## What it builds on
 
@@ -44,12 +61,22 @@ Nothing beyond Halo at `base_commit` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`
 
 ## Limits
 
-- Measured on 3x B300 only; Muse-Glimmer-30B peaks at ~192 GiB/trainer GPU (>180 GiB B200), and H100/H200/multi-node EFA/SGLang were not benchmarked on this row.
-- Multi-buffer manifest streaming targets vLLM's packed NCCL receiver; SGLang and `fp8_block` pushes fall back to the existing path.
-- Incremental dirty-skip relies on PyTorch `_version`/storage tracking (call `clear_confirmed_sync_state` after out-of-band `.data` writes); step 1 always pushes 100% of parameters, and the remaining ~338 ms floor is set by 2-GPU NVLink broadcast plus fixed `halo:vllm-0.32.0` `load_weights`/layerwise-reload time.
+- Measured on 3x B300 only; in the lock nvidia-smi peaked at 248.8 GiB on the vLLM GPU and 231.1 GiB on a trainer GPU, and H100, H200, B200, multi-node and SGLang were not benchmarked on this row.
+- Manifest streaming and the direct gather target vLLM's packed NCCL receiver; SGLang and `fp8_block` pushes take the existing path, and `HALO_WEIGHT_SYNC_DIRECT_GATHER=0` restores the coalesced broadcast.
+- Dirty-skip relies on PyTorch `_version`/storage tracking (call `clear_confirmed_sync_state` after an out-of-band `.data` write); the first sync always pushes every parameter.
+- The engine open is pre-opened during the training step on training rounds and opens in line on others (a non-streaming push, a failed pre-open, or a generation that reaches the engine first).
+- The packed ring holds 3 buffers by default; `HALO_WEIGHT_SYNC_PACKED_BUFFERS=2` restores the 2-buffer ring.
+
+## Platforms used
+
+| Platform | What ran there and how much |
+|---|---|
+| Modal | Every 3x B300 measurement for this track (the gates, the bit-exact push test and the official 3-repeat compare.py rl lock); the lock run (db9e7317, 2026-12-12, app ap-umw5ZkXMTx8XIm9Y9LT0Vl) billed $23.39 |
+| HuggingFace (not a best-use track) | The scrubbed agent trajectories archive linked in `trajectories` |
+| Lovable | The public, sign-in-free results dashboard and writeup for every track (locks, per-phase breakdowns, the trajectories audit) |
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: @TanishGudise, 2026-12-05
+- Rules read and accepted by: @TanishGudise, 2026-12-01 (solo, no collaborators)

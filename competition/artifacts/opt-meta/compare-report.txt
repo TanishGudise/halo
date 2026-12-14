@@ -1,21 +1,21 @@
-muse-glimmer-30b-weight-sync-fsdp2: base db5cca3f2f52, head c7daee02e833
+muse-glimmer-30b-weight-sync-fsdp2: base db5cca3f2f52, head db9e7317e0ad
 point                         base syncs/s        head syncs/s  speedup  checks
-steps 3 to 20                        0.939                2.96    3.149  workload ok, reward ok, logprob_gap ok, generation_length ok
-gain (geometric mean over 1 of 1 points): 3.149 (+214.9%, 1 points outside noise)
+steps 3 to 20                         1.47                6.38    4.347  workload ok, reward ok, logprob_gap ok, generation_length ok
+gain (geometric mean over 1 of 1 points): 4.347 (+334.7%, 1 points outside noise)
 
 result:
   metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
   unit: syncs/s
   repeats: 3
   seed: 42
-  baseline: 0.939
-  value: 2.96
+  baseline: 1.47
+  value: 6.38
   conditions: 'reference row muse-glimmer-30b-weight-sync-fsdp2 (scripts/benchmarks/reference/rows.yaml), 20 steps on 3 GPUs,
     each launch scored by rl_metrics.py, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain
-    3.1490 (+214.90%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as
+    4.3465 (+334.65%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as
     1.0 (none). Not measured: none. Checks passed on every repeat: workload, reward, logprob_gap, generation_length.'
   points:
   - label: steps 3 to 20
-    baseline: 0.939
-    value: 2.96
+    baseline: 1.47
+    value: 6.38
 
