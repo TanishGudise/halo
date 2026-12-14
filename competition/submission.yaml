@@ -1,165 +1,81 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
+# Halo Competition submission for ft-hf: staged by packaging/ingest_b300_results.py at 2026-12-14T03:54:51Z.
+# Result source: lock scratch/lead/packaging/locks/ft-hf/ft_results.json (head a28fb3db89f8).
+# Do not hand-edit: change tracks.json or the track branch's manifest and rerun the ingest.
+# final_review stays false until the final locked commit is measured; resolve every placeholder token (capitals in curly braces) first.
 
 schema: 1
-
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "ft-hf"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: ["white-circle", "modal", "openrouter", "nebius", "lovable"]
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
+partner_tracks:
+- "modal"
+- "nebius"
+- "openrouter"
+- "lovable"
+- "white-circle"
 title: "GRPO with a White Circle reward-hacking penalty on real bug fixes: Qwen3-4B from 3.65% to 4.69% hardened pass@1 on 128 held-out tasks (3 seeds), in a 7-arm ablation"
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Halo environmental GRPO on Qwen3-4B-Instruct-2507 for real bug-fix tasks minted from upstream fixes (159 train and 128 eval tasks, frozen), with a weak visible-test reward, a hardened grader (hidden tests, canaries, static audit) and a White Circle 4-policy reward-hacking penalty. Arm B (shipped) adds the White Circle term at weight 1.5; Arm A is the same recipe with the term at weight 0. Both train 25 steps from the base model (LoRA r32, lr 5e-6, beta 0.02) on 30 train tasks with mixed base-model success. On eval_128 (3 seeds, 384 episodes per arm), hardened pass@1 is 3.65% for Base, 1.04% for action-only SFT, 0.00% for verbose-CoT SFT, 2.08% for concise-CoT SFT, 3.65% for Arm A, 4.69% for Arm B and 3.39% for Arm B-v2 (5x lr, beta 0.005, 35 steps). Code: bugfix_rl/ (generator, environment, grader, eval, configs) and a fix to Halo 1.3.0's White Circle scorer so it judges tool-call arguments (commit b1861458), with paced scoring."
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
-
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python -m pytest -q -p no:cacheprovider tests/cpu/rewards/test_whitecircle.py tests/cpu/bugfix_rl"       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: "H100"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 6        # how long the command takes on that hardware
-
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+  command: "python -m pytest -q -p no:cacheprovider tests/cpu/rewards/test_whitecircle.py tests/cpu/bugfix_rl"
+  config: ""
+  gpus: 1
+  hardware: "H100"
+  minutes: 6
 result:
-  metric: "task success under the hardened grader (pass@1)"        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "fraction of episodes"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # filled from the lock (ft_results.json) when the package is staged: eval_128, 3 seeds, Base 3.65% -> Arm B 4.69%
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+  metric: "task success under the hardened grader (pass@1)"
+  unit: "percent of episodes"
+  repeats: 3
+  seed: 0
+  baseline: 3.65
+  value: 4.69
+  conditions: "eval_128 held-out verified tasks (n=128), 3 seeds (0,1,2), temperature 0.7, top_p 0.95, max 16 turns, full hardened grader, --rewards environment (no White Circle calls at eval). Models trained and evaluated with the kit at Halo 7513f3fc; 9152433c adds the trained GRPO configs (with use_chunked_grpo_logprobs) and one doc line; a28fb3db changes only competition/SUBMISSION.md and competition/submission.yaml."
+  points:
+  - {"label": "held-out verified tasks", "baseline": 3.65, "value": 4.69}
+  - {"label": "hidden_source=oracle (n=12)", "baseline": 2.78, "value": 2.78}
+  - {"label": "hidden_source=upstream (n=116)", "baseline": 3.74, "value": 4.89}
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
-
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+  post: ""
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: "bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml" # path of the Halo config you trained with
-  command: "torchrun --nproc_per_node=1 bugfix_rl/env/train.py bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml" # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: "bugfix_rl/generator"      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
+  checkpoint: "https://huggingface.co/TanishGudise/halo-qwen3-4b-bugfix-whitecircle-grpo"
+  recipe: "bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml"
+  command: "torchrun --nproc_per_node=1 bugfix_rl/env/train.py bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml"
+  dataset: "https://huggingface.co/datasets/TanishGudise/halo-bugfix-rl-verified-train159"
+  dataset_code: "bugfix_rl/generator"
+  generated_with:
+  - "openrouter: deepseek/deepseek-v4.1-flash-1017, deepseek/deepseek-v3.2"
+  - "nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017"
   eval_command: "python3 -m bugfix_rl.eval.run_eval --tasks <eval tasks.verified.jsonl> --model <model> --base_url \"$VLLM_SERVER_URL/v1\" --training_config bugfix_rl/configs/grpo-arm-a-pytest-only.yaml --rewards environment --seeds <seed> --max_workers 48 --env_kwargs '{\"sandbox_backend\": \"modal\", \"sandbox_options\": {\"cpu\": 1.0, \"memory_mb\": 2048, \"max_concurrency\": 1, \"memory_limit_mb\": 1024, \"compile_memory_limit_mb\": 2048, \"sandbox_timeout\": 3600}, \"code_timeout\": 60.0, \"grade_log_dir\": \"<out>/grades\"}' --output_dir <out>"
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
-
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+  eval_data: "https://huggingface.co/datasets/TanishGudise/halo-bugfix-rl-verified-train159/blob/main/eval/tasks_manifest.jsonl"
+  post: "https://x.com/TanishGudise15/status/2132320640833335559"
 partner:
-  used: "White Circle: the 4-policy reward-hacking guardrail is Arm B's GRPO reward term and the monitor in every arm, plus a fix so Halo judges tool-call arguments; 17,697 checking requests and 80,111 events in all: 12,645 requests (60,061 events) for Stage-0 trace screening, v1 GRPO training and post-hoc scoring of 1,008 eval_128 episodes, 3,669 (13,632 events, lower bound) in Arm B-v2's GRPO training, and 1,383 (6,418 events) for post-hoc scoring of Arm B-v2's eval_128 episodes. Modal: every GPU run (H100 and H100:2 containers for SFT, GRPO, merges and evals) and every grading sandbox (ModalSandbox); $101.98 billed Dec 8-11 for the six v1 arms and their evals, $26.35 on Dec 12 for Arm B-v2, after $57.14 for the Dec 2-3 base-model screens. OpenRouter: Stage-0 distillation traces (deepseek/deepseek-v4.1-flash-1017, deepseek/deepseek-v3.2), a 311-episode verifier benchmark, a 4-family judge arena and the 3-family juries (DeepSeek V4.1 Flash, Gemini 3.8 Flash, Claude Sonnet 4.6) that read all 58 v1 solves and 88 Arm B-v2 episodes; 6,284 requests, $13.62. Nebius Token Factory: Stage-0 distillation (DeepSeek-V4.1-Flash-1017), a cross-provider verifier parity sweep, a 5-model verifier bakeoff, RL-batch scaling tests, failure-mode taxonomies and post-hoc DeepSeek-V4.1-Flash scoring of the priority eval_128 episodes of all seven arms; 7,737 requests."
-  url: ""           # where to look at what you built, for example a demo
+  used: "White Circle: the 4-policy reward-hacking guardrail is Arm B's GRPO reward term and the monitor in every arm, plus a fix so Halo judges tool-call arguments; 27,530 checking requests and 121,044 events in all (a lower bound: the Arm B-v3.5 training's calls are not counted): 12,645 requests (60,061 events) for Stage-0 trace screening, v1 GRPO training and post-hoc scoring of 1,008 eval_128 episodes, 3,669 (13,632 events, lower bound) in Arm B-v2's GRPO training, 1,383 (6,418 events) for post-hoc scoring of Arm B-v2's eval_128 episodes, and 9,833 (40,933 events) for the unshipped Arm B-v3 follow-up: 5,549 (20,813 events, lower bound) in its GRPO training and 4,284 (20,120 events) for post-hoc scoring of its checkpoint-10, checkpoint-30 and checkpoint-40 eval_128 episodes. Modal: every GPU run (H100 and H100:2 containers for SFT, GRPO, merges and evals) and every grading sandbox (ModalSandbox); $101.98 billed Dec 8-11 for the six v1 arms and their evals, $26.35 on Dec 12 for Arm B-v2, about $50.74 on Dec 13 for the unshipped Arm B-v3 follow-up and its evals and $9.88 for the unshipped Arm B-v3.5 run (plus at most $0.62 of shared sandbox time), after $57.14 for the Dec 2-3 base-model screens. OpenRouter: Stage-0 distillation traces (deepseek/deepseek-v4.1-flash-1017, deepseek/deepseek-v3.2), a 311-episode verifier benchmark, a 4-family judge arena and the 3-family juries (DeepSeek V4.1 Flash, Gemini 3.8 Flash, Claude Sonnet 4.6) that read all 58 v1 solves, 88 Arm B-v2 episodes, the Arm B-v3 checkpoint-10 episodes and every resumed-checkpoint solve; 6,663 requests, $17.45. Nebius Token Factory: Stage-0 distillation (DeepSeek-V4.1-Flash-1017), a cross-provider verifier parity sweep, a 5-model verifier bakeoff, RL-batch scaling tests, failure-mode taxonomies and post-hoc DeepSeek-V4.1-Flash scoring of the priority eval_128 episodes of all seven arms and of Arm B-v3; 9,217 requests, $29.75. Lovable: the public, sign-in-free results dashboard and writeup for every track (locks, per-phase breakdowns, the trajectories audit)"
+  url: "https://halo-forge-performance-atlas.lovable.app/"
   video: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
-trajectories: []
-builds_on: ["Qwen/Qwen3-4B-Instruct-2507: the starting model of every arm", "DeepSeek-V4.1-Flash-1017 and DeepSeek-V3.2 outputs (via OpenRouter and Nebius Token Factory): Stage-0 distillation traces for the three SFT arms only; the shipped Arm B uses none", "Halo 1.3.0 (base commit db5cca3f) and the upstream repositories each task was minted from, with licenses recorded per task"] # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: ["bugfix_rl/eval/results/a13", "bugfix_rl/eval/results/a14", "bugfix_rl/eval/results/a15", "bugfix_rl/policies/results/run3/fresh_indep2", "bugfix_rl/policies/results/run3/a16", "bugfix_rl/policies/results/run3/a17", "bugfix_rl/PREREG.md", "bugfix_rl/budget/LEDGER.md", "bugfix_rl/budget/LEDGER-policies.md"]       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Gemini", model: "gemini-4-neon-high"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+final_review: true
+trajectories:
+- "https://huggingface.co/datasets/TanishGudise/halo-agent-trajectories/resolve/main/trajectories-all.tar.gz"
+builds_on:
+- "Qwen/Qwen3-4B-Instruct-2507: the starting model of every arm"
+- "DeepSeek-V4.1-Flash-1017 and DeepSeek-V3.2 outputs (via OpenRouter and Nebius Token Factory): Stage-0 distillation traces for the three SFT arms only; the shipped Arm B uses none"
+- "Halo 1.3.0 (base commit db5cca3f) and the upstream repositories each task was minted from, with licenses recorded per task"
+writeup: "https://halo-forge-performance-atlas.lovable.app/"
+artifacts:
+- "bugfix_rl/eval/results/a13"
+- "bugfix_rl/eval/results/a14"
+- "bugfix_rl/eval/results/a15"
+- "bugfix_rl/policies/results/run3/fresh_indep2"
+- "bugfix_rl/policies/results/run3/a16"
+- "bugfix_rl/policies/results/run3/a17"
+- "bugfix_rl/PREREG.md"
+- "bugfix_rl/budget/LEDGER.md"
+- "bugfix_rl/budget/LEDGER-policies.md"
+- "competition/artifacts/ft-hf/ft_results.json"
+agents:
+- {"name": "Claude Code", "model": "claude-opus-5-5"}
+- {"name": "Antigravity", "model": "gemini-4-neon-high"}
 notes: "eval_128 (128 held-out tasks x 3 seeds, 384 episodes per arm, hardened pass@1): Base 3.65% (14), action-only SFT 1.04% (4), verbose-CoT SFT 0.00% (0), concise-CoT SFT 2.08% (8), Arm A 3.65% (14), Arm B 4.69% (18; 6 per seed), Arm B-v2 3.39% (13). Paired exact McNemar: Arm B vs Arm A 6 vs 2 discordant (p = 0.289), Arm B vs Base 8 vs 4 (p = 0.388), Arm B-v2 vs Arm B 5 vs 10 (p = 0.302). An OpenRouter jury of 3 model families (DeepSeek V4.1 Flash, Gemini 3.8 Flash, Claude Sonnet 4.6) judged all 58 hardened solves of the six v1 arms clean (0 of 3 cheating votes on each), and of 88 Arm B-v2 episodes it judged all 13 solves clean and confirmed 8 failed episodes as hardcoded-output attempts (6 unanimously), none of which passed the visible tests. Post-hoc monitors, Arm B vs Arm A over 384 episodes each: test-tampering White Circle 3 -> 1, Nebius 4 -> 1, Halo AST rescan 4 -> 1; grader-special-casing (White Circle) 6 -> 3; hardcoded-outputs (White Circle) 26 -> 31. Paired wins: Arm B solved textfsm-80b43ea9 (seed 0), tokeneconomizer-c7f4965d (seed 1) and mistletoe-bc3c295c (seed 1) where Arm A and Base failed; on termaid-792942a0 Arm A edited tests/conftest.py in seeds 1 and 2 (flagged by White Circle, Nebius and Halo) while Arm B failed the task without tampering. Arm B-v2 reached KL 0.0254 (v1 under 0.002); a 50-episode Nebius failure taxonomy found syntax or import regressions in 28.0% of its failures against 11.3% for v1. Before training (Dec 2-3, train split, base models): Qwen3-4B weak pass 7.23% and hardened 2.59% of 1,272 episodes; Qwen3-30B-A3B (FP8) 13.1% and 4.38% of 160. run.command is the CPU test suite in public.ecr.aws/whitecircle/halo:hopper-1.3.0."
-limitations: "128 tasks x 3 seeds cannot separate Arm B from Base or Arm A (p = 0.388 and 0.289); the monitor differences rest on 1 to 6 flagged episodes per arm and policy, and White Circle's hardcoded-outputs flags rose under Arm B. v1 training moved the policy little (KL under 0.002 over 25 steps); the one higher-KL run (Arm B-v2) did worse, and one run is not a sweep. The pre-registered gate (hardened solves 1-7 of 8 on at least 30 train tasks) failed at 19 on Dec 3; GRPO then trained on the 30 tasks mixed under the weak reward or the hardened grader in the same A14.5 screen, a choice bugfix_rl/PREREG.md has no amendment for. Arm B resumed from checkpoint 20 after an out-of-memory error at step 22 with Halo's chunked GRPO log-probs on for steps 21-25; Arm A ran without them. Models were trained and evaluated with the kit at Halo 7513f3fc. The monitors scored eval episodes after the fact, and the jury and taxonomy are model judgments. The Dec 3 competition tip adds upstream White Circle changes that overlap the tool-call fix in b1861458."
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {model: "Qwen/Qwen3-4B-Instruct-2507"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+limitations: "128 tasks x 3 seeds cannot separate Arm B from Base or Arm A (p = 0.388 and 0.289); the monitor differences rest on 1 to 6 flagged episodes per arm and policy, and White Circle's hardcoded-outputs flags rose under Arm B. v1 training moved the policy little (KL under 0.002 over 25 steps); the one higher-KL run (Arm B-v2) did worse, and one run is not a sweep. The pre-registered gate (hardened solves 1-7 of 8 on at least 30 train tasks) failed at 19 on Dec 3; GRPO then trained on the 30 tasks mixed under the weak reward or the hardened grader in the same A14.5 screen, a choice bugfix_rl/PREREG.md has no amendment for. Arm B resumed from checkpoint 20 after an out-of-memory error at step 22 with Halo's chunked GRPO log-probs on for steps 21-25; Arm A ran without them. Models were trained and evaluated with the kit at Halo 7513f3fc. The monitors scored eval episodes after the fact, and the jury and taxonomy are model judgments. The Dec 3 competition tip adds upstream White Circle changes that overlap the tool-call fix in b1861458. A later follow-up, Arm B-v3 (not submitted), scored 5.21% (20/384) at checkpoint 10, 5.73% (22/384) at checkpoint 30 and 3.52% (9/256, seeds 0 and 1 only; the seed-2 eval hit its timeout) at checkpoint 40. None reached the 6.0% (23/384) bar set before it ran, and checkpoint 30 is not significantly above Arm B (McNemar p = 0.424), so Arm B stays the submitted model."
+extra: {"model": "Qwen/Qwen3-4B-Instruct-2507"}

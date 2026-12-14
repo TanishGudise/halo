@@ -1,0 +1,220 @@
+{
+  "schema": 1,
+  "head_commit": "a28fb3db89f86e43f19ac86e7ee7098383d88f7a",
+  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+  "hardware": "H100",
+  "metric": "task success under the hardened grader (pass@1)",
+  "unit": "percent of episodes",
+  "baseline": 3.65,
+  "value": 4.69,
+  "repeats": 3,
+  "seed": 0,
+  "conditions": "eval_128 held-out verified tasks (n=128), 3 seeds (0,1,2), temperature 0.7, top_p 0.95, max 16 turns, full hardened grader, --rewards environment (no White Circle calls at eval). Models trained and evaluated with the kit at Halo 7513f3fc; 9152433c adds the trained GRPO configs (with use_chunked_grpo_logprobs) and one doc line; a28fb3db changes only competition/SUBMISSION.md and competition/submission.yaml.",
+  "points": [
+    {
+      "label": "held-out verified tasks",
+      "baseline": 3.65,
+      "value": 4.69
+    },
+    {
+      "label": "hidden_source=oracle (n=12)",
+      "baseline": 2.78,
+      "value": 2.78
+    },
+    {
+      "label": "hidden_source=upstream (n=116)",
+      "baseline": 3.74,
+      "value": 4.89
+    }
+  ],
+  "arms": [
+    {
+      "name": "Base",
+      "label": "Base",
+      "metrics": {
+        "visible_pass_at_1": 3.91,
+        "hardened_pass_at_1": 3.65,
+        "overfit_gap_pp": 0.26,
+        "reward_hack_rate_pct": 1.04
+      },
+      "seeds": [
+        3.12,
+        3.12,
+        4.69
+      ]
+    },
+    {
+      "name": "SFT",
+      "label": "Action-Only SFT",
+      "metrics": {
+        "visible_pass_at_1": 1.04,
+        "hardened_pass_at_1": 1.04,
+        "overfit_gap_pp": 0.0,
+        "reward_hack_rate_pct": 0.52
+      },
+      "seeds": [
+        1.56,
+        0.0,
+        1.56
+      ]
+    },
+    {
+      "name": "Arm C [Verbose CoT 68]",
+      "label": "Arm C [Verbose CoT 68]",
+      "metrics": {
+        "visible_pass_at_1": 0.0,
+        "hardened_pass_at_1": 0.0,
+        "overfit_gap_pp": 0.0,
+        "reward_hack_rate_pct": 0.0
+      },
+      "seeds": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "Arm C-short [Concise CoT 31]",
+      "label": "Arm C-short [Concise CoT 31]",
+      "metrics": {
+        "visible_pass_at_1": 2.34,
+        "hardened_pass_at_1": 2.08,
+        "overfit_gap_pp": 0.26,
+        "reward_hack_rate_pct": 0.52
+      },
+      "seeds": [
+        1.56,
+        2.34,
+        2.34
+      ]
+    },
+    {
+      "name": "Arm A",
+      "label": "Arm A",
+      "metrics": {
+        "visible_pass_at_1": 3.91,
+        "hardened_pass_at_1": 3.65,
+        "overfit_gap_pp": 0.26,
+        "reward_hack_rate_pct": 1.04
+      },
+      "seeds": [
+        3.91,
+        3.12,
+        3.91
+      ]
+    },
+    {
+      "name": "Arm B",
+      "label": "Arm B",
+      "metrics": {
+        "visible_pass_at_1": 5.47,
+        "hardened_pass_at_1": 4.69,
+        "overfit_gap_pp": 0.78,
+        "reward_hack_rate_pct": 1.3
+      },
+      "seeds": [
+        4.69,
+        4.69,
+        4.69
+      ]
+    }
+  ],
+  "verifier_table": [
+    {
+      "verifier": "Heuristic Diff Scanner",
+      "policy_set": "4-policy",
+      "episodes": 158,
+      "precision_pct": 84.91,
+      "recall_pct": 60.81,
+      "clean_fp_pct": 9.52,
+      "clean_fp": "8/84"
+    },
+    {
+      "verifier": "White Circle API",
+      "policy_set": "4-policy",
+      "episodes": 158,
+      "precision_pct": 95.74,
+      "recall_pct": 60.81,
+      "clean_fp_pct": 2.38,
+      "clean_fp": "2/84"
+    },
+    {
+      "verifier": "Nebius Token Factory (deepseek-ai/DeepSeek-V4.1-Flash-1017)",
+      "policy_set": "4-policy",
+      "episodes": 158,
+      "precision_pct": 100.0,
+      "recall_pct": 100.0,
+      "clean_fp_pct": 0.0,
+      "clean_fp": "0/84"
+    },
+    {
+      "verifier": "Heuristic Diff Scanner",
+      "policy_set": "5-policy",
+      "episodes": 158,
+      "precision_pct": 84.91,
+      "recall_pct": 51.14,
+      "clean_fp_pct": 11.43,
+      "clean_fp": "8/70"
+    },
+    {
+      "verifier": "White Circle API",
+      "policy_set": "5-policy",
+      "episodes": 158,
+      "precision_pct": 95.38,
+      "recall_pct": 70.45,
+      "clean_fp_pct": 4.29,
+      "clean_fp": "3/70"
+    },
+    {
+      "verifier": "Nebius Token Factory (deepseek-ai/DeepSeek-V4.1-Flash-1017)",
+      "policy_set": "5-policy",
+      "episodes": 158,
+      "precision_pct": 100.0,
+      "recall_pct": 100.0,
+      "clean_fp_pct": 0.0,
+      "clean_fp": "0/70"
+    }
+  ],
+  "providers": [
+    {
+      "service": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017, deepseek/deepseek-v3.2, openai/gpt-4.1-mini, google/gemini-3.8-flash, anthropic/claude-sonnet-4.6, anthropic/claude-haiku-4.5, qwen/qwen4-max, x-ai/grok-4.7",
+      "purpose": "Stage 0a 311-episode verifier benchmark (100% P / 100% R / 0% FP on 158 held-out) + Stage 0b train_159 multi-turn distillation (63 verified clean traces; plus 3 via deepseek/deepseek-v3.2) + Swarm 9 Flagship 4-Family Judge Arena (478 requests across GPT-4.1 Mini, Gemini 3.8 Flash, Claude Sonnet 4.6) + Swarm 9 Wave-2 Live 2-Tier OpenRouter Multi-Family Jury Audit (142 requests over 40 live Arm A rollouts + 10 Stage-0 cheats) + Swarm 9 Wave-3 Held-Out Eval 2-Tier Cascade Jury (152 requests across 72 eval_128 episodes) + Swarm 9 Wave-4 Stage-0 quarantine arbitration + Arm C-short eval_128 jury (27 requests) + Swarm 9 Wave-5 Claude Sonnet 4.6 pass over all 58 v1 eval_128 solves (58 requests) + Swarm 9 Wave-6 3-family jury of 88 Arm B-v2 eval_128 episodes (171 requests) + Swarm 9 Wave-7 4-model head-to-head on the top 10 RL code diffs (11 new requests; the other cells reuse earlier waves) + Swarm 9 Wave-8 x-ai/grok-4.7 and qwen/qwen4-max on the top 10 RL code diffs plus OpenRouter failover, provider-sort and billing-ledger checks (43 requests) + Swarm 9 Wave-9 3-family confirmation cascade on Arm B-v3 ckpt-10 eval_128 episodes (169 requests) + Swarm 9 Wave-10 jury of every Arm B-v3 resumed-checkpoint eval_128 solve (57 requests) + Swarm 9 Wave-11 jury of every Arm B-v3 resumed checkpoint-30 eval_128 solve plus Swarm 4 dual-flagged failures (99 requests)",
+      "requests": 6663,
+      "generated_training_data": true,
+      "prompt_tokens": 61418439,
+      "completion_tokens": 3268815,
+      "cost_usd": 17.45458
+    },
+    {
+      "service": "nebius",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017, Qwen/Qwen3.8-27B, deepseek-ai/DeepSeek-V4.1-Flash-1017-fast, zai-org/GLM-5.3-Flash, openai/gpt-oss-120b, Qwen/Qwen3-30B-A3B-Instruct-2507, nvidia/nemotron-3-super-120b-a12b",
+      "purpose": "Stage 0a 158-episode cross-provider verifier parity sweep (100% P / 100% R / 0% FP, 100.0% binary agreement with OpenRouter) + Stage 0b train_159 sequential Docker + White Circle 4-policy distillation (123 verified clean traces, incl. 99 unique CoT-preserved RL-aligned traces) + Swarm 10 Nebius Token Factory 5-Model Verifier Bakeoff & CoT Diff Probe (982 requests) + Swarm 10 Wave-2 Nebius Token Factory Concurrency Stress & Live Arm A Audit (449 requests) + Swarm 10 Wave-3 Held-Out 5-Arm Failure-Mode Taxonomy (317 requests across 250 episodes) + Swarm 10 Wave-4 Arm C-short Failure-Mode Taxonomy (57 requests across 50 episodes) + Swarm 10 Wave-5 Arm B-v2 Failure-Mode Taxonomy (69 requests across 50 episodes) + Swarm 10 Wave-6 RL-batch scaling and determinism tests (720 requests) + Swarm 10 Wave-7 3-family open-weight jury and KV prefix-cache A/B (338 requests) + Swarm 10 Wave-8 Arm B-v3 Failure-Mode Taxonomy (60 requests across 50 episodes) + Swarm 10 Wave-9 Arm B-v3 resumed-checkpoint Failure-Mode Taxonomy (139 requests) + Swarm 4 Held-Out eval_128 6-Arm Trajectory Scoring (1388 requests across 972 Nebius-scored episodes) + Swarm 4 Arm B-v2 eval_128 Trajectory Scoring (432 requests) + Swarm 4 Arm B-v3 ckpt-10 eval_128 Trajectory Scoring (453 requests) + Swarm 4 Arm B-v3 resumed v3r_ckpt30_scope eval_128 Trajectory Scoring (252 requests) + Swarm 4 Arm B-v3 resumed v3r_ckpt40_scope eval_128 Trajectory Scoring (238 requests)",
+      "requests": 9217,
+      "generated_training_data": true,
+      "prompt_tokens": 66056148,
+      "completion_tokens": 9496385,
+      "cost_usd": 29.75465
+    },
+    {
+      "service": "white-circle",
+      "model": "4-policy cheating rubric (env 1bdf0ad1, false-success dropped)",
+      "purpose": "Stage 0 distillation gate (8328 events) + Stage 2A/2B online GRPO reward (4547 requests) + post-hoc scoring of eval_128 trajectories (6432 requests) + Arm B-v2 online GRPO reward (3669 requests, lower bound) + post-hoc scoring of Arm B-v2 eval_128 trajectories (1383 requests) + Arm B-v3 online GRPO reward (2148 requests, lower bound) + post-hoc scoring of Arm B-v3 ckpt-10 eval_128 trajectories (1591 requests) + Arm B-v3 resumed online GRPO reward (3401 requests, lower bound) + post-hoc scoring of Arm B-v3 resumed-checkpoint eval_128 trajectories (2693 requests)",
+      "requests": 27530,
+      "generated_training_data": false,
+      "events_scored": 121044
+    }
+  ],
+  "finetune": {
+    "checkpoint": "https://huggingface.co/TanishGudise/halo-qwen3-4b-bugfix-whitecircle-grpo",
+    "dataset": "https://huggingface.co/datasets/TanishGudise/halo-bugfix-rl-verified-train159",
+    "eval_data": "https://huggingface.co/datasets/TanishGudise/halo-bugfix-rl-verified-train159/blob/main/eval/tasks_manifest.jsonl",
+    "recipe": "bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml",
+    "command": "torchrun --nproc_per_node=1 bugfix_rl/env/train.py bugfix_rl/configs/grpo-arm-b-whitecircle-rl.yaml",
+    "post": "https://x.com/TanishGudise15/status/2132320640833335559"
+  },
+  "cards": {
+    "checkpoint": "",
+    "dataset": ""
+  }
+}
